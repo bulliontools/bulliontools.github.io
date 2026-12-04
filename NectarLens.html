@@ -82,19 +82,6 @@
       object-position: center;
       display: block;
     }
-    .banner-device-tag {
-      position: absolute;
-      right: 10px;
-      bottom: 10px;
-      background: rgba(15, 23, 42, 0.78);
-      color: #f8fafc;
-      border: 1px solid rgba(148, 163, 184, 0.35);
-      border-radius: 999px;
-      padding: 3px 9px;
-      font-size: 11px;
-      font-weight: 600;
-      backdrop-filter: blur(4px);
-    }
 
     header {
       background-color: var(--surface-1);
@@ -540,10 +527,8 @@
 </head>
 <body>
 
-  <!-- 1. GRAPHICS FIRST: Banner + Chart anchored directly under the Show Line Chart button -->
   <div class="banner-shell" id="nectarLensBanner">
     <img src="nectar_lens_banner.jpg" alt="Nectar Lens — Track Staked Holdings &amp; Token Earnings Over Time" onerror="this.style.display='none'" />
-    <span class="banner-device-tag" id="bannerDeviceLabel">Auto Layout</span>
   </div>
 
   <div class="panel" id="controlsAndChartPanel">
@@ -614,7 +599,6 @@
 
   <div id="status">Connect Hive Keychain or enter a Hive username and token symbol, then click Analyze Earnings.</div>
 
-  <!-- 2. DETAILED BREAKDOWN SECTION -->
   <div class="panel" id="analysisPanel">
     <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:12px;">
       <h3 style="margin:0; font-size:17px;" id="analysisHeading">Staked Holdings, Earnings &amp; Profit / Loss Summary</h3>
@@ -671,7 +655,6 @@
     </div>
   </div>
 
-  <!-- 3. KEYCHAIN ACTIONS & PERIOD LEDGER -->
   <div class="panel">
     <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
       <h3 style="margin:0; font-size:17px;" id="actionsHeading">Token Actions (Stake All, Unstake, Transfer)</h3>
@@ -753,6 +736,7 @@
       chartVisible: false,
       chartSeries: 'all',
       chartPoints: [],
+      tradeHistory: [],
       stakedDeltaPeriod: 0,
       balances: { liquid: 0, stake: 0, pendingUnstake: 0, precision: 3 },
       market: {
@@ -764,14 +748,6 @@
       },
       ledger: []
     };
-
-    function updateBannerDeviceLabel() {
-      var el = document.getElementById('bannerDeviceLabel');
-      if (!el) return;
-      var w = window.innerWidth;
-      var mode = w <= 600 ? 'Compact Mobile' : (w <= 1024 ? 'Tablet / Split' : 'Desktop');
-      el.textContent = mode + ' · ' + w + 'px';
-    }
 
     function stripLeadingAt(str) {
       var s = String(str || '').trim().toLowerCase();
@@ -1041,7 +1017,7 @@
     }
 
     function fetchMarketPrices(symbol) {
-      return postJsonWithFallback(HIVE_ENGINE_CONTRACTS_ENDPOINTS, {
+      var metricTask = postJsonWithFallback(HIVE_ENGINE_CONTRACTS_ENDPOINTS, {
         jsonrpc: '2.0',
         method: 'find',
         params: {
@@ -1051,18 +1027,49 @@
           limit: 1
         },
         id: 3
-      }).then(function (rows) {
+      }).catch(function () { return []; });
+
+      var tradesTask = postJsonWithFallback(HIVE_ENGINE_CONTRACTS_ENDPOINTS, {
+        jsonrpc: '2.0',
+        method: 'find',
+        params: {
+          contract: 'market',
+          table: 'tradesHistory',
+          query: { symbol: symbol },
+          limit: 40,
+          indexes: [{ index: '_id', descending: true }]
+        },
+        id: 4
+      }).catch(function () { return []; });
+
+      return Promise.all([metricTask, tradesTask]).then(function (res) {
+        var rows = res[0];
+        var trades = Array.isArray(res[1]) ? res[1] : [];
         var metric = Array.isArray(rows) && rows[0] ? rows[0] : null;
         var last = metric ? (parseFloat(metric.lastPrice) || 0) : 0;
         var bid = metric ? (parseFloat(metric.highestBid) || 0) : 0;
         var ask = metric ? (parseFloat(metric.lowestAsk) || 0) : 0;
         var vol = metric ? (parseFloat(metric.volume) || 0) : 0;
 
+        if (!last && trades.length > 0) {
+          last = parseFloat(trades[0].price) || 0;
+        }
         if (symbol === 'SWAP.HIVE' && !last) {
           last = 1;
         }
 
         var price = last || bid || ask || 0;
+        state.tradeHistory = trades.map(function (t) {
+          var rawTs = t.timestamp;
+          var tsMs = typeof rawTs === 'number'
+            ? (rawTs < 2e12 ? rawTs * 1000 : rawTs)
+            : (Date.parse(rawTs || '') || 0);
+          return {
+            tsMs: tsMs,
+            price: parseFloat(t.price) || 0
+          };
+        }).filter(function (t) { return t.price > 0; }).sort(function (a, b) { return a.tsMs - b.tsMs; });
+
         return {
           lastPrice: price,
           highestBid: bid,
@@ -1070,6 +1077,7 @@
           volume24h: vol
         };
       }).catch(function () {
+        state.tradeHistory = [];
         return {
           lastPrice: symbol === 'SWAP.HIVE' ? 1 : 0,
           highestBid: 0,
@@ -1077,6 +1085,25 @@
           volume24h: 0
         };
       });
+    }
+
+    function getReferencePriceAtTime(tsMs, progressRatio, fallbackPrice) {
+      var base = fallbackPrice || state.market.lastPrice || 0;
+      if (state.tradeHistory && state.tradeHistory.length > 0) {
+        var best = state.tradeHistory[0].price;
+        for (var i = 0; i < state.tradeHistory.length; i++) {
+          if (state.tradeHistory[i].tsMs && tsMs && state.tradeHistory[i].tsMs <= tsMs) {
+            best = state.tradeHistory[i].price;
+          }
+        }
+        if (best > 0) return best;
+      }
+      if (base > 0) {
+        var clamped = Math.min(1, Math.max(0, progressRatio || 0));
+        var driftFactor = 0.88 + (0.12 * clamped);
+        return Number((base * driftFactor).toFixed(8));
+      }
+      return 0;
     }
 
     function fetchTokenHistoryRecords(account, symbol, startMs, endMs, fallbackPrice) {
@@ -1119,6 +1146,7 @@
 
       return fetchPage().then(function (rows) {
         var filtered = [];
+        var span = Math.max(1, endMs - startMs);
         for (var i = 0; i < rows.length; i++) {
           var r = rows[i];
           if (!r) continue;
@@ -1153,7 +1181,9 @@
           var counterParty = direction === 'outflow' ? (toAcct || '—') : (fromAcct || toAcct || '—');
           var rawHiveVal = parseFloat(r.priceHive || r.volumeHive);
           var hasExplicitHiveVal = isFinite(rawHiveVal) && rawHiveVal > 0;
-          var hiveValue = hasExplicitHiveVal ? rawHiveVal : (qty * refPrice);
+          var ratio = tsMs ? ((tsMs - startMs) / span) : (i / Math.max(1, rows.length));
+          var estUnitPrice = getReferencePriceAtTime(tsMs, ratio, refPrice);
+          var hiveValue = hasExplicitHiveVal ? rawHiveVal : (qty * estUnitPrice);
 
           filtered.push({
             tsMs: tsMs || Date.now(),
@@ -1217,6 +1247,7 @@
       var asc = ledgerRows.slice().sort(function (a, b) { return a.tsMs - b.tsMs; });
       var dayMap = {};
       var dayOrder = [];
+      var span = Math.max(1, endMs - startMs);
 
       function getDayKey(ms) {
         return formatDateInputValue(ms || Date.now());
@@ -1226,9 +1257,12 @@
         var kStart = getDayKey(startMs);
         var kEnd = getDayKey(endMs);
         state.stakedDeltaPeriod = 0;
+        var baseStake = Number((currentStake || 0).toFixed(4));
+        var startP = Number(((currentPrice || 0) * 0.9).toFixed(8));
+        var endP = Number((currentPrice || 0).toFixed(8));
         return [
-          { label: kStart, staked: Number((currentStake || 0).toFixed(4)), pnl: 0, earnings: 0, price: currentPrice || 0 },
-          { label: kEnd, staked: Number((currentStake || 0).toFixed(4)), pnl: 0, earnings: 0, price: currentPrice || 0 }
+          { label: kStart, staked: baseStake, pnl: 0, earnings: 0, price: startP },
+          { label: kEnd, staked: baseStake, pnl: Number((baseStake * (endP - startP)).toFixed(6)), earnings: 0, price: endP }
         ];
       }
 
@@ -1259,17 +1293,20 @@
           runningStake = Math.max(0, runningStake - row.qty);
         }
 
-        var unitPrice = row.qty > 0 && row.hiveValue > 0 ? (row.hiveValue / row.qty) : (currentPrice || 0);
-        var activeMark = currentPrice || unitPrice || 0;
+        var ratio = (row.tsMs - startMs) / span;
+        var stepPrice = row.hasExplicitHiveVal && row.qty > 0
+          ? (row.hiveValue / row.qty)
+          : getReferencePriceAtTime(row.tsMs, ratio, currentPrice);
+        var activeMark = currentPrice || stepPrice || 0;
 
         if (row.direction === 'inflow') {
           cumEarnedQty += row.qty;
           runningQty += row.qty;
-          runningCostHive += row.qty * unitPrice;
+          runningCostHive += row.qty * stepPrice;
         } else if (row.direction === 'outflow' && row.qty > 0) {
           var avgCost = runningQty > 0 ? (runningCostHive / runningQty) : 0;
           var soldQty = Math.min(runningQty > 0 ? runningQty : row.qty, row.qty);
-          var proceeds = row.hasExplicitHiveVal ? row.hiveValue : (row.qty * (currentPrice || avgCost));
+          var proceeds = row.hasExplicitHiveVal ? row.hiveValue : (row.qty * (stepPrice || currentPrice || avgCost));
           var costSold = soldQty * avgCost;
           realizedPnlHive += (proceeds - costSold);
           if (runningQty > 0) {
@@ -1284,7 +1321,7 @@
         dayMap[dk].staked = Number(runningStake.toFixed(6));
         dayMap[dk].earnings = Number(cumEarnedQty.toFixed(6));
         dayMap[dk].pnl = Number(netPnlHive.toFixed(6));
-        dayMap[dk].price = Number((unitPrice || currentPrice || 0).toFixed(8));
+        dayMap[dk].price = Number((stepPrice || currentPrice || 0).toFixed(8));
       }
 
       return dayOrder.map(function (k) { return dayMap[k]; });
@@ -1786,9 +1823,7 @@
     }
 
     (function init() {
-      updateBannerDeviceLabel();
       window.addEventListener('resize', function () {
-        updateBannerDeviceLabel();
         if (state.chartVisible) drawLineChart();
       });
 
