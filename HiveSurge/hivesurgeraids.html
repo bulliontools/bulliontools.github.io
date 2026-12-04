@@ -260,6 +260,7 @@
     background: #14100d;
     border-top: 1px solid var(--border);
     width: 100%;
+    touch-action: none;
   }
   @media (pointer: coarse), (max-width: 820px) {
     .touch-controls { display: grid; }
@@ -279,8 +280,9 @@
     align-items: center;
     justify-content: center;
     white-space: nowrap;
+    touch-action: none;
   }
-  .t-btn:active { background: var(--amber); color: #120c05; }
+  .t-btn.active, .t-btn:active { background: var(--amber); color: #120c05; }
 
   .controls-help {
     display: flex;
@@ -427,7 +429,7 @@
             <option value="drone">Auto-Stinger Drone (Homing darts)</option>
             <option value="aegis">Aegis Comb Shield (Absorbs 1 hit / 12s)</option>
             <option value="thruster">Wing Thrusters (Double-jump)</option>
-            <option value="beacon">@nectarbytes Beacon (Orbital salvo)</option>
+            <option value="beacon">Orbital Comb Beacon (Vertical salvo)</option>
           </select>
         </div>
       </div>
@@ -478,6 +480,7 @@
           <div class="pill">BOSS: <span id="hudBossHp" style="color:var(--red);">--</span></div>
         </div>
         <div class="hud-group">
+          <button id="pauseLegBtn" type="button" style="padding:4px 8px; font-size:0.74rem; display:none;">Pause</button>
           <button id="audioToggleBtn" type="button" style="padding:4px 8px; font-size:0.74rem;">Audio: ON</button>
           <button id="startLegBtn" class="btn-green" type="button" disabled>Start 5:00 Leg</button>
           <button id="endLegBtn" class="btn-red" type="button" style="display:none;">Finish Leg</button>
@@ -486,13 +489,13 @@
 
       <canvas id="raidCanvas" width="960" height="520"></canvas>
 
-      <div class="touch-controls">
-        <button type="button" class="t-btn" id="tLeft">◀</button>
-        <button type="button" class="t-btn" id="tRight">▶</button>
-        <button type="button" class="t-btn" id="tJump">JUMP</button>
-        <button type="button" class="t-btn" id="tShoot" style="border-color:var(--gold);">FIRE</button>
-        <button type="button" class="t-btn" id="tSpecial" style="border-color:var(--cyan);">SPEC</button>
-        <button type="button" class="t-btn" id="tHeal" style="border-color:var(--green);">HEAL</button>
+      <div class="touch-controls" id="touchControls">
+        <button type="button" class="t-btn" id="tLeft" data-action="left">◀</button>
+        <button type="button" class="t-btn" id="tRight" data-action="right">▶</button>
+        <button type="button" class="t-btn" id="tJump" data-action="jump">JUMP</button>
+        <button type="button" class="t-btn" id="tShoot" data-action="fire" style="border-color:var(--gold);">FIRE</button>
+        <button type="button" class="t-btn" id="tSpecial" data-action="special" style="border-color:var(--cyan);">SPEC</button>
+        <button type="button" class="t-btn" id="tHeal" data-action="heal" style="border-color:var(--green);">HEAL</button>
       </div>
 
       <div class="controls-help">
@@ -502,7 +505,8 @@
           Drop: <kbd>S</kbd>/<kbd>▼</kbd> •
           Fire: <kbd>J</kbd>/<kbd>Z</kbd> or Click •
           Special: <kbd>K</kbd>/<kbd>X</kbd> •
-          Heal: <kbd>H</kbd>/<kbd>C</kbd>
+          Heal: <kbd>H</kbd>/<kbd>C</kbd> •
+          Pause: <kbd>P</kbd>
         </div>
         <div>Pit-Free Arena • Realistic Cover Barriers</div>
       </div>
@@ -543,9 +547,15 @@
   const ENTRY_FEE_HIVE = 5.0;
   const LEG_DURATION_SEC = 300;
   const STORAGE_KEY = "hivesurge_raids_state_v6";
+  let raidRun = null;
+
+  function isSummonableNectarBytesCharacter(candidate) {
+    const norm = String(candidate || "").trim().toLowerCase().replace(/^@/, "");
+    return norm === "nectarbytes" || norm === "nectar bytes";
+  }
 
   // =========================================================================
-  // WEB AUDIO ENGINE (AMBIENT RAID MUSIC + SOUND EFFECTS)
+  // WEB AUDIO ENGINE (80s SYNTH ARP + EXPANDED SFX)
   // =========================================================================
   const AudioEngine = (() => {
     let ctx = null;
@@ -577,7 +587,7 @@
         osc.frequency.exponentialRampToValueAtTime(Math.max(20, endFreq), now + duration);
       }
       gain.gain.setValueAtTime(0.0001, now);
-      gain.gain.linearRampToValueAtTime(gainVal, now + 0.012);
+      gain.gain.linearRampToValueAtTime(gainVal, now + 0.01);
       gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
       osc.connect(gain);
       gain.connect(ac.destination);
@@ -585,7 +595,7 @@
       osc.stop(now + duration + 0.02);
     }
 
-    function playNoise(duration, gainVal = 0.06) {
+    function playNoise(duration, gainVal = 0.06, freq = 950) {
       const ac = ensureCtx();
       if (!ac) return;
       const bufferSize = Math.max(1, Math.floor(ac.sampleRate * duration));
@@ -596,7 +606,7 @@
       src.buffer = buffer;
       const filter = ac.createBiquadFilter();
       filter.type = "bandpass";
-      filter.frequency.value = 950;
+      filter.frequency.value = freq;
       const gain = ac.createGain();
       gain.gain.setValueAtTime(gainVal, ac.currentTime);
       gain.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime + duration);
@@ -611,18 +621,16 @@
       if (!enabled) return;
       ensureCtx();
       const bassNotes = [73.42, 73.42, 87.31, 98.0, 65.41, 65.41, 82.41, 98.0];
-      const arpNotes  = [293.66, 349.23, 440.0, 349.23, 261.63, 329.63, 392.0, 329.63];
+      const arpNotes  = [293.66, 349.23, 440.0, 587.33, 261.63, 329.63, 392.0, 523.25];
       step = 0;
       musicTimer = setInterval(() => {
-        if (!enabled || !raidRun || !raidRun.active) return;
+        if (!enabled || !raidRun || !raidRun.active || raidRun.paused) return;
         const b = bassNotes[step % bassNotes.length];
         const a = arpNotes[step % arpNotes.length];
-        playTone(b, b * 0.96, 0.24, "sawtooth", 0.026);
-        if (step % 2 === 0) {
-          playTone(a, a, 0.14, "sine", 0.02);
-        }
+        playTone(b, b * 0.97, 0.22, "sawtooth", 0.024);
+        playTone(a, a * 1.01, 0.12, "square", 0.015);
         step++;
-      }, 280);
+      }, 240);
     }
 
     function stopMusic() {
@@ -647,13 +655,25 @@
       setEnabled,
       startMusic,
       stopMusic,
-      sfxShoot: () => playTone(620, 210, 0.07, "square", 0.04),
-      sfxJump: () => playTone(210, 460, 0.11, "sine", 0.055),
-      sfxHit: () => playTone(165, 95, 0.05, "triangle", 0.045),
-      sfxHurt: () => { playTone(140, 55, 0.18, "sawtooth", 0.08); playNoise(0.12, 0.07); },
-      sfxHeal: () => { playTone(392, 523.25, 0.14, "sine", 0.06); playTone(523.25, 659.25, 0.16, "sine", 0.06, 0.08); },
-      sfxSpecial: () => { playTone(280, 780, 0.18, "sawtooth", 0.07); playNoise(0.16, 0.07); },
-      sfxPickup: () => playTone(587.33, 880, 0.12, "triangle", 0.06)
+      sfxShoot: () => playTone(660, 210, 0.07, "square", 0.038),
+      sfxHeavyShoot: () => { playTone(380, 110, 0.14, "sawtooth", 0.055); playNoise(0.08, 0.04, 650); },
+      sfxArcShoot: () => playTone(520, 880, 0.09, "triangle", 0.045),
+      sfxBeam: () => { playTone(220, 740, 0.22, "sawtooth", 0.06); playTone(440, 990, 0.20, "sine", 0.045, 0.03); },
+      sfxEnemyShoot: () => playTone(340, 145, 0.09, "sawtooth", 0.032),
+      sfxDash: () => { playTone(260, 540, 0.11, "triangle", 0.05); playNoise(0.09, 0.045, 1400); },
+      sfxJump: () => playTone(210, 470, 0.11, "sine", 0.055),
+      sfxHit: () => playTone(175, 95, 0.05, "triangle", 0.042),
+      sfxPop: () => { playTone(240, 65, 0.13, "square", 0.05); playNoise(0.11, 0.055, 720); },
+      sfxHurt: () => { playTone(145, 55, 0.18, "sawtooth", 0.075); playNoise(0.12, 0.065, 500); },
+      sfxHeal: () => { playTone(392, 523.25, 0.13, "sine", 0.055); playTone(523.25, 659.25, 0.15, "sine", 0.055, 0.07); },
+      sfxSpecial: () => { playTone(280, 820, 0.18, "sawtooth", 0.065); playNoise(0.16, 0.06, 1100); },
+      sfxSummon: () => { playTone(330, 440, 0.11, "triangle", 0.05); playTone(440, 660, 0.14, "sine", 0.05, 0.08); },
+      sfxPickup: () => playTone(587.33, 920, 0.12, "triangle", 0.055),
+      sfxClear: () => {
+        playTone(523.25, 523.25, 0.12, "triangle", 0.06, 0);
+        playTone(659.25, 659.25, 0.12, "triangle", 0.06, 0.11);
+        playTone(783.99, 1046.5, 0.24, "sine", 0.07, 0.22);
+      }
     };
   })();
 
@@ -670,7 +690,7 @@
     drone:    { name: "Auto-Stinger Drone", badge: "DRONE", color: "#38bdf8" },
     aegis:    { name: "Aegis Comb Shield",  badge: "AEGIS", color: "#4ade80" },
     thruster: { name: "Wing Thrusters",     badge: "WINGS", color: "#f472b6" },
-    beacon:   { name: "@nectarbytes Beacon",badge: "BEACON",color: "#fbbf24" }
+    beacon:   { name: "Orbital Comb Beacon",badge: "BEACON",color: "#fbbf24" }
   };
 
   const WEEKLY_BOSSES = [
@@ -732,7 +752,9 @@
     }
   ];
 
-  // Key out near-white and near-black outer backgrounds
+  // =========================================================================
+  // 4-CORNER AVERAGED FLOOD-FILL SPRITE KEYING WITH SOFT ALPHA FEATHERING
+  // =========================================================================
   const spriteCache = {};
   function loadKeyedSprite(src, fallbackSrc) {
     if (!src) return null;
@@ -743,30 +765,115 @@
     raw.crossOrigin = "anonymous";
     raw.onload = () => {
       try {
+        const w = raw.width;
+        const h = raw.height;
+        if (!w || !h) { entry.img = raw; entry.ready = true; return; }
+
         const off = document.createElement("canvas");
-        off.width = raw.width;
-        off.height = raw.height;
+        off.width = w;
+        off.height = h;
         const octx = off.getContext("2d");
         octx.drawImage(raw, 0, 0);
-        const imgData = octx.getImageData(0, 0, off.width, off.height);
+        const imgData = octx.getImageData(0, 0, w, h);
         const d = imgData.data;
-        const corners = [
-          0,
-          (off.width - 1) * 4,
-          (off.height - 1) * off.width * 4,
-          ((off.height - 1) * off.width + (off.width - 1)) * 4
-        ];
-        const cornerBright = corners.some(idx => d[idx] > 215 && d[idx + 1] > 215 && d[idx + 2] > 215);
-        const cornerDark = corners.some(idx => d[idx] < 35 && d[idx + 1] < 35 && d[idx + 2] < 35);
 
-        for (let i = 0; i < d.length; i += 4) {
-          const r = d[i], g = d[i + 1], b = d[i + 2];
-          if (cornerBright && r > 228 && g > 228 && b > 228) {
-            d[i + 3] = 0;
-          } else if (cornerDark && r < 24 && g < 24 && b < 24) {
-            d[i + 3] = 0;
+        const cornerCoords = [
+          [0, 0],
+          [w - 1, 0],
+          [0, h - 1],
+          [w - 1, h - 1]
+        ];
+        let bgR = 0, bgG = 0, bgB = 0, cCount = 0;
+        for (const [cx, cy] of cornerCoords) {
+          const idx = (cy * w + cx) * 4;
+          if (d[idx + 3] > 20) {
+            bgR += d[idx];
+            bgG += d[idx + 1];
+            bgB += d[idx + 2];
+            cCount++;
           }
         }
+        if (cCount > 0) {
+          bgR /= cCount;
+          bgG /= cCount;
+          bgB /= cCount;
+        }
+
+        const totalPx = w * h;
+        const visited = new Uint8Array(totalPx);
+        const bgMask = new Uint8Array(totalPx);
+        const queue = new Int32Array(totalPx);
+        let qHead = 0, qTail = 0;
+
+        const hardTol = 46;
+        const softTol = 84;
+
+        function colorDist(pxIdx) {
+          const b = pxIdx * 4;
+          const dr = d[b] - bgR;
+          const dg = d[b + 1] - bgG;
+          const db = d[b + 2] - bgB;
+          return Math.sqrt(dr * dr + dg * dg + db * db);
+        }
+
+        for (let x = 0; x < w; x++) {
+          for (const y of [0, h - 1]) {
+            const p = y * w + x;
+            if (!visited[p]) {
+              visited[p] = 1;
+              if (colorDist(p) <= softTol) queue[qTail++] = p;
+            }
+          }
+        }
+        for (let y = 1; y < h - 1; y++) {
+          for (const x of [0, w - 1]) {
+            const p = y * w + x;
+            if (!visited[p]) {
+              visited[p] = 1;
+              if (colorDist(p) <= softTol) queue[qTail++] = p;
+            }
+          }
+        }
+
+        while (qHead < qTail) {
+          const curr = queue[qHead++];
+          const dist = colorDist(curr);
+          if (dist > softTol) continue;
+          bgMask[curr] = 1;
+
+          const cx = curr % w;
+          const cy = (curr - cx) / w;
+
+          if (cx > 0) {
+            const n = curr - 1;
+            if (!visited[n]) { visited[n] = 1; if (colorDist(n) <= softTol) queue[qTail++] = n; }
+          }
+          if (cx + 1 < w) {
+            const n = curr + 1;
+            if (!visited[n]) { visited[n] = 1; if (colorDist(n) <= softTol) queue[qTail++] = n; }
+          }
+          if (cy > 0) {
+            const n = curr - w;
+            if (!visited[n]) { visited[n] = 1; if (colorDist(n) <= softTol) queue[qTail++] = n; }
+          }
+          if (cy + 1 < h) {
+            const n = curr + w;
+            if (!visited[n]) { visited[n] = 1; if (colorDist(n) <= softTol) queue[qTail++] = n; }
+          }
+        }
+
+        for (let p = 0; p < totalPx; p++) {
+          if (!bgMask[p]) continue;
+          const dist = colorDist(p);
+          const alphaIdx = p * 4 + 3;
+          if (dist <= hardTol) {
+            d[alphaIdx] = 0;
+          } else {
+            const feather = (dist - hardTol) / (softTol - hardTol);
+            d[alphaIdx] = Math.round(d[alphaIdx] * Math.max(0, Math.min(1, feather)));
+          }
+        }
+
         octx.putImageData(imgData, 0, 0);
         entry.img = off;
         entry.ready = true;
@@ -846,7 +953,7 @@
     el.textContent = msg;
     el.classList.add("show");
     clearTimeout(showToast._t);
-    showToast._t = setTimeout(() => el.classList.remove("show"), 3000);
+    showToast._t = setTimeout(() => el.classList.remove("show"), 3200);
   }
 
   document.getElementById("audioToggleBtn").addEventListener("click", (e) => {
@@ -855,6 +962,15 @@
     e.target.textContent = next ? "Audio: ON" : "Audio: OFF";
     showToast(next ? "Sound & raid music enabled" : "Audio muted");
   });
+
+  function togglePause(forceState = null) {
+    if (!raidRun || !raidRun.active) return;
+    raidRun.paused = typeof forceState === "boolean" ? forceState : !raidRun.paused;
+    const btn = document.getElementById("pauseLegBtn");
+    btn.textContent = raidRun.paused ? "Resume" : "Pause";
+    showToast(raidRun.paused ? "Raid leg paused" : "Raid leg resumed");
+  }
+  document.getElementById("pauseLegBtn").addEventListener("click", () => togglePause());
 
   function applyViewScale(mode) {
     document.body.classList.remove("scale-compact", "scale-standard", "scale-wide");
@@ -991,7 +1107,7 @@
   document.getElementById("fillBotsBtn").addEventListener("click", () => {
     if (!isDevUser()) return;
     const sq = appState.squads[appState.activeSquadId];
-    const names = ["nectar_scout", "comb_guardian", "royal_stinger"];
+    const names = ["hive_scout", "comb_guardian", "royal_stinger"];
     const suits = ["scout", "comb_guard", "royal_guard"];
     const addons = ["thruster", "aegis", "drone"];
     let bIdx = 0;
@@ -1061,7 +1177,7 @@
   });
 
   // =========================================================================
-  // ARENA ENGINE: DIVERSE REALISTIC BARRIERS, NO PATH OVERLAYS, AUDIO
+  // ARENA ENGINE
   // =========================================================================
   const canvas = document.getElementById("raidCanvas");
   const ctx = canvas.getContext("2d");
@@ -1077,9 +1193,6 @@
     { x: 2430, y: 350, w: 250, h: 18 }
   ];
 
-  let raidRun = null;
-
-  // Diverse realistic barrier archetypes (comb, resin, chitin, bastion)
   function createBreakableCovers() {
     const defs = [
       { kind: "comb",    x: 390,  y: ARENA.groundY - 64, w: 46, h: 64, maxHp: 120 },
@@ -1105,7 +1218,7 @@
     const allies = [];
     if (sq) {
       sq.seats.forEach((seat, idx) => {
-        if (seat.player && seat.player !== appState.user && seat.paid) {
+        if (seat.player && seat.player !== appState.user && seat.paid && !isSummonableNectarBytesCharacter(seat.player)) {
           const baseX = 280 + idx * 130;
           allies.push({
             name: seat.player, suitKey: seat.suit || "default", addonKey: seat.addon || "drone",
@@ -1117,7 +1230,7 @@
     }
 
     raidRun = {
-      active: true, isPractice, elapsed: 0, timeLeft: LEG_DURATION_SEC,
+      active: true, paused: false, isPractice, elapsed: 0, timeLeft: LEG_DURATION_SEC,
       cameraX: 0, score: 0, damageDealt: 0, recordedFrames: [], recordAccum: 0,
       player: {
         name: appState.user || "beatrice", suitKey, addonKey, suit,
@@ -1141,6 +1254,8 @@
     };
 
     document.getElementById("startLegBtn").style.display = "none";
+    document.getElementById("pauseLegBtn").style.display = "inline-block";
+    document.getElementById("pauseLegBtn").textContent = "Pause";
     document.getElementById("endLegBtn").style.display = "inline-block";
     AudioEngine.startMusic();
     showToast(`Raid started vs ${bossCfg.name}!`);
@@ -1149,7 +1264,9 @@
   function finishRaidLeg() {
     if (!raidRun || !raidRun.active) return;
     raidRun.active = false;
+    raidRun.paused = false;
     AudioEngine.stopMusic();
+    AudioEngine.sfxClear();
 
     const finalScore = Math.round(raidRun.score + raidRun.damageDealt * 1.25);
     const finalDmg = Math.round(raidRun.damageDealt);
@@ -1169,6 +1286,7 @@
     }
 
     document.getElementById("startLegBtn").style.display = "inline-block";
+    document.getElementById("pauseLegBtn").style.display = "none";
     document.getElementById("endLegBtn").style.display = "none";
     updateUI();
     showToast(`Leg Complete! Damage: ${finalDmg.toLocaleString()} | Score: ${finalScore.toLocaleString()}`);
@@ -1179,9 +1297,16 @@
 
   const keys = {};
   window.addEventListener("keydown", (e) => {
+    if (e.code === "KeyP" || e.code === "Escape") {
+      if (raidRun?.active) {
+        e.preventDefault();
+        togglePause();
+      }
+      return;
+    }
     keys[e.code] = true;
     if (["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.code) && raidRun?.active) e.preventDefault();
-    if (raidRun?.active) {
+    if (raidRun?.active && !raidRun.paused) {
       if (e.code === "KeyW" || e.code === "ArrowUp" || e.code === "Space") triggerJump();
       if (e.code === "KeyK" || e.code === "KeyX") triggerSpecial();
       if (e.code === "KeyH" || e.code === "KeyC") triggerHeal();
@@ -1190,7 +1315,7 @@
   window.addEventListener("keyup", (e) => { keys[e.code] = false; });
 
   canvas.addEventListener("pointerdown", (e) => {
-    if (!raidRun?.active) return;
+    if (!raidRun?.active || raidRun.paused) return;
     const rect = canvas.getBoundingClientRect();
     const wx = (e.clientX - rect.left) * (canvas.width / rect.width) + raidRun.cameraX;
     raidRun.player.facing = wx >= (raidRun.player.x + raidRun.player.w / 2) ? 1 : -1;
@@ -1198,22 +1323,72 @@
   });
   window.addEventListener("pointerup", () => { keys["MouseFire"] = false; });
 
-  function bindTouch(id, downFn, upFn) {
-    const el = document.getElementById(id);
-    if (!el) return;
-    el.addEventListener("pointerdown", (e) => { e.preventDefault(); downFn(); });
-    el.addEventListener("pointerup", (e) => { e.preventDefault(); if (upFn) upFn(); });
-    el.addEventListener("pointerleave", () => { if (upFn) upFn(); });
+  // Multi-touch sliding support across touch buttons
+  const touchButtons = Array.from(document.querySelectorAll("#touchControls .t-btn"));
+  const activeTouches = new Map();
+
+  function setTouchAction(action, active, btnEl) {
+    if (btnEl) btnEl.classList.toggle("active", active);
+    if (action === "left") keys["TouchLeft"] = active;
+    else if (action === "right") keys["TouchRight"] = active;
+    else if (action === "fire") keys["TouchFire"] = active;
+    else if (active) {
+      if (action === "jump") triggerJump();
+      else if (action === "special") triggerSpecial();
+      else if (action === "heal") triggerHeal();
+    }
   }
-  bindTouch("tLeft",  () => keys["TouchLeft"] = true,  () => keys["TouchLeft"] = false);
-  bindTouch("tRight", () => keys["TouchRight"] = true, () => keys["TouchRight"] = false);
-  bindTouch("tJump",  () => triggerJump());
-  bindTouch("tShoot", () => keys["TouchFire"] = true,  () => keys["TouchFire"] = false);
-  bindTouch("tSpecial", () => triggerSpecial());
-  bindTouch("tHeal",    () => triggerHeal());
+
+  function findTouchButtonAt(clientX, clientY) {
+    for (const btn of touchButtons) {
+      const r = btn.getBoundingClientRect();
+      if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
+        return btn;
+      }
+    }
+    return null;
+  }
+
+  function syncTouchPointer(pointerId, clientX, clientY, isDown) {
+    const prev = activeTouches.get(pointerId);
+    const nextBtn = isDown ? findTouchButtonAt(clientX, clientY) : null;
+    if (prev && prev.btn !== nextBtn) {
+      setTouchAction(prev.action, false, prev.btn);
+    }
+    if (nextBtn) {
+      const action = nextBtn.dataset.action;
+      const isNewPress = !prev || prev.btn !== nextBtn;
+      activeTouches.set(pointerId, { btn: nextBtn, action });
+      setTouchAction(action, true, nextBtn);
+      if (isNewPress && (action === "jump" || action === "special" || action === "heal")) {
+        setTouchAction(action, true, nextBtn);
+      }
+    } else {
+      activeTouches.delete(pointerId);
+    }
+  }
+
+  const touchWrap = document.getElementById("touchControls");
+  touchWrap.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    touchWrap.setPointerCapture?.(e.pointerId);
+    syncTouchPointer(e.pointerId, e.clientX, e.clientY, true);
+  });
+  touchWrap.addEventListener("pointermove", (e) => {
+    if (!activeTouches.has(e.pointerId)) return;
+    e.preventDefault();
+    syncTouchPointer(e.pointerId, e.clientX, e.clientY, true);
+  });
+  const releaseTouchPointer = (e) => {
+    if (!activeTouches.has(e.pointerId)) return;
+    e.preventDefault();
+    syncTouchPointer(e.pointerId, e.clientX, e.clientY, false);
+  };
+  touchWrap.addEventListener("pointerup", releaseTouchPointer);
+  touchWrap.addEventListener("pointercancel", releaseTouchPointer);
 
   function triggerJump() {
-    if (!raidRun?.active) return;
+    if (!raidRun?.active || raidRun.paused) return;
     const p = raidRun.player;
     if (p.onGround || p.jumpsLeft > 0) {
       p.vy = p.suit.jump; p.onGround = false; p.jumpsLeft--;
@@ -1223,7 +1398,7 @@
   }
 
   function triggerSpecial() {
-    if (!raidRun?.active) return;
+    if (!raidRun?.active || raidRun.paused) return;
     const p = raidRun.player;
     if (p.specialCooldown > 0) return;
     p.specialCooldown = 10;
@@ -1236,17 +1411,18 @@
       });
     }
     if (p.addonKey === "beacon") {
+      AudioEngine.sfxBeam();
       const b = raidRun.boss;
       for (let i = -2; i <= 2; i++) {
         raidRun.bullets.push({ x: b.x + b.w / 2 + i * 38, y: 24, vx: 0, vy: 780, dmg: 45, color: "#38bdf8", radius: 7 });
       }
-      showToast("@nectarbytes Orbital Volley!");
+      showToast("Orbital Comb Volley!");
     }
     spawnBurst(p.x + p.w / 2, p.y + 24, "#fbbf24", 14);
   }
 
   function triggerHeal() {
-    if (!raidRun?.active) return;
+    if (!raidRun?.active || raidRun.paused) return;
     const p = raidRun.player;
     if (p.healCooldown > 0 || p.hp >= p.maxHp) return;
     p.healCooldown = 14;
@@ -1272,7 +1448,7 @@
   }
 
   function updateRaid(dt) {
-    if (!raidRun || !raidRun.active) return;
+    if (!raidRun || !raidRun.active || raidRun.paused) return;
     raidRun.elapsed += dt;
     raidRun.timeLeft = Math.max(0, LEG_DURATION_SEC - raidRun.elapsed);
     if (raidRun.timeLeft <= 0) { finishRaidLeg(); return; }
@@ -1323,7 +1499,10 @@
     const fireInterval = p.rapidTimer > 0 ? p.suit.fireRate * 0.58 : p.suit.fireRate;
     if (wantFire && p.fireCooldown <= 0) {
       p.fireCooldown = fireInterval;
-      AudioEngine.sfxShoot();
+      if (p.suitKey === "royal_guard") AudioEngine.sfxHeavyShoot();
+      else if (p.suitKey === "scout") AudioEngine.sfxArcShoot();
+      else AudioEngine.sfxShoot();
+
       raidRun.bullets.push({
         x: p.facing === 1 ? p.x + p.w : p.x - 10, y: p.y + 24,
         vx: 720 * p.facing, vy: 0, dmg: p.suit.dmg, color: p.suit.color, radius: 5
@@ -1346,6 +1525,7 @@
     }
 
     raidRun.allies.forEach((ally, idx) => {
+      if (isSummonableNectarBytesCharacter(ally.name)) return;
       ally.y = ARENA.groundY - 58;
       if (ally.ghostFrames.length > 0) {
         const fr = ally.ghostFrames[Math.min(ally.ghostFrames.length - 1, Math.floor(raidRun.elapsed / 0.25))];
@@ -1364,7 +1544,7 @@
       }
     });
 
-    // Boss movement & signature moves (no path indicators drawn on screen)
+    // Boss movement & signature moves
     b.flash = Math.max(0, b.flash - dt);
     const centerPlayer = p.x + p.w / 2;
     const centerBoss = b.x + b.w / 2;
@@ -1401,28 +1581,33 @@
         b.stateTimer = 0.62;
         const ad = b.actionData;
         if (ad.kind === "dive") {
+          AudioEngine.sfxDash();
           b.x = ad.targetX; b.y = ad.targetY;
           for (let s = -2; s <= 2; s++) {
             const ang = Math.PI * 0.5 + s * 0.25 + (b.facing === 1 ? -0.35 : 0.35);
-            raidRun.enemyShots.push({ x: b.x + b.w / 2, y: b.y + b.h / 2, vx: Math.cos(ang) * 480, vy: Math.sin(ang) * 480, r: 7, dmg: 16, color: "#f59e0b" });
+            raidRun.enemyShots.push({ x: b.x + b.w / 2, y: b.y + b.h / 2, vx: Math.cos(ang) * 480, vy: Math.sin(ang) * 480, r: 7, dmg: 14, color: "#f59e0b" });
           }
         } else if (ad.kind === "slam") {
+          AudioEngine.sfxPop();
           b.x = ad.targetX; b.y = ad.targetY;
-          raidRun.enemyShots.push({ x: b.x, y: ARENA.groundY - 16, vx: -580, vy: 0, r: 12, dmg: 18, color: "#22c55e" });
-          raidRun.enemyShots.push({ x: b.x + b.w, y: ARENA.groundY - 16, vx: 580, vy: 0, r: 12, dmg: 18, color: "#22c55e" });
+          raidRun.enemyShots.push({ x: b.x, y: ARENA.groundY - 16, vx: -580, vy: 0, r: 12, dmg: 16, color: "#22c55e" });
+          raidRun.enemyShots.push({ x: b.x + b.w, y: ARENA.groundY - 16, vx: 580, vy: 0, r: 12, dmg: 16, color: "#22c55e" });
           raidRun.covers.forEach(c => {
             if (c.hp > 0 && Math.abs((c.x + c.w / 2) - (b.x + b.w / 2)) < 160) c.hp = Math.max(0, c.hp - 50);
           });
         } else if (ad.kind === "charge") {
+          AudioEngine.sfxDash();
           b.y = ad.laneY; b.vx = ad.dir * 780;
           for (let m = -1; m <= 1; m++) {
-            raidRun.enemyShots.push({ x: b.x + b.w / 2, y: b.y + 20, vx: ad.dir * (290 + m * 120), vy: -500, gravity: 780, r: 9, dmg: 18, color: "#a855f7" });
+            raidRun.enemyShots.push({ x: b.x + b.w / 2, y: b.y + 20, vx: ad.dir * (290 + m * 120), vy: -500, gravity: 780, r: 9, dmg: 16, color: "#a855f7" });
           }
         } else if (ad.kind === "beam") {
+          AudioEngine.sfxBeam();
           for (let xOff = -420; xOff <= 420; xOff += 90) {
-            raidRun.enemyShots.push({ x: b.x + b.w / 2 + xOff, y: ad.laneY, vx: b.facing * 280, vy: 0, r: 9, dmg: 16, color: "#38bdf8" });
+            raidRun.enemyShots.push({ x: b.x + b.w / 2 + xOff, y: ad.laneY, vx: b.facing * 280, vy: 0, r: 9, dmg: 14, color: "#38bdf8" });
           }
           if (raidRun.minions.length < 3) {
+            AudioEngine.sfxSummon();
             raidRun.minions.push({ x: b.x + b.w / 2, y: ARENA.groundY - 38, w: 38, h: 38, vx: b.facing * 175, hp: 55 });
           }
         }
@@ -1440,7 +1625,7 @@
     }
 
     if (rectsOverlap(b, p)) {
-      damagePlayer(15);
+      damagePlayer(6);
     }
 
     for (const c of raidRun.covers) {
@@ -1463,7 +1648,7 @@
         raidRun.bullets.splice(i, 1);
         if (b.hp <= 0) {
           raidRun.score += 2500; b.hp = b.maxHp;
-          AudioEngine.sfxSpecial();
+          AudioEngine.sfxPop();
           showToast("BOSS PHASE BROKEN! +2,500 Score!");
           spawnBurst(b.x + b.w / 2, b.y + b.h / 2, "#fbbf24", 24);
         }
@@ -1474,7 +1659,11 @@
         const min = raidRun.minions[m];
         if (bul.x > min.x && bul.x < min.x + min.w && bul.y > min.y && bul.y < min.y + min.h) {
           min.hp -= bul.dmg; raidRun.bullets.splice(i, 1);
-          if (min.hp <= 0) { raidRun.score += 180; raidRun.minions.splice(m, 1); }
+          if (min.hp <= 0) {
+            AudioEngine.sfxPop();
+            raidRun.score += 180;
+            raidRun.minions.splice(m, 1);
+          }
           break;
         }
       }
@@ -1490,7 +1679,10 @@
       for (const c of raidRun.covers) {
         if (c.hp > 0 && sh.x + sh.r > c.x && sh.x - sh.r < c.x + c.w && sh.y + sh.r > c.y && sh.y - sh.r < c.y + c.h) {
           c.hp = Math.max(0, c.hp - sh.dmg);
-          if (c.hp === 0) c.respawnTimer = 14;
+          if (c.hp === 0) {
+            c.respawnTimer = 14;
+            AudioEngine.sfxPop();
+          }
           hitCover = true; break;
         }
       }
@@ -1505,7 +1697,7 @@
     for (const min of raidRun.minions) {
       min.vx = (p.x > min.x ? 1 : -1) * 155;
       min.x += min.vx * dt;
-      if (rectsOverlap(min, p)) damagePlayer(14);
+      if (rectsOverlap(min, p)) damagePlayer(8);
     }
 
     raidRun.pickupSpawnTimer -= dt;
@@ -1562,12 +1754,13 @@
     const p = raidRun.player;
     if (p.invuln > 0) return;
     if (p.shieldReady) {
-      p.shieldReady = false; p.shieldRecharge = 0; p.invuln = 0.8;
+      p.shieldReady = false; p.shieldRecharge = 0; p.invuln = 0.95;
       AudioEngine.sfxHeal();
       showToast("Aegis Comb Shield absorbed hit!");
       return;
     }
-    p.hp = Math.max(0, p.hp - amount); p.invuln = 0.65;
+    p.hp = Math.max(0, p.hp - amount);
+    p.invuln = 0.95;
     AudioEngine.sfxHurt();
     if (p.hp <= 0) finishRaidLeg();
   }
@@ -1586,7 +1779,6 @@
     ctx.save();
 
     if (c.kind === "comb") {
-      // Hexagonal wax comb wall
       ctx.fillStyle = ratio > 0.45 ? "#ca8a04" : "#92400e";
       ctx.strokeStyle = "#fde047";
       ctx.lineWidth = 2;
@@ -1604,7 +1796,6 @@
         }
       }
     } else if (c.kind === "resin") {
-      // Tapered amber/resin pillar with vertical striations
       ctx.fillStyle = ratio > 0.45 ? "#b45309" : "#7c2d12";
       ctx.strokeStyle = "#fb923c";
       ctx.lineWidth = 2;
@@ -1620,7 +1811,6 @@
       ctx.lineTo(c.x + c.w * 0.68, c.y + c.h - 6);
       ctx.stroke();
     } else if (c.kind === "chitin") {
-      // Wide armored chitin bunker slab with rivets
       ctx.fillStyle = ratio > 0.45 ? "#44403c" : "#292524";
       ctx.strokeStyle = "#a8a29e";
       ctx.lineWidth = 2;
@@ -1634,7 +1824,6 @@
         ctx.beginPath(); ctx.arc(rx, c.y + c.h - 8, 2.2, 0, Math.PI * 2); ctx.fill();
       });
     } else {
-      // Bastion gate / reinforced barricade with cross-brace
       ctx.fillStyle = ratio > 0.45 ? "#78350f" : "#451a03";
       ctx.strokeStyle = "#f59e0b";
       ctx.lineWidth = 2.5;
@@ -1650,7 +1839,6 @@
       ctx.stroke();
     }
 
-    // Compact durability bar above barrier
     ctx.fillStyle = "#140d07";
     ctx.fillRect(c.x, c.y - 8, c.w, 4);
     ctx.fillStyle = ratio > 0.45 ? "#4ade80" : "#ef4444";
@@ -1659,6 +1847,7 @@
   }
 
   function drawBeatriceCharacter(x, y, w, h, facing, suitKey, addonKey, label, opts = {}) {
+    if (!opts.isPlayer && isSummonableNectarBytesCharacter(label)) return;
     const suit = SUITS[suitKey] || SUITS.default;
     const sp = spriteCache[suit.sprite];
     ctx.save();
@@ -1725,7 +1914,7 @@
       const previewSuit = document.getElementById("suitSelect").value;
       const previewAddon = document.getElementById("addonSelect").value;
       createBreakableCovers().slice(0, 3).forEach(drawBarrier);
-      drawBeatriceCharacter(240, ARENA.groundY - 58, 44, 58, 1, previewSuit, previewAddon, appState.user || "beatrice", { shieldReady: previewAddon === "aegis" });
+      drawBeatriceCharacter(240, ARENA.groundY - 58, 44, 58, 1, previewSuit, previewAddon, appState.user || "beatrice", { shieldReady: previewAddon === "aegis", isPlayer: true });
 
       const bsp = spriteCache[bossCfg.sprite];
       if (bsp && bsp.ready && bsp.img) {
@@ -1769,10 +1958,10 @@
     }
 
     for (const ally of raidRun.allies) {
-      drawBeatriceCharacter(ally.x, ally.y, 44, 58, ally.facing, ally.suitKey, ally.addonKey, ally.name, { alpha: 0.85 });
+      drawBeatriceCharacter(ally.x, ally.y, 44, 58, ally.facing, ally.suitKey, ally.addonKey, ally.name, { alpha: 0.85, isPlayer: false });
     }
     const p = raidRun.player;
-    drawBeatriceCharacter(p.x, p.y, p.w, p.h, p.facing, p.suitKey, p.addonKey, p.name, { shieldReady: p.shieldReady, invuln: p.invuln });
+    drawBeatriceCharacter(p.x, p.y, p.w, p.h, p.facing, p.suitKey, p.addonKey, p.name, { shieldReady: p.shieldReady, invuln: p.invuln, isPlayer: true });
 
     for (const min of raidRun.minions) {
       ctx.fillStyle = "#dc2626";
@@ -1810,6 +1999,18 @@
     }
 
     ctx.restore();
+
+    if (raidRun.paused) {
+      ctx.fillStyle = "rgba(12, 10, 9, 0.65)";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = "#fbbf24";
+      ctx.font = "bold 26px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("RAID PAUSED", canvas.width / 2, canvas.height / 2 - 8);
+      ctx.fillStyle = "#f5f5f4";
+      ctx.font = "14px sans-serif";
+      ctx.fillText("Press P or click Resume to continue the 5:00 leg.", canvas.width / 2, canvas.height / 2 + 18);
+    }
   }
 
   let lastTs = performance.now();
