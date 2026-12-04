@@ -548,7 +548,7 @@
 
     <div class="controls">
       <input type="text" id="accountInput" placeholder="Hive username (auto-filled on Keychain login)" autocapitalize="none" autocorrect="off" />
-      <input type="text" id="symbolInput" value="ELIXIR" placeholder="Token symbol (e.g. ELIXIR, BEE, LEO)" autocapitalize="characters" autocorrect="off" style="max-width:190px;" />
+      <input type="text" id="symbolInput" value="" placeholder="Token symbol (e.g. ELIXIR, BEE, LEO)" autocapitalize="characters" autocorrect="off" style="max-width:190px;" />
       <button type="button" class="primary-btn" id="analyzeBtn" onclick="runTokenAnalysis()">Analyze Earnings</button>
     </div>
 
@@ -619,7 +619,7 @@
       <div class="metric-card">
         <div class="metric-label">Net Profit / Loss (P&amp;L)</div>
         <div class="metric-val" id="metricPnl">0.000000 SWAP.HIVE</div>
-        <div class="metric-sub" id="metricPnlUsd">Realized: +0.000000 · Unrealized: +0.000000</div>
+        <div class="metric-sub" id="metricPnlUsd">≈ $0.00 USD</div>
       </div>
       <div class="metric-card">
         <div class="metric-label">Hive-Engine Price</div>
@@ -628,9 +628,19 @@
       </div>
     </div>
 
-    <div class="extra-grid">
+    <div class="metrics-grid">
       <div class="metric-card">
-        <div class="metric-label">Staked vs. Liquid Breakdown</div>
+        <div class="metric-label">Realized P&amp;L (Locked In)</div>
+        <div class="metric-val" id="metricRealizedPnl">0.000000 SWAP.HIVE</div>
+        <div class="metric-sub" id="metricRealizedSub">From closed outflows vs. basis</div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-label">Unrealized P&amp;L (Open)</div>
+        <div class="metric-val" id="metricUnrealizedPnl">0.000000 SWAP.HIVE</div>
+        <div class="metric-sub" id="metricUnrealizedSub">Open holdings at current price</div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-label">Staked vs. Liquid Split</div>
         <div class="metric-val" id="metricStakeLiquidSplit">0.0% Staked / 0.0% Liquid</div>
         <div class="metric-sub" id="metricStakeLiquidVals">Stake: 0.000000 HIVE · Liquid: 0.000000 HIVE</div>
         <div class="split-bar">
@@ -746,7 +756,8 @@
         volume24h: 0,
         hiveUsd: 0.035
       },
-      ledger: []
+      ledger: [],
+      priorLedger: []
     };
 
     function stripLeadingAt(str) {
@@ -1036,7 +1047,7 @@
           contract: 'market',
           table: 'tradesHistory',
           query: { symbol: symbol },
-          limit: 40,
+          limit: 200,
           indexes: [{ index: '_id', descending: true }]
         },
         id: 4
@@ -1087,31 +1098,51 @@
       });
     }
 
-    function getReferencePriceAtTime(tsMs, progressRatio, fallbackPrice) {
+    function isEarnedRewardOp(op, fromAcct, toAcct, account) {
+      var lowOp = String(op || '').toLowerCase();
+      if (
+        lowOp.indexOf('mine') !== -1 ||
+        lowOp.indexOf('reward') !== -1 ||
+        lowOp.indexOf('curation') !== -1 ||
+        lowOp.indexOf('airdrop') !== -1 ||
+        lowOp.indexOf('claim') !== -1 ||
+        lowOp.indexOf('issue') !== -1 ||
+        lowOp.indexOf('interest') !== -1
+      ) {
+        return true;
+      }
+      if (toAcct === account && (!fromAcct || fromAcct === 'null' || fromAcct === 'hive-engine' || fromAcct === 'ssc-mainnet-hive')) {
+        return true;
+      }
+      return false;
+    }
+
+    function getHistoricalTradePriceAt(tsMs, fallbackPrice) {
       var base = fallbackPrice || state.market.lastPrice || 0;
       if (state.tradeHistory && state.tradeHistory.length > 0) {
-        var best = state.tradeHistory[0].price;
+        var matched = null;
         for (var i = 0; i < state.tradeHistory.length; i++) {
-          if (state.tradeHistory[i].tsMs && tsMs && state.tradeHistory[i].tsMs <= tsMs) {
-            best = state.tradeHistory[i].price;
+          var tr = state.tradeHistory[i];
+          if (tr.tsMs && tsMs && tr.tsMs <= tsMs) {
+            matched = tr.price;
+          } else if (tr.tsMs && tsMs && tr.tsMs > tsMs && matched === null) {
+            matched = tr.price;
+            break;
           }
         }
-        if (best > 0) return best;
+        if (matched !== null && matched > 0) return matched;
+        return state.tradeHistory[0].price;
       }
-      if (base > 0) {
-        var clamped = Math.min(1, Math.max(0, progressRatio || 0));
-        var driftFactor = 0.88 + (0.12 * clamped);
-        return Number((base * driftFactor).toFixed(8));
-      }
-      return 0;
+      return base;
     }
 
     function fetchTokenHistoryRecords(account, symbol, startMs, endMs, fallbackPrice) {
       var allRows = [];
       var offset = 0;
       var limit = 500;
-      var maxPages = 12;
+      var maxPages = 20;
       var refPrice = fallbackPrice || state.market.lastPrice || 0;
+      var lookbackStartMs = startMs - (90 * 86400000);
 
       function fetchPage() {
         if (allRows.length >= maxPages * limit) return Promise.resolve(allRows);
@@ -1133,7 +1164,7 @@
             }
             var oldestRow = rows[rows.length - 1];
             var oldestMs = oldestRow && oldestRow.timestamp ? Number(oldestRow.timestamp) * (Number(oldestRow.timestamp) < 2e12 ? 1000 : 1) : 0;
-            if (rows.length < limit || (oldestMs > 0 && oldestMs < startMs)) {
+            if (rows.length < limit || (oldestMs > 0 && oldestMs < lookbackStartMs)) {
               return allRows;
             }
             offset += rows.length;
@@ -1145,8 +1176,9 @@
       }
 
       return fetchPage().then(function (rows) {
-        var filtered = [];
-        var span = Math.max(1, endMs - startMs);
+        var periodFiltered = [];
+        var priorFiltered = [];
+
         for (var i = 0; i < rows.length; i++) {
           var r = rows[i];
           if (!r) continue;
@@ -1158,7 +1190,6 @@
             tsMs = Date.parse(rawTs.endsWith('Z') ? rawTs : rawTs + 'Z') || Number(rawTs) || 0;
             if (tsMs > 0 && tsMs < 2e12) tsMs *= 1000;
           }
-          if (tsMs && (tsMs < startMs || tsMs > endMs)) continue;
 
           var qty = Math.abs(parseFloat(r.quantity || r.amount) || 0);
           var op = String(r.operation || r.action || 'event').toLowerCase();
@@ -1174,70 +1205,111 @@
             direction = 'inflow';
           } else if (fromAcct === account && toAcct && toAcct !== account) {
             direction = 'outflow';
-          } else if (op.indexOf('mine') !== -1 || op.indexOf('reward') !== -1 || op.indexOf('curation') !== -1 || op.indexOf('airdrop') !== -1 || op.indexOf('issue') !== -1) {
+          } else if (isEarnedRewardOp(op, fromAcct, toAcct, account)) {
             direction = 'inflow';
           }
 
+          var earnedReward = direction === 'inflow' && isEarnedRewardOp(op, fromAcct, toAcct, account);
           var counterParty = direction === 'outflow' ? (toAcct || '—') : (fromAcct || toAcct || '—');
           var rawHiveVal = parseFloat(r.priceHive || r.volumeHive);
-          var hasExplicitHiveVal = isFinite(rawHiveVal) && rawHiveVal > 0;
-          var ratio = tsMs ? ((tsMs - startMs) / span) : (i / Math.max(1, rows.length));
-          var estUnitPrice = getReferencePriceAtTime(tsMs, ratio, refPrice);
-          var hiveValue = hasExplicitHiveVal ? rawHiveVal : (qty * estUnitPrice);
+          var hasExplicitHiveVal = isFinite(rawHiveVal) && rawHiveVal >= 0 && (r.priceHive !== undefined || r.volumeHive !== undefined);
+          var matchedPrice = getHistoricalTradePriceAt(tsMs, refPrice);
+          var hiveValue = hasExplicitHiveVal
+            ? rawHiveVal
+            : (earnedReward ? 0 : (qty * matchedPrice));
 
-          filtered.push({
+          var normalizedRow = {
             tsMs: tsMs || Date.now(),
             op: op,
             direction: direction,
+            earnedReward: earnedReward,
             counterParty: counterParty,
             qty: qty,
             hiveValue: hiveValue,
             hasExplicitHiveVal: hasExplicitHiveVal,
+            unitCostHive: earnedReward ? 0 : (hasExplicitHiveVal && qty > 0 ? (rawHiveVal / qty) : matchedPrice),
             memo: String(r.memo || '')
-          });
+          };
+
+          if (tsMs && tsMs < startMs) {
+            priorFiltered.push(normalizedRow);
+          } else if (!tsMs || (tsMs >= startMs && tsMs <= endMs)) {
+            periodFiltered.push(normalizedRow);
+          }
         }
 
-        filtered.sort(function (a, b) { return b.tsMs - a.tsMs; });
-        return filtered;
+        priorFiltered.sort(function (a, b) { return a.tsMs - b.tsMs; });
+        periodFiltered.sort(function (a, b) { return b.tsMs - a.tsMs; });
+        state.priorLedger = priorFiltered;
+        return periodFiltered;
       });
     }
 
-    function computeChronologicalBasis(ledgerRows, currentPrice) {
-      var asc = ledgerRows.slice().sort(function (a, b) { return a.tsMs - b.tsMs; });
-      var runningQty = 0;
-      var runningCostHive = 0;
-      var realizedPnlHive = 0;
-
-      for (var i = 0; i < asc.length; i++) {
-        var r = asc[i];
-        var unitHive = r.qty > 0 && r.hiveValue > 0 ? (r.hiveValue / r.qty) : (currentPrice || 0);
-        if (r.direction === 'inflow') {
-          runningQty += r.qty;
-          runningCostHive += r.qty * unitHive;
-        } else if (r.direction === 'outflow' && r.qty > 0) {
-          var avgCost = runningQty > 0 ? (runningCostHive / runningQty) : 0;
-          var soldQty = Math.min(runningQty > 0 ? runningQty : r.qty, r.qty);
-          var proceedsHive = r.hasExplicitHiveVal ? r.hiveValue : (r.qty * (currentPrice || avgCost));
-          var costOfSold = soldQty * avgCost;
-          realizedPnlHive += (proceedsHive - costOfSold);
-
-          if (runningQty > 0) {
-            runningQty = Math.max(0, runningQty - soldQty);
-            runningCostHive = Math.max(0, runningCostHive - costOfSold);
-          }
-        }
+    function stepBasisRow(acc, row, currentPrice) {
+      if (row.direction === 'inflow') {
+        var unitHive = row.earnedReward
+          ? 0
+          : (row.hasExplicitHiveVal && row.qty > 0
+              ? (row.hiveValue / row.qty)
+              : (typeof row.unitCostHive === 'number' ? row.unitCostHive : getHistoricalTradePriceAt(row.tsMs, currentPrice)));
+        acc.runningQty += row.qty;
+        acc.runningCostHive += row.qty * unitHive;
+        return unitHive;
       }
 
-      var avgBasisHive = runningQty > 0 ? (runningCostHive / runningQty) : 0;
+      if (row.direction === 'outflow' && row.qty > 0) {
+        var avgCost = acc.runningQty > 0 ? (acc.runningCostHive / acc.runningQty) : 0;
+        var soldQty = Math.min(acc.runningQty > 0 ? acc.runningQty : row.qty, row.qty);
+        var salePrice = row.hasExplicitHiveVal && row.qty > 0
+          ? (row.hiveValue / row.qty)
+          : getHistoricalTradePriceAt(row.tsMs, currentPrice);
+        var proceedsHive = row.hasExplicitHiveVal ? row.hiveValue : (row.qty * salePrice);
+        var costOfSold = soldQty * avgCost;
+        acc.realizedPnlHive += (proceedsHive - costOfSold);
+
+        if (acc.runningQty > 0) {
+          acc.runningQty = Math.max(0, acc.runningQty - soldQty);
+          acc.runningCostHive = Math.max(0, acc.runningCostHive - costOfSold);
+        }
+        return salePrice;
+      }
+
+      return getHistoricalTradePriceAt(row.tsMs, currentPrice);
+    }
+
+    function computeChronologicalBasis(ledgerRows, currentPrice, priorRows) {
+      var seed = {
+        runningQty: 0,
+        runningCostHive: 0,
+        realizedPnlHive: 0
+      };
+
+      var priorAsc = (priorRows || state.priorLedger || []).slice().sort(function (a, b) { return a.tsMs - b.tsMs; });
+      for (var p = 0; p < priorAsc.length; p++) {
+        stepBasisRow(seed, priorAsc[p], currentPrice);
+      }
+
+      var acc = {
+        runningQty: seed.runningQty,
+        runningCostHive: seed.runningCostHive,
+        realizedPnlHive: 0
+      };
+
+      var asc = ledgerRows.slice().sort(function (a, b) { return a.tsMs - b.tsMs; });
+      for (var i = 0; i < asc.length; i++) {
+        stepBasisRow(acc, asc[i], currentPrice);
+      }
+
+      var avgBasisHive = acc.runningQty > 0 ? (acc.runningCostHive / acc.runningQty) : 0;
       var markPrice = currentPrice || avgBasisHive || 0;
-      var unrealizedPnlHive = (runningQty * markPrice) - runningCostHive;
-      var totalNetPnlHive = realizedPnlHive + unrealizedPnlHive;
+      var unrealizedPnlHive = (acc.runningQty * markPrice) - acc.runningCostHive;
+      var totalNetPnlHive = acc.realizedPnlHive + unrealizedPnlHive;
 
       return {
         avgBasisHive: avgBasisHive,
-        runningQty: runningQty,
-        runningCostHive: runningCostHive,
-        realizedPnlHive: realizedPnlHive,
+        runningQty: acc.runningQty,
+        runningCostHive: acc.runningCostHive,
+        realizedPnlHive: acc.realizedPnlHive,
         unrealizedPnlHive: unrealizedPnlHive,
         totalNetPnlHive: totalNetPnlHive
       };
@@ -1247,22 +1319,34 @@
       var asc = ledgerRows.slice().sort(function (a, b) { return a.tsMs - b.tsMs; });
       var dayMap = {};
       var dayOrder = [];
-      var span = Math.max(1, endMs - startMs);
 
       function getDayKey(ms) {
         return formatDateInputValue(ms || Date.now());
       }
+
+      var priorAsc = (state.priorLedger || []).slice().sort(function (a, b) { return a.tsMs - b.tsMs; });
+      var basisAcc = {
+        runningQty: 0,
+        runningCostHive: 0,
+        realizedPnlHive: 0
+      };
+      for (var p = 0; p < priorAsc.length; p++) {
+        stepBasisRow(basisAcc, priorAsc[p], currentPrice);
+      }
+      basisAcc.realizedPnlHive = 0;
 
       if (!asc.length) {
         var kStart = getDayKey(startMs);
         var kEnd = getDayKey(endMs);
         state.stakedDeltaPeriod = 0;
         var baseStake = Number((currentStake || 0).toFixed(4));
-        var startP = Number(((currentPrice || 0) * 0.9).toFixed(8));
-        var endP = Number((currentPrice || 0).toFixed(8));
+        var startP = Number((getHistoricalTradePriceAt(startMs, currentPrice) || currentPrice || 0).toFixed(8));
+        var endP = Number((currentPrice || startP || 0).toFixed(8));
+        var startUnreal = (basisAcc.runningQty * startP) - basisAcc.runningCostHive;
+        var endUnreal = (basisAcc.runningQty * endP) - basisAcc.runningCostHive;
         return [
-          { label: kStart, staked: baseStake, pnl: 0, earnings: 0, price: startP },
-          { label: kEnd, staked: baseStake, pnl: Number((baseStake * (endP - startP)).toFixed(6)), earnings: 0, price: endP }
+          { label: kStart, staked: baseStake, pnl: Number(startUnreal.toFixed(6)), earnings: 0, price: startP },
+          { label: kEnd, staked: baseStake, pnl: Number(endUnreal.toFixed(6)), earnings: 0, price: endP }
         ];
       }
 
@@ -1275,9 +1359,6 @@
 
       var runningStake = Math.max(0, (currentStake || 0) - netStakeChangeInPeriod);
       var cumEarnedQty = 0;
-      var runningQty = 0;
-      var runningCostHive = 0;
-      var realizedPnlHive = 0;
 
       for (var i = 0; i < asc.length; i++) {
         var row = asc[i];
@@ -1293,30 +1374,14 @@
           runningStake = Math.max(0, runningStake - row.qty);
         }
 
-        var ratio = (row.tsMs - startMs) / span;
-        var stepPrice = row.hasExplicitHiveVal && row.qty > 0
-          ? (row.hiveValue / row.qty)
-          : getReferencePriceAtTime(row.tsMs, ratio, currentPrice);
-        var activeMark = currentPrice || stepPrice || 0;
-
+        var stepPrice = stepBasisRow(basisAcc, row, currentPrice);
         if (row.direction === 'inflow') {
           cumEarnedQty += row.qty;
-          runningQty += row.qty;
-          runningCostHive += row.qty * stepPrice;
-        } else if (row.direction === 'outflow' && row.qty > 0) {
-          var avgCost = runningQty > 0 ? (runningCostHive / runningQty) : 0;
-          var soldQty = Math.min(runningQty > 0 ? runningQty : row.qty, row.qty);
-          var proceeds = row.hasExplicitHiveVal ? row.hiveValue : (row.qty * (stepPrice || currentPrice || avgCost));
-          var costSold = soldQty * avgCost;
-          realizedPnlHive += (proceeds - costSold);
-          if (runningQty > 0) {
-            runningQty = Math.max(0, runningQty - soldQty);
-            runningCostHive = Math.max(0, runningCostHive - costSold);
-          }
         }
 
-        var unrealized = (runningQty * activeMark) - runningCostHive;
-        var netPnlHive = realizedPnlHive + unrealized;
+        var activeMark = currentPrice || stepPrice || 0;
+        var unrealized = (basisAcc.runningQty * activeMark) - basisAcc.runningCostHive;
+        var netPnlHive = basisAcc.realizedPnlHive + unrealized;
 
         dayMap[dk].staked = Number(runningStake.toFixed(6));
         dayMap[dk].earnings = Number(cumEarnedQty.toFixed(6));
@@ -1325,6 +1390,14 @@
       }
 
       return dayOrder.map(function (k) { return dayMap[k]; });
+    }
+
+    function formatSignedHive(val) {
+      return (val >= 0 ? '+' : '') + val.toFixed(6) + ' SWAP.HIVE';
+    }
+
+    function formatSignedUsd(val) {
+      return (val >= 0 ? '+$' : '-$') + Math.abs(val).toFixed(2) + ' USD';
     }
 
     function renderAnalysisSummary(account, symbol, ledgerRows) {
@@ -1351,7 +1424,7 @@
       var hiveUsd = state.market.hiveUsd || 0.035;
       var earnedHive = earnedQty * price;
 
-      var basisInfo = computeChronologicalBasis(ledgerRows, price);
+      var basisInfo = computeChronologicalBasis(ledgerRows, price, state.priorLedger);
       var pnlHive = basisInfo.totalNetPnlHive;
       var pnlUsd = pnlHive * hiveUsd;
 
@@ -1362,6 +1435,10 @@
       var earnedSubEl = document.getElementById('metricEarnedVal');
       var pnlEl = document.getElementById('metricPnl');
       var pnlUsdEl = document.getElementById('metricPnlUsd');
+      var realizedEl = document.getElementById('metricRealizedPnl');
+      var realizedSubEl = document.getElementById('metricRealizedSub');
+      var unrealizedEl = document.getElementById('metricUnrealizedPnl');
+      var unrealizedSubEl = document.getElementById('metricUnrealizedSub');
       var liqOutEl = document.getElementById('liquidOutflowLabel');
       var mPriceEl = document.getElementById('metricMarketPrice');
       var mUsdEl = document.getElementById('metricMarketUsd');
@@ -1377,14 +1454,27 @@
       if (earnedSubEl) earnedSubEl.textContent = '≈ ' + earnedHive.toFixed(6) + ' SWAP.HIVE';
 
       if (pnlEl) {
-        pnlEl.textContent = (pnlHive >= 0 ? '+' : '') + pnlHive.toFixed(6) + ' SWAP.HIVE';
+        pnlEl.textContent = formatSignedHive(pnlHive);
         pnlEl.className = 'metric-val ' + (pnlHive > 0 ? 'pos-text' : (pnlHive < 0 ? 'neg-text' : ''));
       }
       if (pnlUsdEl) {
-        var rSign = basisInfo.realizedPnlHive >= 0 ? '+' : '';
-        var uSign = basisInfo.unrealizedPnlHive >= 0 ? '+' : '';
-        var uUsdStr = (pnlUsd >= 0 ? '+$' : '-$') + Math.abs(pnlUsd).toFixed(2);
-        pnlUsdEl.textContent = '≈ ' + uUsdStr + ' USD · R: ' + rSign + basisInfo.realizedPnlHive.toFixed(4) + ' · U: ' + uSign + basisInfo.unrealizedPnlHive.toFixed(4);
+        pnlUsdEl.textContent = '≈ ' + formatSignedUsd(pnlUsd);
+      }
+
+      if (realizedEl) {
+        realizedEl.textContent = formatSignedHive(basisInfo.realizedPnlHive);
+        realizedEl.className = 'metric-val ' + (basisInfo.realizedPnlHive > 0 ? 'pos-text' : (basisInfo.realizedPnlHive < 0 ? 'neg-text' : ''));
+      }
+      if (realizedSubEl) {
+        realizedSubEl.textContent = '≈ ' + formatSignedUsd(basisInfo.realizedPnlHive * hiveUsd) + ' · Closed outflows';
+      }
+
+      if (unrealizedEl) {
+        unrealizedEl.textContent = formatSignedHive(basisInfo.unrealizedPnlHive);
+        unrealizedEl.className = 'metric-val ' + (basisInfo.unrealizedPnlHive > 0 ? 'pos-text' : (basisInfo.unrealizedPnlHive < 0 ? 'neg-text' : ''));
+      }
+      if (unrealizedSubEl) {
+        unrealizedSubEl.textContent = '≈ ' + formatSignedUsd(basisInfo.unrealizedPnlHive * hiveUsd) + ' · Open holdings';
       }
 
       var totalHoldings = state.balances.stake + state.balances.liquid;
@@ -1497,7 +1587,7 @@
           if (!state.market.lastPrice && ledgerRows.length > 0) {
             var sumP = 0, cntP = 0;
             for (var k = 0; k < ledgerRows.length; k++) {
-              if (ledgerRows[k].qty > 0 && ledgerRows[k].hiveValue > 0) {
+              if (!ledgerRows[k].earnedReward && ledgerRows[k].qty > 0 && ledgerRows[k].hiveValue > 0) {
                 sumP += ledgerRows[k].hiveValue / ledgerRows[k].qty;
                 cntP++;
               }
