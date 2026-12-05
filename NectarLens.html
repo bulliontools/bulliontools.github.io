@@ -542,7 +542,7 @@
         <div id="headerKcStatus"></div>
       </div>
     </div>
-    <p class="subtitle">Track staked holdings over time, analyze token earnings, staked-vs-liquid split, multi-node full-history chronological cost basis, pool swaps, and stake, unstake, or transfer tokens via Hive Keychain.</p>
+    <p class="subtitle">Track staked holdings over time, analyze token earnings, staked-vs-liquid split, FIFO buy-to-sell chronological cost basis, pool swaps, and stake, unstake, or transfer tokens via Hive Keychain.</p>
   </header>
 
   <div class="panel" id="controlsAndChartPanel">
@@ -630,14 +630,14 @@
 
       <div class="metrics-grid">
         <div class="metric-card">
-          <div class="metric-label">Realized P&amp;L (Locked In)</div>
+          <div class="metric-label">Realized P&amp;L (FIFO Matched)</div>
           <div class="metric-val" id="metricRealizedPnl">0.000000 SWAP.HIVE</div>
-          <div class="metric-sub" id="metricRealizedSub">From closed outflows &amp; swaps</div>
+          <div class="metric-sub" id="metricRealizedSub">Buy dates matched to sell/swap dates</div>
         </div>
         <div class="metric-card">
-          <div class="metric-label">Unrealized P&amp;L (Open)</div>
+          <div class="metric-label">Unrealized P&amp;L (Open Lots)</div>
           <div class="metric-val" id="metricUnrealizedPnl">0.000000 SWAP.HIVE</div>
-          <div class="metric-sub" id="metricUnrealizedSub">Open holdings at current price</div>
+          <div class="metric-sub" id="metricUnrealizedSub">Remaining open lots at current price</div>
         </div>
         <div class="metric-card">
           <div class="metric-label">Staked vs. Liquid Split</div>
@@ -649,7 +649,7 @@
           </div>
         </div>
         <div class="metric-card">
-          <div class="metric-label">Chronological Cost Basis</div>
+          <div class="metric-label">FIFO Cost Basis</div>
           <div class="metric-val pos-text" id="metricCostBasis">0.000000 Avg Basis</div>
           <div class="metric-sub" id="metricCostBasisDetail">Remaining tracked basis: 0.000000 SWAP.HIVE</div>
         </div>
@@ -1139,6 +1139,12 @@
       return false;
     }
 
+    function isRealizedSaleOrSwapOp(op, isSwap) {
+      if (isSwap) return true;
+      var lowOp = String(op || '').toLowerCase();
+      return lowOp.indexOf('market_sell') !== -1 || lowOp === 'sell' || lowOp.indexOf('sell') !== -1;
+    }
+
     function getHistoricalTradePriceAt(tsMs, fallbackPrice) {
       var base = typeof fallbackPrice === 'number' && isFinite(fallbackPrice) && fallbackPrice > 0
         ? fallbackPrice
@@ -1172,13 +1178,16 @@
 
     function getHistoryRowUniqueKey(r) {
       if (!r) return '';
-      if (r._id !== undefined && r._id !== null) return 'id:' + String(r._id);
-      var tx = String(r.transactionId || r.txId || r.trx_id || '');
-      var op = String(r.operation || r.action || '');
-      var sym = String(r.symbol || '');
-      var qty = String(r.quantity || r.amount || '');
-      var ts = String(r.timestamp || '');
-      return tx + '|' + op + '|' + sym + '|' + qty + '|' + ts;
+      var tx = String(r.transactionId || r.txId || r.trx_id || '').trim();
+      var op = String(r.operation || r.action || '').toLowerCase().trim();
+      var sym = String(r.symbol || '').toUpperCase().trim();
+      var qty = Math.abs(parseFloat(r.quantity || r.amount) || 0).toFixed(6);
+      var tsSec = Math.round(parseRowTimestampMs(r) / 1000);
+      if (tx) return 'tx:' + tx + '|' + op + '|' + sym + '|' + qty;
+      if (r._id !== undefined && r._id !== null && String(r._id).indexOf('trade_') !== 0) {
+        return 'id:' + String(r._id);
+      }
+      return 'row:' + op + '|' + sym + '|' + qty + '|' + tsSec;
     }
 
     function fetchHistoryFromSingleBase(baseUrl, account, symbol, maxPages) {
@@ -1417,10 +1426,11 @@
         for (var e = 0; e < rows.length; e++) {
           var er = rows[e];
           var eOp = String(er.operation || er.action || '').toLowerCase();
-          if (eOp.indexOf('market_buy') !== -1 || eOp.indexOf('market_sell') !== -1) {
+          if (eOp.indexOf('market_buy') !== -1 || eOp.indexOf('market_sell') !== -1 || eOp === 'buy' || eOp === 'sell') {
             var eTsSec = Math.round(parseRowTimestampMs(er) / 1000);
             var eQty = Math.abs(parseFloat(er.quantity || er.amount) || 0).toFixed(4);
-            existingTradeSignatures[eOp + '|' + eTsSec + '|' + eQty] = true;
+            var normOp = (eOp.indexOf('buy') !== -1) ? 'buy' : 'sell';
+            existingTradeSignatures[normOp + '|' + eTsSec + '|' + eQty] = true;
             if (er.transactionId) existingTradeSignatures['tx|' + String(er.transactionId)] = true;
           }
         }
@@ -1430,7 +1440,8 @@
           var tOp = String(tr.operation || '').toLowerCase();
           var tTsSec = Math.round(parseRowTimestampMs(tr) / 1000);
           var tQty = Math.abs(parseFloat(tr.quantity || 0)).toFixed(4);
-          var sig = tOp + '|' + tTsSec + '|' + tQty;
+          var normTOp = (tOp.indexOf('buy') !== -1) ? 'buy' : 'sell';
+          var sig = normTOp + '|' + tTsSec + '|' + tQty;
           var txSig = tr.transactionId ? ('tx|' + String(tr.transactionId)) : '';
           if (existingTradeSignatures[sig] || (txSig && existingTradeSignatures[txSig])) continue;
           rows.push(tr);
@@ -1439,12 +1450,14 @@
         var swapHiveMap = buildSwapHiveLegMap(allSymbolRows, symbol);
         var periodFiltered = [];
         var priorFiltered = [];
+        var seenNormalized = {};
 
         for (var i = 0; i < rows.length; i++) {
           var r = rows[i];
           if (!r) continue;
           var tsMs = parseRowTimestampMs(r);
           var qty = Math.abs(parseFloat(r.quantity || r.amount) || 0);
+          if (qty <= 0) continue;
           var op = String(r.operation || r.action || 'event').toLowerCase();
           var memo = String(r.memo || '');
           var fromAcct = stripLeadingAt(r.from || r.account || '');
@@ -1467,6 +1480,10 @@
           } else if (isEarnedRewardOp(op, fromAcct, toAcct, account)) {
             direction = 'inflow';
           }
+
+          var dedupNormKey = direction + '|' + qty.toFixed(6) + '|' + Math.round((tsMs || 0) / 1000) + '|' + (String(r.transactionId || '').trim() || op);
+          if (seenNormalized[dedupNormKey]) continue;
+          seenNormalized[dedupNormKey] = true;
 
           var earnedReward = !isSwap && direction === 'inflow' && isEarnedRewardOp(op, fromAcct, toAcct, account);
           var counterParty = direction === 'outflow' ? (toAcct || '—') : (fromAcct || toAcct || '—');
@@ -1526,78 +1543,121 @@
       });
     }
 
-    function stepBasisRow(acc, row, currentPrice) {
-      if (row.direction === 'inflow') {
-        var unitHive = row.earnedReward
-          ? 0
-          : (row.hasExplicitHiveVal && row.qty > 0
-              ? (row.hiveValue / row.qty)
-              : (typeof row.unitCostHive === 'number' && row.unitCostHive > 0
-                  ? row.unitCostHive
-                  : getHistoricalTradePriceAt(row.tsMs, currentPrice)));
-        var rowCostHive = row.qty * unitHive;
-
-        if (row.earnedReward) {
-          acc.earnedQty += row.qty;
-          acc.earnedMarketHive += row.qty * (currentPrice || 0);
-        } else {
-          acc.purchasedQty += row.qty;
-          acc.purchasedCostHive += rowCostHive;
-        }
-
-        acc.runningQty += row.qty;
-        acc.runningCostHive += rowCostHive;
-        return unitHive;
-      }
-
-      if (row.direction === 'outflow' && row.qty > 0) {
-        var avgCost = acc.runningQty > 0 ? (acc.runningCostHive / acc.runningQty) : 0;
-        var hasTrackedBasis = acc.runningQty > 0;
-        var soldQty = hasTrackedBasis ? Math.min(acc.runningQty, row.qty) : row.qty;
-        var salePrice = row.hasExplicitHiveVal && row.qty > 0
-          ? (row.hiveValue / row.qty)
-          : getHistoricalTradePriceAt(row.tsMs, currentPrice);
-        var proceedsHive = row.hasExplicitHiveVal ? row.hiveValue : (row.qty * salePrice);
-        var costOfSold = hasTrackedBasis ? (soldQty * avgCost) : 0;
-
-        acc.realizedPnlHive += (proceedsHive - costOfSold);
-
-        if (hasTrackedBasis) {
-          acc.runningQty = Math.max(0, acc.runningQty - soldQty);
-          acc.runningCostHive = Math.max(0, acc.runningCostHive - costOfSold);
-        }
-        return salePrice;
-      }
-
-      return getHistoricalTradePriceAt(row.tsMs, currentPrice);
-    }
-
     function createBasisAccumulator() {
       return {
+        lots: [],
         runningQty: 0,
         runningCostHive: 0,
         realizedPnlHive: 0,
         earnedQty: 0,
-        earnedMarketHive: 0,
         purchasedQty: 0,
         purchasedCostHive: 0
       };
     }
 
-    function computeChronologicalBasis(ledgerRows, currentPrice, priorRows) {
-      var seed = createBasisAccumulator();
-      var priorAsc = (priorRows || state.priorLedger || []).slice().sort(function (a, b) { return a.tsMs - b.tsMs; });
-      for (var p = 0; p < priorAsc.length; p++) {
-        stepBasisRow(seed, priorAsc[p], currentPrice);
+    function syncLotTotals(acc) {
+      var q = 0;
+      var c = 0;
+      for (var i = 0; i < acc.lots.length; i++) {
+        q += acc.lots[i].qty;
+        c += acc.lots[i].qty * acc.lots[i].unitHive;
+      }
+      acc.runningQty = Math.max(0, q);
+      acc.runningCostHive = Math.max(0, c);
+    }
+
+    function stepBasisRow(acc, row, currentPrice, trackRealized) {
+      var shouldRecordRealized = trackRealized !== false;
+
+      if (row.direction === 'inflow' && row.qty > 0) {
+        var unitHive = row.earnedReward
+          ? 0
+          : (row.hasExplicitHiveVal && row.qty > 0
+              ? (row.hiveValue / row.qty)
+              : (typeof row.unitCostHive === 'number' && row.unitCostHive >= 0
+                  ? row.unitCostHive
+                  : getHistoricalTradePriceAt(row.tsMs, currentPrice)));
+
+        if (row.earnedReward) {
+          acc.earnedQty += row.qty;
+        } else {
+          acc.purchasedQty += row.qty;
+          acc.purchasedCostHive += row.qty * unitHive;
+        }
+
+        acc.lots.push({
+          tsMs: row.tsMs || 0,
+          qty: row.qty,
+          unitHive: unitHive,
+          earnedReward: Boolean(row.earnedReward)
+        });
+        syncLotTotals(acc);
+        return unitHive;
       }
 
+      if (row.direction === 'outflow' && row.qty > 0) {
+        var isSaleOrSwap = isRealizedSaleOrSwapOp(row.op, row.isSwap);
+        var saleUnitPrice = row.hasExplicitHiveVal && row.qty > 0
+          ? (row.hiveValue / row.qty)
+          : getHistoricalTradePriceAt(row.tsMs, currentPrice);
+        var remainingToConsume = row.qty;
+        var matchedCostHive = 0;
+        var matchedQty = 0;
+
+        for (var i = 0; i < acc.lots.length && remainingToConsume > 1e-12; i++) {
+          var lot = acc.lots[i];
+          if (lot.qty <= 0) continue;
+          if (lot.tsMs && row.tsMs && lot.tsMs > row.tsMs) continue;
+          var take = Math.min(lot.qty, remainingToConsume);
+          matchedQty += take;
+          matchedCostHive += take * lot.unitHive;
+          lot.qty -= take;
+          remainingToConsume -= take;
+        }
+
+        if (remainingToConsume > 1e-12) {
+          for (var j = 0; j < acc.lots.length && remainingToConsume > 1e-12; j++) {
+            var anyLot = acc.lots[j];
+            if (anyLot.qty <= 0) continue;
+            var takeAny = Math.min(anyLot.qty, remainingToConsume);
+            matchedQty += takeAny;
+            matchedCostHive += takeAny * anyLot.unitHive;
+            anyLot.qty -= takeAny;
+            remainingToConsume -= takeAny;
+          }
+        }
+
+        acc.lots = acc.lots.filter(function (l) { return l.qty > 1e-9; });
+        syncLotTotals(acc);
+
+        if (isSaleOrSwap && shouldRecordRealized && matchedQty > 0) {
+          var proceedsForMatched = row.hasExplicitHiveVal && row.qty > 0
+            ? (row.hiveValue * (matchedQty / row.qty))
+            : (matchedQty * saleUnitPrice);
+          acc.realizedPnlHive += (proceedsForMatched - matchedCostHive);
+        }
+
+        return saleUnitPrice;
+      }
+
+      return getHistoricalTradePriceAt(row.tsMs, currentPrice);
+    }
+
+    function computeChronologicalBasis(ledgerRows, currentPrice, priorRows) {
       var acc = createBasisAccumulator();
-      acc.runningQty = seed.runningQty;
-      acc.runningCostHive = seed.runningCostHive;
+      var priorAsc = (priorRows || state.priorLedger || []).slice().sort(function (a, b) { return a.tsMs - b.tsMs; });
+      for (var p = 0; p < priorAsc.length; p++) {
+        stepBasisRow(acc, priorAsc[p], currentPrice, false);
+      }
+
+      acc.realizedPnlHive = 0;
+      acc.earnedQty = 0;
+      acc.purchasedQty = 0;
+      acc.purchasedCostHive = 0;
 
       var asc = ledgerRows.slice().sort(function (a, b) { return a.tsMs - b.tsMs; });
       for (var i = 0; i < asc.length; i++) {
-        stepBasisRow(acc, asc[i], currentPrice);
+        stepBasisRow(acc, asc[i], currentPrice, true);
       }
 
       var avgBasisHive = acc.runningQty > 0 ? (acc.runningCostHive / acc.runningQty) : 0;
@@ -1630,7 +1690,7 @@
       var priorAsc = (state.priorLedger || []).slice().sort(function (a, b) { return a.tsMs - b.tsMs; });
       var basisAcc = createBasisAccumulator();
       for (var p = 0; p < priorAsc.length; p++) {
-        stepBasisRow(basisAcc, priorAsc[p], currentPrice);
+        stepBasisRow(basisAcc, priorAsc[p], currentPrice, false);
       }
       basisAcc.realizedPnlHive = 0;
 
@@ -1674,7 +1734,7 @@
             runningStake = Math.max(0, runningStake - row.qty);
           }
 
-          var stepPrice = stepBasisRow(basisAcc, row, currentPrice);
+          var stepPrice = stepBasisRow(basisAcc, row, currentPrice, true);
           if (row.direction === 'inflow') {
             cumEarnedQty += row.qty;
           }
@@ -1778,7 +1838,7 @@
         realizedEl.className = 'metric-val ' + (basisInfo.realizedPnlHive > 0 ? 'pos-text' : (basisInfo.realizedPnlHive < 0 ? 'neg-text' : ''));
       }
       if (realizedSubEl) {
-        realizedSubEl.textContent = '≈ ' + formatSignedUsd(basisInfo.realizedPnlHive * hiveUsd) + ' · Closed outflows & swaps';
+        realizedSubEl.textContent = '≈ ' + formatSignedUsd(basisInfo.realizedPnlHive * hiveUsd) + ' · FIFO sells & swaps';
       }
 
       if (unrealizedEl) {
@@ -1786,7 +1846,7 @@
         unrealizedEl.className = 'metric-val ' + (basisInfo.unrealizedPnlHive > 0 ? 'pos-text' : (basisInfo.unrealizedPnlHive < 0 ? 'neg-text' : ''));
       }
       if (unrealizedSubEl) {
-        unrealizedSubEl.textContent = '≈ ' + formatSignedUsd(basisInfo.unrealizedPnlHive * hiveUsd) + ' · Open holdings';
+        unrealizedSubEl.textContent = '≈ ' + formatSignedUsd(basisInfo.unrealizedPnlHive * hiveUsd) + ' · Open lots';
       }
 
       var totalHoldings = state.balances.stake + state.balances.liquid;
@@ -1813,7 +1873,7 @@
         basisEl.textContent = basisInfo.avgBasisHive.toFixed(6) + ' SWAP.HIVE / ' + symbol;
       }
       if (basisDetailEl) {
-        basisDetailEl.textContent = 'Remaining tracked basis (' + basisInfo.runningQty.toFixed(prec) + ' ' + symbol + '): ' + basisInfo.runningCostHive.toFixed(6) + ' SWAP.HIVE · Bought: ' + basisInfo.purchasedCostHive.toFixed(6) + ' HIVE';
+        basisDetailEl.textContent = 'Open FIFO lots (' + basisInfo.runningQty.toFixed(prec) + ' ' + symbol + '): ' + basisInfo.runningCostHive.toFixed(6) + ' SWAP.HIVE · Bought: ' + basisInfo.purchasedCostHive.toFixed(6) + ' HIVE';
       }
 
       if (liqOutEl) {
@@ -1883,7 +1943,7 @@
 
       var btn = document.getElementById('analyzeBtn');
       if (btn) btn.disabled = true;
-      setStatus('Scanning multi-node history & contract trades for ' + symbol + ' purchases, earnings, staked holdings, and P&L for @' + account + '...', false);
+      setStatus('Scanning multi-node history & FIFO buy/sell lots for ' + symbol + ' for @' + account + '...', false);
 
       Promise.all([
         fetchTokenBalanceAndPrecision(account, symbol),
