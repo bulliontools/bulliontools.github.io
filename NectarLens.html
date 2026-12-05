@@ -451,6 +451,8 @@
 
     .ledger-table-wrap {
       overflow-x: auto;
+      max-height: 560px;
+      overflow-y: auto;
       border: 1px solid var(--border);
       border-radius: 10px;
       background: var(--surface-2);
@@ -467,6 +469,9 @@
       white-space: nowrap;
     }
     table.ledger-table th {
+      position: sticky;
+      top: 0;
+      z-index: 2;
       background: var(--surface-1);
       color: var(--text-muted);
       font-weight: 700;
@@ -537,7 +542,7 @@
         <div id="headerKcStatus"></div>
       </div>
     </div>
-    <p class="subtitle">Track staked holdings over time, analyze token earnings, staked-vs-liquid split, full-history chronological cost basis, pool swaps, and stake, unstake, or transfer tokens via Hive Keychain.</p>
+    <p class="subtitle">Track staked holdings over time, analyze token earnings, staked-vs-liquid split, multi-node full-history chronological cost basis, pool swaps, and stake, unstake, or transfer tokens via Hive Keychain.</p>
   </header>
 
   <div class="panel" id="controlsAndChartPanel">
@@ -729,7 +734,8 @@
     ];
     var HIVE_ENGINE_HISTORY_ENDPOINTS = [
       'https://history.hive-engine.com/accountHistory',
-      'https://api.hive-engine.com/rpc/history'
+      'https://accounts.hive-engine.com/accountHistory',
+      'https://he.atexoras.com:8443/accountHistory'
     ];
 
     var state = {
@@ -1152,41 +1158,6 @@
       return base;
     }
 
-    function fetchAccountAllSymbolsHistory(account) {
-      var allRows = [];
-      var offset = 0;
-      var limit = 500;
-      var maxPages = 60;
-
-      function fetchPage() {
-        if (allRows.length >= maxPages * limit) return Promise.resolve(allRows);
-        var url = HIVE_ENGINE_HISTORY_ENDPOINTS[0] +
-          '?account=' + encodeURIComponent(account) +
-          '&limit=' + limit +
-          '&offset=' + offset;
-
-        return fetch(url)
-          .then(function (res) {
-            if (!res.ok) throw new Error('All-symbol history HTTP ' + res.status);
-            return res.json();
-          })
-          .then(function (rows) {
-            if (!Array.isArray(rows) || rows.length === 0) return allRows;
-            for (var i = 0; i < rows.length; i++) {
-              allRows.push(rows[i]);
-            }
-            if (rows.length < limit) {
-              return allRows;
-            }
-            offset += rows.length;
-            return fetchPage();
-          })
-          .catch(function () { return allRows; });
-      }
-
-      return fetchPage();
-    }
-
     function parseRowTimestampMs(r) {
       var rawTs = r && r.timestamp;
       if (typeof rawTs === 'number') {
@@ -1197,6 +1168,156 @@
         return parsed > 0 && parsed < 2e12 ? parsed * 1000 : parsed;
       }
       return 0;
+    }
+
+    function getHistoryRowUniqueKey(r) {
+      if (!r) return '';
+      if (r._id !== undefined && r._id !== null) return 'id:' + String(r._id);
+      var tx = String(r.transactionId || r.txId || r.trx_id || '');
+      var op = String(r.operation || r.action || '');
+      var sym = String(r.symbol || '');
+      var qty = String(r.quantity || r.amount || '');
+      var ts = String(r.timestamp || '');
+      return tx + '|' + op + '|' + sym + '|' + qty + '|' + ts;
+    }
+
+    function fetchHistoryFromSingleBase(baseUrl, account, symbol, maxPages) {
+      var rowsOut = [];
+      var offset = 0;
+      var limit = 500;
+      var pagesCap = maxPages || 60;
+
+      function nextPage() {
+        if (rowsOut.length >= pagesCap * limit) return Promise.resolve(rowsOut);
+        var url = baseUrl +
+          '?account=' + encodeURIComponent(account) +
+          (symbol ? '&symbol=' + encodeURIComponent(symbol) : '') +
+          '&limit=' + limit +
+          '&offset=' + offset;
+
+        return fetch(url)
+          .then(function (res) {
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            return res.json();
+          })
+          .then(function (rows) {
+            if (!Array.isArray(rows) || rows.length === 0) return rowsOut;
+            for (var i = 0; i < rows.length; i++) {
+              rowsOut.push(rows[i]);
+            }
+            if (rows.length < limit) return rowsOut;
+            offset += rows.length;
+            return nextPage();
+          })
+          .catch(function () {
+            return rowsOut;
+          });
+      }
+
+      return nextPage();
+    }
+
+    function fetchPaginatedAccountHistory(account, symbol, maxPages) {
+      var tasks = HIVE_ENGINE_HISTORY_ENDPOINTS.map(function (baseUrl) {
+        return fetchHistoryFromSingleBase(baseUrl, account, symbol, maxPages);
+      });
+
+      return Promise.all(tasks).then(function (results) {
+        var merged = [];
+        var seen = {};
+        for (var i = 0; i < results.length; i++) {
+          var list = Array.isArray(results[i]) ? results[i] : [];
+          for (var j = 0; j < list.length; j++) {
+            var r = list[j];
+            if (!r) continue;
+            var k = getHistoryRowUniqueKey(r);
+            if (k && seen[k]) continue;
+            if (k) seen[k] = true;
+            merged.push(r);
+          }
+        }
+        return merged;
+      });
+    }
+
+    function fetchAccountContractTrades(account, symbol) {
+      var buyerTask = postJsonWithFallback(HIVE_ENGINE_CONTRACTS_ENDPOINTS, {
+        jsonrpc: '2.0',
+        method: 'find',
+        params: {
+          contract: 'market',
+          table: 'tradesHistory',
+          query: { symbol: symbol, buyer: account },
+          limit: 1000,
+          indexes: [{ index: '_id', descending: true }]
+        },
+        id: 31
+      }).catch(function () { return []; });
+
+      var sellerTask = postJsonWithFallback(HIVE_ENGINE_CONTRACTS_ENDPOINTS, {
+        jsonrpc: '2.0',
+        method: 'find',
+        params: {
+          contract: 'market',
+          table: 'tradesHistory',
+          query: { symbol: symbol, seller: account },
+          limit: 1000,
+          indexes: [{ index: '_id', descending: true }]
+        },
+        id: 32
+      }).catch(function () { return []; });
+
+      return Promise.all([buyerTask, sellerTask]).then(function (res) {
+        var buys = Array.isArray(res[0]) ? res[0] : [];
+        var sells = Array.isArray(res[1]) ? res[1] : [];
+        var converted = [];
+
+        for (var i = 0; i < buys.length; i++) {
+          var b = buys[i];
+          if (!b) continue;
+          var bQty = parseFloat(b.quantity) || 0;
+          var bPrice = parseFloat(b.price) || 0;
+          if (bQty <= 0) continue;
+          converted.push({
+            _id: 'trade_buy_' + (b._id || i),
+            transactionId: b.buyTxId || b.txId || '',
+            timestamp: b.timestamp,
+            operation: 'market_buy',
+            symbol: symbol,
+            from: stripLeadingAt(b.seller || 'market'),
+            to: account,
+            quantity: String(bQty),
+            priceHive: bPrice > 0 ? (bQty * bPrice) : undefined,
+            memo: 'Order-book buy @ ' + bPrice + ' SWAP.HIVE'
+          });
+        }
+
+        for (var j = 0; j < sells.length; j++) {
+          var s = sells[j];
+          if (!s) continue;
+          var sQty = parseFloat(s.quantity) || 0;
+          var sPrice = parseFloat(s.price) || 0;
+          if (sQty <= 0) continue;
+          converted.push({
+            _id: 'trade_sell_' + (s._id || j),
+            transactionId: s.sellTxId || s.txId || '',
+            timestamp: s.timestamp,
+            operation: 'market_sell',
+            symbol: symbol,
+            from: account,
+            to: stripLeadingAt(s.buyer || 'market'),
+            quantity: String(sQty),
+            priceHive: sPrice > 0 ? (sQty * sPrice) : undefined,
+            memo: 'Order-book sell @ ' + sPrice + ' SWAP.HIVE'
+          });
+        }
+
+        return converted;
+      });
+    }
+
+    function fetchAccountAllSymbolsHistory(account) {
+      return fetchPaginatedAccountHistory(account, '', 60);
     }
 
     function buildSwapHiveLegMap(allHistoryRows, symbol) {
@@ -1266,47 +1387,56 @@
     }
 
     function fetchTokenHistoryRecords(account, symbol, startMs, endMs, fallbackPrice) {
-      var allRows = [];
-      var offset = 0;
-      var limit = 500;
-      var maxPages = 60;
       var refPrice = fallbackPrice || state.market.lastPrice || 0;
 
-      function fetchPage() {
-        if (allRows.length >= maxPages * limit) return Promise.resolve(allRows);
-        var url = HIVE_ENGINE_HISTORY_ENDPOINTS[0] +
-          '?account=' + encodeURIComponent(account) +
-          '&symbol=' + encodeURIComponent(symbol) +
-          '&limit=' + limit +
-          '&offset=' + offset;
-
-        return fetch(url)
-          .then(function (res) {
-            if (!res.ok) throw new Error('History HTTP ' + res.status);
-            return res.json();
-          })
-          .then(function (rows) {
-            if (!Array.isArray(rows) || rows.length === 0) return allRows;
-            for (var i = 0; i < rows.length; i++) {
-              allRows.push(rows[i]);
-            }
-            if (rows.length < limit) {
-              return allRows;
-            }
-            offset += rows.length;
-            return fetchPage();
-          })
-          .catch(function () {
-            return allRows;
-          });
-      }
-
       return Promise.all([
-        fetchPage(),
-        fetchAccountAllSymbolsHistory(account).catch(function () { return []; })
+        fetchPaginatedAccountHistory(account, symbol, 80),
+        fetchAccountAllSymbolsHistory(account).catch(function () { return []; }),
+        fetchAccountContractTrades(account, symbol).catch(function () { return []; })
       ]).then(function (combined) {
-        var rows = combined[0];
-        var swapHiveMap = buildSwapHiveLegMap(combined[1], symbol);
+        var rows = combined[0].slice();
+        var allSymbolRows = combined[1];
+        var contractTrades = combined[2];
+
+        var seenKeys = {};
+        for (var s = 0; s < rows.length; s++) {
+          var sk = getHistoryRowUniqueKey(rows[s]);
+          if (sk) seenKeys[sk] = true;
+        }
+
+        for (var a = 0; a < allSymbolRows.length; a++) {
+          var ar = allSymbolRows[a];
+          if (!ar || String(ar.symbol || '').toUpperCase() !== symbol) continue;
+          var ak = getHistoryRowUniqueKey(ar);
+          if (ak && seenKeys[ak]) continue;
+          if (ak) seenKeys[ak] = true;
+          rows.push(ar);
+        }
+
+        var existingTradeSignatures = {};
+        for (var e = 0; e < rows.length; e++) {
+          var er = rows[e];
+          var eOp = String(er.operation || er.action || '').toLowerCase();
+          if (eOp.indexOf('market_buy') !== -1 || eOp.indexOf('market_sell') !== -1) {
+            var eTsSec = Math.round(parseRowTimestampMs(er) / 1000);
+            var eQty = Math.abs(parseFloat(er.quantity || er.amount) || 0).toFixed(4);
+            existingTradeSignatures[eOp + '|' + eTsSec + '|' + eQty] = true;
+            if (er.transactionId) existingTradeSignatures['tx|' + String(er.transactionId)] = true;
+          }
+        }
+
+        for (var t = 0; t < contractTrades.length; t++) {
+          var tr = contractTrades[t];
+          var tOp = String(tr.operation || '').toLowerCase();
+          var tTsSec = Math.round(parseRowTimestampMs(tr) / 1000);
+          var tQty = Math.abs(parseFloat(tr.quantity || 0)).toFixed(4);
+          var sig = tOp + '|' + tTsSec + '|' + tQty;
+          var txSig = tr.transactionId ? ('tx|' + String(tr.transactionId)) : '';
+          if (existingTradeSignatures[sig] || (txSig && existingTradeSignatures[txSig])) continue;
+          rows.push(tr);
+        }
+
+        var swapHiveMap = buildSwapHiveLegMap(allSymbolRows, symbol);
         var periodFiltered = [];
         var priorFiltered = [];
 
@@ -1694,8 +1824,7 @@
 
       var prec = Math.min(8, Math.max(2, state.balances.precision || 3));
       var html = '';
-      var maxRows = Math.min(ledgerRows.length, 100);
-      for (var i = 0; i < maxRows; i++) {
+      for (var i = 0; i < ledgerRows.length; i++) {
         var r = ledgerRows[i];
         var sign = r.direction === 'inflow' ? '+' : (r.direction === 'outflow' ? '-' : '');
         var amtCls = r.direction === 'inflow' ? 'pos-text' : (r.direction === 'outflow' ? 'neg-text' : '');
@@ -1723,7 +1852,7 @@
 
       var btn = document.getElementById('analyzeBtn');
       if (btn) btn.disabled = true;
-      setStatus('Scanning full history for ' + symbol + ' purchases, earnings, staked holdings, and P&L for @' + account + '...', false);
+      setStatus('Scanning multi-node history & contract trades for ' + symbol + ' purchases, earnings, staked holdings, and P&L for @' + account + '...', false);
 
       Promise.all([
         fetchTokenBalanceAndPrecision(account, symbol),
@@ -1750,7 +1879,10 @@
           renderAnalysisSummary(account, symbol, ledgerRows);
           renderLedgerTable(ledgerRows, symbol);
           if (state.chartVisible) drawLineChart();
-          setStatus('Analysis complete for @' + account + ' (' + symbol + ') — ' + state.priorLedger.length + ' prior history rows + ' + ledgerRows.length + ' period entries.', false);
+
+          var oldestEntry = ledgerRows.length ? ledgerRows[ledgerRows.length - 1] : (state.priorLedger.length ? state.priorLedger[0] : null);
+          var oldestNote = oldestEntry && oldestEntry.tsMs ? (' · oldest record: ' + formatDateInputValue(oldestEntry.tsMs)) : '';
+          setStatus('Analysis complete for @' + account + ' (' + symbol + ') — ' + state.priorLedger.length + ' prior history rows + ' + ledgerRows.length + ' period entries' + oldestNote + '.', false);
         });
       }).catch(function (err) {
         setStatus('Analysis error: ' + (err && err.message ? err.message : 'Unable to fetch token data'), true);
