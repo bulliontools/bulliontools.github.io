@@ -559,7 +559,7 @@
         <div id="headerKcStatus"></div>
       </div>
     </div>
-    <p class="subtitle">Track staked holdings over time, analyze token earnings, staked-vs-liquid split, chronological cost basis, pool swaps, 12-month profitability &amp; yield metrics, and stake, unstake, or transfer tokens via Hive Keychain.</p>
+    <p class="subtitle">Track staked holdings over time, analyze token earnings, staked-vs-liquid split, chronological cost basis, pool swaps, self-discovered 12-month non-negative profitability &amp; yield metrics, and stake, unstake, or transfer tokens via Hive Keychain.</p>
   </header>
 
   <div class="panel" id="controlsAndChartPanel">
@@ -584,15 +584,15 @@
 
     <div class="controls" id="singleTokenControls">
       <input type="text" id="accountInput" placeholder="Hive username (auto-filled on Keychain login)" autocapitalize="none" autocorrect="off" />
-      <input type="text" id="symbolInput" value="" placeholder="Token symbol (e.g. ELIXIR, BEE, LEO)" autocapitalize="characters" autocorrect="off" style="max-width:210px;" />
+      <input type="text" id="symbolInput" value="" placeholder="Token symbol" autocapitalize="characters" autocorrect="off" style="max-width:210px;" />
       <button type="button" class="primary-btn" id="analyzeBtn" onclick="runTokenAnalysis()">Analyze Earnings</button>
     </div>
 
     <div class="controls" id="report12mControls" style="display:none;">
-      <select id="reportTokenCount" style="max-width:200px;">
-        <option value="8">Top 8 Active Tokens</option>
-        <option value="12" selected>Top 12 Active Tokens</option>
-        <option value="18">Top 18 Active Tokens</option>
+      <select id="reportTokenCount" style="max-width:215px;">
+        <option value="8">Auto-Discover 8 Tokens</option>
+        <option value="12" selected>Auto-Discover 12 Tokens</option>
+        <option value="18">Auto-Discover 18 Tokens</option>
       </select>
       <select id="reportSortMode" style="max-width:240px;">
         <option value="composite" selected>Sort: Composite Investor Score</option>
@@ -748,7 +748,7 @@
     <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px;">
       <div>
         <h3 style="margin:0; font-size:17px;" id="reportHeading">12-Month Token Profitability, Yield &amp; Investor Brief</h3>
-        <div style="font-size:12px; color:var(--text-muted); margin-top:2px;" id="reportSubheading">Evaluates 12-month price profitability, dividend/curation/mining payout signals, staking lockup, and 24h SWAP.HIVE volume.</div>
+        <div style="font-size:12px; color:var(--text-muted); margin-top:2px;" id="reportSubheading">Auto-discovers non-negative 12M return tokens plus steady-volume, stakable, and yield-bearing tokens for profitability, dividends, curation, staking, and volume.</div>
       </div>
       <div style="display:flex; gap:8px; flex-wrap:wrap;">
         <button type="button" class="kc-btn" onclick="copyInvestorReportText()">📋 Copy Report</button>
@@ -772,7 +772,7 @@
         </thead>
         <tbody id="investorReportTableBody">
           <tr>
-            <td colspan="8" style="color:var(--text-muted); text-align:center;">Click Generate 12M Investor Report to evaluate profitability, dividends, curation, and volume.</td>
+            <td colspan="8" style="color:var(--text-muted); text-align:center;">Click Generate 12M Investor Report to auto-discover and evaluate tokens on profitability, dividends, curation, and volume.</td>
           </tr>
         </tbody>
       </table>
@@ -920,7 +920,7 @@
         if (reportSec) reportSec.style.display = 'block';
         if (chartBtn) chartBtn.style.display = 'none';
         if (chartSec) chartSec.style.display = 'none';
-        setStatus('12-Month Investor Report mode active. Click Generate 12M Investor Report to evaluate profitability, dividends, curation, and volume.', false);
+        setStatus('12-Month Investor Report mode active. Automatically discovers tokens on Hive-Engine and filters out negative 12M returns.', false);
       } else {
         if (singleCtrl) singleCtrl.style.display = 'flex';
         if (reportCtrl) reportCtrl.style.display = 'none';
@@ -1877,6 +1877,31 @@
       });
     }
 
+    function buildCandidateRecord(sym, metricRow, metaRow, stakedTotal) {
+      var lastPrice = metricRow ? (parseFloat(metricRow.lastPrice) || 0) : 0;
+      var bid = metricRow ? (parseFloat(metricRow.highestBid) || 0) : 0;
+      var ask = metricRow ? (parseFloat(metricRow.lowestAsk) || 0) : 0;
+      var vol24 = metricRow ? (parseFloat(metricRow.volume) || 0) : 0;
+      var curPrice = lastPrice || bid || ask || 0;
+      if (curPrice <= 0) return null;
+
+      var meta = metaRow || {};
+      var supply = parseFloat(meta.supply) || 0;
+      var stakedPct = supply > 0 ? Math.min(100, (stakedTotal / supply) * 100) : 0;
+
+      return {
+        symbol: sym,
+        name: String(meta.name || sym),
+        issuer: stripLeadingAt(meta.issuer || ''),
+        stakingEnabled: Boolean(meta.stakingEnabled),
+        stakedPct: stakedPct,
+        currentPrice: curPrice,
+        bid: bid,
+        ask: ask,
+        volume24h: vol24
+      };
+    }
+
     function fetchTopMarketMetricsAndTokens(limitCount) {
       var metricsTask = postJsonWithFallback(HIVE_ENGINE_CONTRACTS_ENDPOINTS, {
         jsonrpc: '2.0',
@@ -1919,6 +1944,14 @@
         var tokenMetaRows = Array.isArray(res[1]) ? res[1] : [];
         var stakeRows = Array.isArray(res[2]) ? res[2] : [];
 
+        var metricMap = {};
+        for (var k = 0; k < metrics.length; k++) {
+          var mr = metrics[k];
+          if (mr && mr.symbol) {
+            metricMap[String(mr.symbol).toUpperCase()] = mr;
+          }
+        }
+
         var metaMap = {};
         for (var m = 0; m < tokenMetaRows.length; m++) {
           var tm = tokenMetaRows[m];
@@ -1937,38 +1970,47 @@
           }
         }
 
-        var candidates = [];
+        var allValid = [];
         for (var i = 0; i < metrics.length; i++) {
           var row = metrics[i];
           var sym = String((row && row.symbol) || '').toUpperCase();
           if (!sym || sym === 'SWAP.HIVE' || sym === 'SWAP.HBD') continue;
-          var lastPrice = parseFloat(row.lastPrice) || 0;
-          var bid = parseFloat(row.highestBid) || 0;
-          var ask = parseFloat(row.lowestAsk) || 0;
-          var vol24 = parseFloat(row.volume) || 0;
-          var curPrice = lastPrice || bid || ask || 0;
-          if (curPrice <= 0 || vol24 <= 0) continue;
-
-          var meta = metaMap[sym] || {};
-          var supply = parseFloat(meta.supply) || 0;
-          var stakedTotal = stakedSupplyBySym[sym] || 0;
-          var stakedPct = supply > 0 ? Math.min(100, (stakedTotal / supply) * 100) : 0;
-
-          candidates.push({
-            symbol: sym,
-            name: String(meta.name || sym),
-            issuer: stripLeadingAt(meta.issuer || ''),
-            stakingEnabled: Boolean(meta.stakingEnabled),
-            stakedPct: stakedPct,
-            currentPrice: curPrice,
-            bid: bid,
-            ask: ask,
-            volume24h: vol24
-          });
+          var rec = buildCandidateRecord(
+            sym,
+            row,
+            metaMap[sym],
+            stakedSupplyBySym[sym] || 0
+          );
+          if (rec) allValid.push(rec);
         }
 
-        candidates.sort(function (a, b) { return b.volume24h - a.volume24h; });
-        return candidates.slice(0, Math.max(4, Math.min(25, limitCount || 12)));
+        var byVolume = allValid.slice().sort(function (a, b) { return b.volume24h - a.volume24h; });
+        var byStakingAndDepth = allValid.slice().sort(function (a, b) {
+          var aScore = (a.stakingEnabled ? 50 : 0) + a.stakedPct + Math.log10(Math.max(1, a.volume24h + 1)) * 10;
+          var bScore = (b.stakingEnabled ? 50 : 0) + b.stakedPct + Math.log10(Math.max(1, b.volume24h + 1)) * 10;
+          return bScore - aScore;
+        });
+
+        var targetTotal = Math.max(6, Math.min(30, (limitCount || 12) + 6));
+        var selected = [];
+        var seen = {};
+
+        var halfVol = Math.ceil(targetTotal * 0.6);
+        for (var v = 0; v < byVolume.length && selected.length < halfVol; v++) {
+          if (!seen[byVolume[v].symbol]) {
+            seen[byVolume[v].symbol] = true;
+            selected.push(byVolume[v]);
+          }
+        }
+
+        for (var d = 0; d < byStakingAndDepth.length && selected.length < targetTotal; d++) {
+          if (!seen[byStakingAndDepth[d].symbol]) {
+            seen[byStakingAndDepth[d].symbol] = true;
+            selected.push(byStakingAndDepth[d]);
+          }
+        }
+
+        return selected;
       });
     }
 
@@ -2101,35 +2143,41 @@
         }
         valid.sort(function (a, b) { return a.tsMs - b.tsMs; });
 
-        var baselinePrice = valid.length > 0 ? valid[0].price : candidate.currentPrice;
+        var effectiveCurPrice = candidate.currentPrice > 0
+          ? candidate.currentPrice
+          : (valid.length > 0 ? valid[valid.length - 1].price : 0);
+
+        var baselinePrice = valid.length > 0 ? valid[0].price : effectiveCurPrice;
         var spanDays = valid.length > 1 && valid[0].tsMs && valid[valid.length - 1].tsMs
           ? Math.max(1, Math.round((valid[valid.length - 1].tsMs - valid[0].tsMs) / 86400000))
           : 0;
-        var returnPct = baselinePrice > 0
-          ? (((candidate.currentPrice - baselinePrice) / baselinePrice) * 100)
+        var returnPct = baselinePrice > 0 && effectiveCurPrice > 0
+          ? (((effectiveCurPrice - baselinePrice) / baselinePrice) * 100)
           : 0;
 
         var spreadPct = (candidate.bid > 0 && candidate.ask > 0 && candidate.ask >= candidate.bid)
           ? (((candidate.ask - candidate.bid) / candidate.ask) * 100)
           : 0;
 
-        var cappedReturnComponent = Math.max(-50, Math.min(250, returnPct)) * 0.35;
+        var cappedReturnComponent = Math.max(0, Math.min(250, returnPct)) * 0.35;
         var yieldComponent = Math.min(35, yieldInfo.payoutEventsCount * 2.5) +
           (yieldInfo.hasDividends ? 12 : 0) +
           (yieldInfo.hasCuration ? 10 : 0) +
           (candidate.stakingEnabled ? Math.min(18, candidate.stakedPct * 0.25) : 0);
-        var liquidityComponent = Math.min(25, Math.log10(Math.max(1, candidate.volume24h)) * 8) -
-          (spreadPct > 20 ? 12 : 0);
+        var liquidityComponent = candidate.volume24h > 0
+          ? (Math.min(25, Math.log10(Math.max(1, candidate.volume24h)) * 8) - (spreadPct > 20 ? 12 : 0))
+          : 4;
         var compositeScore = Math.max(0, Math.round((cappedReturnComponent + yieldComponent + liquidityComponent) * 10) / 10);
 
         var riskFlags = [];
-        if (candidate.volume24h < 10) riskFlags.push('Thin 24h vol');
+        if (candidate.volume24h < 10) riskFlags.push('Steady/low 24h vol');
         if (spreadPct > 15) riskFlags.push('Wide spread');
         if (spanDays > 0 && spanDays < 180) riskFlags.push('<6m trade span');
         if (Math.abs(returnPct) > 400) riskFlags.push('High volatility');
         if (!riskFlags.length) riskFlags.push('Balanced profile');
 
         return Object.assign({}, candidate, yieldInfo, {
+          currentPrice: effectiveCurPrice,
           baselinePrice: baselinePrice,
           returnPct: returnPct,
           spreadPct: spreadPct,
@@ -2180,6 +2228,7 @@
       lines.push('- **Generated:** ' + generatedDateStr);
       lines.push('- **Reference HIVE Price:** $' + (hiveUsd || 0.035).toFixed(4) + ' USD');
       lines.push('- **Ranking Mode:** ' + sortMode);
+      lines.push('- **Filters:** Auto-discovers tokens from Hive-Engine market & token registries; excludes negative 12M return tokens without relying on manual symbol lists.');
       lines.push('- **Evaluation Criteria:** 12-month `SWAP.HIVE` price return, dividend/curation/mining/reward signals, staking lockup ratio, and 24h `SWAP.HIVE` trading volume.');
       lines.push('');
       lines.push('| Rank | Token | Score | Current Price (SWAP.HIVE) | 12M Price Change | Dividends / Curation / Yield | Staked % | 24h Vol (HIVE) | Risk Notes |');
@@ -2214,12 +2263,12 @@
 
       if (tbody) {
         if (!rows.length) {
-          tbody.innerHTML = '<tr><td colspan="8" style="color:var(--text-muted); text-align:center;">No active tokens with 12-month trade data found.</td></tr>';
+          tbody.innerHTML = '<tr><td colspan="8" style="color:var(--text-muted); text-align:center;">No non-negative 12-month return tokens matched in this run.</td></tr>';
         } else {
           var html = '';
           for (var i = 0; i < rows.length; i++) {
             var r = rows[i];
-            var retCls = r.returnPct > 0 ? 'pos-text' : (r.returnPct < 0 ? 'neg-text' : '');
+            var retCls = r.returnPct > 0 ? 'pos-text' : '';
             var sign = r.returnPct >= 0 ? '+' : '';
             html += '<tr>' +
               '<td><strong>#' + (i + 1) + '</strong></td>' +
@@ -2249,7 +2298,7 @@
       var sortMode = sortSel ? sortSel.value : 'composite';
 
       if (btn) btn.disabled = true;
-      setStatus('Evaluating active Hive-Engine tokens for 12-month price profitability, dividends, curation, staking, and volume...', false);
+      setStatus('Auto-discovering active Hive-Engine tokens and evaluating 12M return, dividends, curation, staking, and volume...', false);
 
       var nowMs = Date.now();
       var twelveMonthsAgoMs = nowMs - (365 * 86400000);
@@ -2264,12 +2313,15 @@
         return runBatchedTasks(candidates, 3, function (cand) {
           return evaluateCandidateTwelveMonths(cand, twelveMonthsAgoMs);
         }).then(function (evaluatedRows) {
-          var ranked = sortReportRows(evaluatedRows, sortMode);
+          var nonNegativeRows = evaluatedRows.filter(function (row) {
+            return row.returnPct >= 0;
+          });
+          var ranked = sortReportRows(nonNegativeRows, sortMode).slice(0, limitCount);
           var mdText = buildInvestorReportMarkdown(ranked, hiveUsd, formatDateInputValue(nowMs), sortMode);
           state.reportRows = ranked;
           state.reportMarkdown = mdText;
           renderInvestorReportUI(ranked, mdText);
-          setStatus('12-Month Investor Report ready: evaluated ' + ranked.length + ' tokens across profitability, yield/curation, staking, and volume.', false);
+          setStatus('12-Month Investor Report ready: auto-selected ' + ranked.length + ' non-negative 12M return tokens.', false);
         });
       }).catch(function (err) {
         setStatus('Report error: ' + (err && err.message ? err.message : 'Unable to build 12-month investor report'), true);
