@@ -1791,8 +1791,25 @@
       });
     }
 
+    function inferRowDirection(r, account) {
+      var op = String((r && (r.operation || r.action)) || 'event').toLowerCase();
+      var fromAcct = stripLeadingAt((r && (r.from || r.account)) || '');
+      var toAcct = stripLeadingAt((r && r.to) || '');
+      var acct = stripLeadingAt(account);
+
+      if (op.indexOf('stake') !== -1 && op.indexOf('unstake') === -1) return 'stake';
+      if (op.indexOf('unstake') !== -1) return 'unstake';
+      if (op.indexOf('market_buy') !== -1 || op === 'buy') return 'inflow';
+      if (op.indexOf('market_sell') !== -1 || op === 'sell') return 'outflow';
+      if (toAcct === acct && fromAcct !== acct) return 'inflow';
+      if (fromAcct === acct && toAcct && toAcct !== acct) return 'outflow';
+      if (isEarnedRewardOp(op, fromAcct, toAcct, acct)) return 'inflow';
+      return 'neutral';
+    }
+
     function normalizeRowsForSymbol(rawRows, allSymbolRows, contractTrades, account, symbol, startMs, endMs, fallbackPrice) {
       var refPrice = fallbackPrice || state.market.lastPrice || 0;
+      var acct = stripLeadingAt(account);
       var rows = (Array.isArray(rawRows) ? rawRows : []).slice();
       var allSymList = Array.isArray(allSymbolRows) ? allSymbolRows : [];
       var tradesList = Array.isArray(contractTrades) ? contractTrades : [];
@@ -1837,7 +1854,7 @@
         rows.push(tr);
       }
 
-      var swapHiveMap = buildSwapHiveLegMap(allSymList, symbol);
+      var swapHiveMap = buildSwapHiveLegMap(allSymList, symbol, acct);
       var periodFiltered = [];
       var priorFiltered = [];
       var seenNormalized = {};
@@ -1853,33 +1870,17 @@
         var fromAcct = stripLeadingAt(r.from || r.account || '');
         var toAcct = stripLeadingAt(r.to || '');
         var isSwap = isPoolSwapContext(op, fromAcct, toAcct, memo);
-
-        var direction = 'neutral';
-        if (op.indexOf('stake') !== -1 && op.indexOf('unstake') === -1) {
-          direction = 'stake';
-        } else if (op.indexOf('unstake') !== -1) {
-          direction = 'unstake';
-        } else if (op.indexOf('market_buy') !== -1 || op === 'buy') {
-          direction = 'inflow';
-        } else if (op.indexOf('market_sell') !== -1 || op === 'sell') {
-          direction = 'outflow';
-        } else if (toAcct === account && fromAcct !== account) {
-          direction = 'inflow';
-        } else if (fromAcct === account && toAcct && toAcct !== account) {
-          direction = 'outflow';
-        } else if (isEarnedRewardOp(op, fromAcct, toAcct, account)) {
-          direction = 'inflow';
-        }
+        var direction = inferRowDirection(r, acct);
 
         var dedupNormKey = direction + '|' + qty.toFixed(6) + '|' + Math.round((tsMs || 0) / 1000) + '|' + (String(r.transactionId || '').trim() || op);
         if (seenNormalized[dedupNormKey]) continue;
         seenNormalized[dedupNormKey] = true;
 
-        var earnedReward = !isSwap && direction === 'inflow' && isEarnedRewardOp(op, fromAcct, toAcct, account);
+        var earnedReward = !isSwap && direction === 'inflow' && isEarnedRewardOp(op, fromAcct, toAcct, acct);
         var counterParty = direction === 'outflow' ? (toAcct || '—') : (fromAcct || toAcct || '—');
         var txId = String(r.transactionId || r.txId || r.trx_id || r._id || '');
         var pairedSwapKey = (txId || 'ts') + '_' + (tsMs || i) + '_' + qty;
-        var pairedSwapHive = swapHiveMap[pairedSwapKey] || 0;
+        var pairedSwapHive = swapHiveMap[pairedSwapKey];
 
         var rawHiveVal = parseFloat(r.priceHive || r.volumeHive);
         var hasExplicitHiveVal = isFinite(rawHiveVal) && rawHiveVal >= 0 && (r.priceHive !== undefined || r.volumeHive !== undefined);
@@ -1890,7 +1891,7 @@
         if (hasExplicitHiveVal) {
           hiveValue = rawHiveVal;
           unitCostHive = qty > 0 ? (rawHiveVal / qty) : matchedPrice;
-        } else if (isSwap && pairedSwapHive > 0) {
+        } else if (isSwap && typeof pairedSwapHive === 'number' && pairedSwapHive > 0) {
           hiveValue = pairedSwapHive;
           unitCostHive = qty > 0 ? (pairedSwapHive / qty) : matchedPrice;
         } else if (earnedReward) {
@@ -1914,7 +1915,7 @@
           counterParty: counterParty,
           qty: qty,
           hiveValue: hiveValue,
-          hasExplicitHiveVal: hasExplicitHiveVal || (isSwap && pairedSwapHive > 0),
+          hasExplicitHiveVal: hasExplicitHiveVal || (isSwap && typeof pairedSwapHive === 'number' && pairedSwapHive > 0),
           unitCostHive: unitCostHive,
           memo: memo
         };
@@ -2394,9 +2395,10 @@
       return fetchPaginatedAccountHistory(account, '', 80);
     }
 
-    function buildSwapHiveLegMap(allHistoryRows, symbol) {
+    function buildSwapHiveLegMap(allHistoryRows, symbol, account) {
       var swapMap = {};
       if (!Array.isArray(allHistoryRows) || symbol === 'SWAP.HIVE') return swapMap;
+      var acct = stripLeadingAt(account);
 
       var hiveLegs = [];
       for (var i = 0; i < allHistoryRows.length; i++) {
@@ -2405,13 +2407,16 @@
         var qty = Math.abs(parseFloat(r.quantity || r.amount) || 0);
         if (qty <= 0) continue;
         var tsMs = parseRowTimestampMs(r);
-        var txId = String(r.transactionId || r.txId || r.trx_id || r._id || '');
+        var txId = String(r.transactionId || r.txId || r.trx_id || '').trim();
         var blockNum = r.blockNumber || r.block_num || '';
+        var hDir = acct ? inferRowDirection(r, acct) : 'neutral';
         hiveLegs.push({
           tsMs: tsMs,
           qty: qty,
           txId: txId,
-          blockNum: String(blockNum)
+          blockNum: String(blockNum),
+          dir: hDir,
+          used: false
         });
       }
 
@@ -2424,36 +2429,43 @@
         var toAcct = stripLeadingAt(sr.to || '');
         if (!isPoolSwapContext(op, fromAcct, toAcct, memo)) continue;
 
+        var sDir = acct ? inferRowDirection(sr, acct) : 'neutral';
+        var expectedHiveDir = sDir === 'outflow' ? 'inflow' : (sDir === 'inflow' ? 'outflow' : 'any');
         var sTs = parseRowTimestampMs(sr);
-        var sTx = String(sr.transactionId || sr.txId || sr.trx_id || sr._id || '');
+        var sTx = String(sr.transactionId || sr.txId || sr.trx_id || '').trim();
         var sBlock = String(sr.blockNumber || sr.block_num || '');
-        var bestHiveQty = 0;
-        var bestDiff = Infinity;
+        var bestIdx = -1;
+        var bestScore = Infinity;
 
         for (var k = 0; k < hiveLegs.length; k++) {
           var hl = hiveLegs[k];
+          if (hl.used) continue;
+          var dirMatches = expectedHiveDir === 'any' || hl.dir === expectedHiveDir || hl.dir === 'neutral';
+          if (!dirMatches) continue;
+
           if (sTx && hl.txId && sTx === hl.txId) {
-            bestHiveQty = hl.qty;
+            bestIdx = k;
             break;
           }
           if (sBlock && hl.blockNum && sBlock === hl.blockNum) {
             var bDiff = Math.abs((hl.tsMs || 0) - (sTs || 0));
-            if (bDiff < bestDiff) {
-              bestDiff = bDiff;
-              bestHiveQty = hl.qty;
+            if (bDiff <= 5000 && bDiff < bestScore) {
+              bestScore = bDiff;
+              bestIdx = k;
             }
           } else if (sTs && hl.tsMs) {
             var tDiff = Math.abs(hl.tsMs - sTs);
-            if (tDiff <= 15000 && tDiff < bestDiff) {
-              bestDiff = tDiff;
-              bestHiveQty = hl.qty;
+            if (tDiff <= 5000 && tDiff < bestScore) {
+              bestScore = tDiff;
+              bestIdx = k;
             }
           }
         }
 
-        if (bestHiveQty > 0) {
+        if (bestIdx !== -1) {
+          hiveLegs[bestIdx].used = true;
           var key = (sTx || 'ts') + '_' + (sTs || j) + '_' + Math.abs(parseFloat(sr.quantity || sr.amount) || 0);
-          swapMap[key] = bestHiveQty;
+          swapMap[key] = hiveLegs[bestIdx].qty;
         }
       }
 
