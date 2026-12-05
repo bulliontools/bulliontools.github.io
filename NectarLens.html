@@ -654,7 +654,7 @@
         <h1>Nectar Lens</h1>
       </div>
       <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-        <button type="button" class="kc-btn perk-btn" id="headerReportBtn" onclick="scrollToReportPanel()">📊 Custom Token Report (3 HIVE or Free ELIXIR Perk)</button>
+        <button type="button" class="kc-btn perk-btn" id="headerReportBtn" onclick="scrollToReportPanel()">📊 Custom Token Report (3 HIVE or Weekly ELIXIR Perk)</button>
         <button type="button" class="kc-btn" id="keychainBtn" onclick="loginKeychain()">Connect Hive Keychain</button>
         <button type="button" class="kc-btn" id="themeToggleBtn" onclick="toggleTheme()">☀️ Light Theme</button>
         <div id="headerKcStatus"></div>
@@ -786,16 +786,16 @@
     <div class="panel" id="premiumReportPanel">
       <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
         <h3 style="margin:0; font-size:17px;">Custom Token Portfolio P&amp;L Report</h3>
-        <span class="report-status-pill" id="elixirPerkBadge">ELIXIR Perk: 50+ Staked = 1 Free Report / Month</span>
+        <span class="report-status-pill" id="elixirPerkBadge">ELIXIR Perk: 1 Free / 50 Staked (Once / Week)</span>
       </div>
 
       <div class="report-banner-box">
         <div style="flex:1; min-width:240px;">
           <div style="font-size:13px; color:var(--text-main); font-weight:600; margin-bottom:4px;" id="reportEligibilitySummary">
-            Standard rate: <strong>3.000 HIVE</strong> to <code>@nectarbytes</code> · Holders with <strong>50+ ELIXIR staked</strong> get <strong>1 free report per month</strong>.
+            Standard rate: <strong>3.000 HIVE</strong> to <code>@nectarbytes</code> · Earn <strong>1 free report per 50 ELIXIR staked</strong> (usable <strong>once per week</strong>) · <code>@bulliontools</code> has <strong>unlimited reports</strong>.
           </div>
           <div style="font-size:12px; color:var(--text-muted);" id="reportPerkDetail">
-            Connect Hive Keychain or enter an account to check ELIXIR stake eligibility and choose which tokens to include.
+            Connect Hive Keychain or enter an account to check weekly ELIXIR stake allowance and choose which tokens to include.
           </div>
         </div>
         <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
@@ -916,12 +916,13 @@
   <script>
     var KC_USER_KEY = 'nectar_lens_kc_user';
     var THEME_KEY = 'nectar_lens_theme';
-    var FREE_REPORT_USAGE_KEY = 'nectar_lens_free_elixir_reports_v1';
+    var WEEKLY_REPORT_USAGE_KEY = 'nectar_lens_weekly_elixir_reports_v2';
     var PAID_REPORT_RECEIPTS_KEY = 'nectar_lens_paid_report_txs_v1';
 
     var REPORT_RECIPIENT = 'nectarbytes';
     var REPORT_FEE_HIVE = 3.0;
-    var ELIXIR_STAKE_THRESHOLD = 50.0;
+    var ELIXIR_STAKE_STEP = 50.0;
+    var ADMIN_UNLIMITED_ACCOUNTS = ['bulliontools'];
 
     var HIVE_RPC_ENDPOINTS = [
       'https://api.hive.blog',
@@ -962,7 +963,6 @@
       ledger: [],
       priorLedger: [],
       elixirStake: 0,
-      freeReportUsedThisMonth: false,
       availableTokens: [],
       selectedReportSymbols: {},
       lastReportRows: [],
@@ -973,6 +973,11 @@
       var s = String(str || '').trim().toLowerCase();
       while (s.length > 0 && s.charAt(0) === '@') s = s.slice(1);
       return s;
+    }
+
+    function hasUnlimitedReportAccess(account) {
+      var acct = stripLeadingAt(account);
+      return Boolean(acct && ADMIN_UNLIMITED_ACCOUNTS.indexOf(acct) !== -1);
     }
 
     function escapeHtml(str) {
@@ -995,6 +1000,16 @@
       return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
     }
 
+    function getCurrentWeekKey(ms) {
+      var d = new Date(typeof ms === 'number' ? ms : Date.now());
+      var utcDate = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+      var dayNum = utcDate.getUTCDay() || 7;
+      utcDate.setUTCDate(utcDate.getUTCDate() + 4 - dayNum);
+      var yearStart = new Date(Date.UTC(utcDate.getUTCFullYear(), 0, 1));
+      var weekNo = Math.ceil((((utcDate - yearStart) / 86400000) + 1) / 7);
+      return utcDate.getUTCFullYear() + '-W' + String(weekNo).padStart(2, '0');
+    }
+
     function readJsonStorage(key, fallbackObj) {
       try {
         var raw = localStorage.getItem(key);
@@ -1012,25 +1027,30 @@
       } catch (e) {}
     }
 
-    function hasUsedMonthlyFreeReport(account, monthKey) {
+    function getWeeklyFreeReportUses(account, weekKey) {
       var acct = stripLeadingAt(account);
-      if (!acct) return false;
-      var mk = monthKey || getCurrentMonthKey();
-      var usage = readJsonStorage(FREE_REPORT_USAGE_KEY, {});
-      return Boolean(usage[acct + '|' + mk]);
+      if (!acct) return 0;
+      var wk = weekKey || getCurrentWeekKey();
+      var usage = readJsonStorage(WEEKLY_REPORT_USAGE_KEY, {});
+      var entry = usage[acct + '|' + wk];
+      if (!entry) return 0;
+      if (typeof entry === 'number') return entry;
+      return Number(entry.count || 0);
     }
 
-    function markMonthlyFreeReportUsed(account, monthKey) {
+    function recordWeeklyFreeReportUse(account, weekKey) {
       var acct = stripLeadingAt(account);
       if (!acct) return;
-      var mk = monthKey || getCurrentMonthKey();
-      var usage = readJsonStorage(FREE_REPORT_USAGE_KEY, {});
-      usage[acct + '|' + mk] = {
+      var wk = weekKey || getCurrentWeekKey();
+      var usage = readJsonStorage(WEEKLY_REPORT_USAGE_KEY, {});
+      var currentCount = getWeeklyFreeReportUses(acct, wk);
+      usage[acct + '|' + wk] = {
+        count: currentCount + 1,
         usedAt: new Date().toISOString(),
         account: acct,
-        month: mk
+        week: wk
       };
-      writeJsonStorage(FREE_REPORT_USAGE_KEY, usage);
+      writeJsonStorage(WEEKLY_REPORT_USAGE_KEY, usage);
     }
 
     function recordPaidReportReceipt(account, txId, amountHive) {
@@ -1445,18 +1465,72 @@
       });
     }
 
-    function isEligibleForMonthlyFreeElixirReport(account) {
+    function getElixirWeeklyAllowanceInfo(account) {
       var acct = stripLeadingAt(account);
-      if (!acct) return { eligible: false, reason: 'No account selected', stake: 0, alreadyUsed: false };
-      var stake = Number(state.elixirStake || 0);
-      var used = hasUsedMonthlyFreeReport(acct, getCurrentMonthKey());
-      if (stake >= ELIXIR_STAKE_THRESHOLD && !used) {
-        return { eligible: true, reason: '50+ ELIXIR staked & monthly free report available', stake: stake, alreadyUsed: false };
+      var wk = getCurrentWeekKey();
+      if (!acct) {
+        return {
+          eligible: false,
+          reason: 'No account selected',
+          stake: 0,
+          weeklyAllowance: 0,
+          usedThisWeek: 0,
+          remainingThisWeek: 0,
+          weekKey: wk,
+          isAdmin: false
+        };
       }
-      if (stake >= ELIXIR_STAKE_THRESHOLD && used) {
-        return { eligible: false, reason: '50+ ELIXIR staked, but monthly free report already claimed for ' + getCurrentMonthKey(), stake: stake, alreadyUsed: true };
+      if (hasUnlimitedReportAccess(acct)) {
+        return {
+          eligible: true,
+          reason: 'Unlimited reports enabled for @' + acct,
+          stake: Number(state.elixirStake || 0),
+          weeklyAllowance: Infinity,
+          usedThisWeek: 0,
+          remainingThisWeek: Infinity,
+          weekKey: wk,
+          isAdmin: true
+        };
       }
-      return { eligible: false, reason: 'Staked ELIXIR is ' + stake.toFixed(3) + ' (requires ' + ELIXIR_STAKE_THRESHOLD + ' ELIXIR staked)', stake: stake, alreadyUsed: used };
+      var stake = Math.max(0, Number(state.elixirStake || 0));
+      var weeklyAllowance = Math.floor(stake / ELIXIR_STAKE_STEP);
+      var usedThisWeek = getWeeklyFreeReportUses(acct, wk);
+      var remainingThisWeek = Math.max(0, weeklyAllowance - usedThisWeek);
+
+      if (remainingThisWeek > 0) {
+        return {
+          eligible: true,
+          reason: weeklyAllowance + ' free report' + (weeklyAllowance === 1 ? '' : 's') + ' earned this week (' + stake.toFixed(2) + ' ELIXIR staked, ' + remainingThisWeek + ' remaining for ' + wk + ')',
+          stake: stake,
+          weeklyAllowance: weeklyAllowance,
+          usedThisWeek: usedThisWeek,
+          remainingThisWeek: remainingThisWeek,
+          weekKey: wk,
+          isAdmin: false
+        };
+      }
+      if (weeklyAllowance > 0) {
+        return {
+          eligible: false,
+          reason: 'Weekly free quota reached (' + usedThisWeek + '/' + weeklyAllowance + ' used for ' + wk + ' at ' + stake.toFixed(2) + ' ELIXIR staked)',
+          stake: stake,
+          weeklyAllowance: weeklyAllowance,
+          usedThisWeek: usedThisWeek,
+          remainingThisWeek: 0,
+          weekKey: wk,
+          isAdmin: false
+        };
+      }
+      return {
+        eligible: false,
+        reason: 'Staked ELIXIR is ' + stake.toFixed(3) + ' (1 free report per ' + ELIXIR_STAKE_STEP + ' ELIXIR staked, once per week)',
+        stake: stake,
+        weeklyAllowance: 0,
+        usedThisWeek: usedThisWeek,
+        remainingThisWeek: 0,
+        weekKey: wk,
+        isAdmin: false
+      };
     }
 
     function updateReportPerkUI() {
@@ -1467,45 +1541,54 @@
       var btnEl = document.getElementById('payOrGenerateReportBtn');
       var hdrBtn = document.getElementById('headerReportBtn');
 
-      var status = isEligibleForMonthlyFreeElixirReport(acct);
+      var status = getElixirWeeklyAllowanceInfo(acct);
 
       if (badgeEl) {
-        if (status.eligible) {
+        if (status.isAdmin) {
           badgeEl.className = 'report-status-pill free-ready';
-          badgeEl.textContent = '✨ Free Monthly ELIXIR Report Unlocked (' + status.stake.toFixed(2) + ' ELIXIR Staked)';
-        } else if (status.stake >= ELIXIR_STAKE_THRESHOLD && status.alreadyUsed) {
+          badgeEl.textContent = '♾️ Unlimited Reports Unlocked (@' + acct + ')';
+        } else if (status.eligible) {
+          badgeEl.className = 'report-status-pill free-ready';
+          badgeEl.textContent = '✨ ' + status.remainingThisWeek + ' Free Weekly Report' + (status.remainingThisWeek === 1 ? '' : 's') + ' Ready (' + status.stake.toFixed(2) + ' ELIXIR)';
+        } else if (status.weeklyAllowance > 0) {
           badgeEl.className = 'report-status-pill paid-ready';
-          badgeEl.textContent = 'Monthly Free Report Claimed (' + getCurrentMonthKey() + ') · 3.000 HIVE';
+          badgeEl.textContent = 'Weekly Quota Used (' + status.usedThisWeek + '/' + status.weeklyAllowance + ' · ' + status.weekKey + ') · 3.000 HIVE';
         } else {
           badgeEl.className = 'report-status-pill';
-          badgeEl.textContent = 'ELIXIR Perk: 50+ Staked = 1 Free Report / Month';
+          badgeEl.textContent = 'ELIXIR Perk: 1 Free / 50 Staked (Once / Week)';
         }
       }
 
       if (sumEl) {
-        if (status.eligible) {
-          sumEl.innerHTML = '<strong>ELIXIR Holder Perk Active:</strong> You have <strong>' + status.stake.toFixed(3) + ' ELIXIR</strong> staked (50+ required) and <strong>1 free Custom Token Report</strong> available for <code>' + getCurrentMonthKey() + '</code>.';
+        if (status.isAdmin) {
+          sumEl.innerHTML = '<strong>Unlimited Access Active:</strong> <code>@' + escapeHtml(acct) + '</code> has <strong>unlimited Custom Token Reports</strong> enabled at no fee.';
+        } else if (status.eligible) {
+          sumEl.innerHTML = '<strong>Weekly ELIXIR Perk Active:</strong> With <strong>' + status.stake.toFixed(3) + ' ELIXIR</strong> staked, you have <strong>' + status.remainingThisWeek + ' of ' + status.weeklyAllowance + ' free report' + (status.weeklyAllowance === 1 ? '' : 's') + '</strong> available for week <code>' + status.weekKey + '</code>.';
         } else {
-          sumEl.innerHTML = 'Standard rate: <strong>' + REPORT_FEE_HIVE.toFixed(3) + ' HIVE</strong> to <code>@' + REPORT_RECIPIENT + '</code> · Holders with <strong>50+ ELIXIR staked</strong> get <strong>1 free report per month</strong>.';
+          sumEl.innerHTML = 'Standard rate: <strong>' + REPORT_FEE_HIVE.toFixed(3) + ' HIVE</strong> to <code>@' + REPORT_RECIPIENT + '</code> · Earn <strong>1 free report per 50 ELIXIR staked</strong> (usable <strong>once per week</strong>) · <code>@bulliontools</code> has <strong>unlimited reports</strong>.';
         }
       }
 
       if (detEl) {
         detEl.textContent = acct
           ? ('Account @' + acct + ': ' + status.reason + '.')
-          : 'Connect Hive Keychain or enter an account to check ELIXIR stake eligibility and choose which tokens to include.';
+          : 'Connect Hive Keychain or enter an account to check weekly ELIXIR stake allowance and choose which tokens to include.';
       }
 
       if (btnEl) {
-        btnEl.textContent = status.eligible
-          ? '🎁 Claim Free Monthly ELIXIR Report'
-          : ('Pay ' + REPORT_FEE_HIVE.toFixed(3) + ' HIVE & Generate Report');
+        btnEl.textContent = status.isAdmin
+          ? '♾️ Generate Unlimited Custom Report'
+          : (status.eligible
+              ? '🎁 Use Free Weekly ELIXIR Report (' + status.remainingThisWeek + ' Left)'
+              : ('Pay ' + REPORT_FEE_HIVE.toFixed(3) + ' HIVE & Generate Report'));
       }
 
       if (hdrBtn) {
-        hdrBtn.textContent = status.eligible
-          ? '🎁 Free ELIXIR Report Ready'
-          : ('📊 Custom Token Report (' + REPORT_FEE_HIVE.toFixed(0) + ' HIVE or Free ELIXIR)');
+        hdrBtn.textContent = status.isAdmin
+          ? '♾️ Unlimited Custom Report (@' + acct + ')'
+          : (status.eligible
+              ? '🎁 Free ELIXIR Report (' + status.remainingThisWeek + '/wk)'
+              : ('📊 Custom Token Report (' + REPORT_FEE_HIVE.toFixed(0) + ' HIVE or Weekly ELIXIR)'));
       }
     }
 
@@ -1652,12 +1735,17 @@
         if (btn) btn.disabled = true;
 
         refreshElixirPerkStatus().then(function () {
-          var perk = isEligibleForMonthlyFreeElixirReport(acct);
-          if (perk.eligible) {
-            markMonthlyFreeReportUsed(acct, getCurrentMonthKey());
+          var perk = getElixirWeeklyAllowanceInfo(acct);
+          if (perk.isAdmin) {
             updateReportPerkUI();
-            setStatus('ELIXIR perk applied (' + perk.stake.toFixed(2) + ' ELIXIR staked). Generating your free monthly P&L report for ' + chosenSymbols.length + ' selected tokens...', false);
-            return generateAllTokenPnlReport(acct, 'Free Monthly ELIXIR Perk (50+ ELIXIR Staked)', chosenSymbols);
+            setStatus('Unlimited report access active for @' + acct + '. Generating Custom Token P&L report for ' + chosenSymbols.length + ' selected tokens...', false);
+            return generateAllTokenPnlReport(acct, 'Unlimited Access (@' + acct + ')', chosenSymbols);
+          }
+          if (perk.eligible) {
+            recordWeeklyFreeReportUse(acct, perk.weekKey);
+            updateReportPerkUI();
+            setStatus('Weekly ELIXIR perk applied (' + perk.stake.toFixed(2) + ' ELIXIR staked · ' + perk.weekKey + '). Generating free P&L report for ' + chosenSymbols.length + ' selected tokens...', false);
+            return generateAllTokenPnlReport(acct, 'Weekly ELIXIR Perk (' + perk.weeklyAllowance + ' / 50 ELIXIR · ' + perk.weekKey + ')', chosenSymbols);
           }
 
           return requestHivePaymentForReport(acct).then(function (payInfo) {
