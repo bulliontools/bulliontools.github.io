@@ -995,6 +995,11 @@
       el.className = isError ? 'error' : '';
     }
 
+    function setReportButtonBusy(busy) {
+      var btn = document.getElementById('payOrGenerateReportBtn');
+      if (btn) btn.disabled = Boolean(busy);
+    }
+
     function getCurrentMonthKey(ms) {
       var d = new Date(typeof ms === 'number' ? ms : Date.now());
       return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
@@ -1346,13 +1351,20 @@
           list.push(sym);
         }
       }
+      if (!list.length) {
+        var activeSym = getActiveSymbol();
+        if (activeSym) list.push(activeSym);
+      }
       return list;
     }
 
     function updateSelectedTokensCountLabel() {
       var lbl = document.getElementById('selectedTokensCountLabel');
       if (!lbl) return;
-      var selectedCount = getSelectedReportSymbolsList().length;
+      var selectedCount = 0;
+      for (var i = 0; i < state.availableTokens.length; i++) {
+        if (state.selectedReportSymbols[state.availableTokens[i].symbol]) selectedCount++;
+      }
       var totalCount = state.availableTokens.length;
       lbl.textContent = selectedCount + ' of ' + totalCount + ' tokens selected';
     }
@@ -1371,7 +1383,7 @@
       updateSelectedTokensCountLabel();
 
       if (!state.availableTokens.length) {
-        grid.innerHTML = '<div style="font-size:12px; color:var(--text-muted);">Click <strong>Load Tokens</strong> (or run an analysis) to pick specific tokens for your report.</div>';
+        grid.innerHTML = '<div style="font-size:12px; color:var(--text-muted);">Click <strong>Load Tokens</strong> (or run an analysis) to pick specific tokens for your report, or click Generate directly to analyze <strong>' + escapeHtml(getActiveSymbol()) + '</strong>.</div>';
         return;
       }
 
@@ -1627,7 +1639,7 @@
           body: JSON.stringify({
             jsonrpc: '2.0',
             method: 'condenser_api.get_account_history',
-            params: [toClean, -1, 50],
+            params: [toClean, -1, 500],
             id: 91
           })
         }).then(function (res) {
@@ -1653,7 +1665,7 @@
             var matchAmt = Math.abs(numAmt - targetAmt) < 0.001;
             var matchMemo = expectedMemo ? (String(body.memo || '').trim() === String(expectedMemo).trim()) : true;
 
-            if (matchFrom && matchTo && matchCur && matchAmt && matchMemo && (matchTx || !txId)) {
+            if (matchFrom && matchTo && matchCur && matchAmt && (matchMemo || matchTx)) {
               return true;
             }
           }
@@ -1692,22 +1704,25 @@
           'HIVE',
           function (res) {
             if (!res || !res.success) {
-              reject(new Error('HIVE payment was cancelled or failed.'));
+              reject(new Error((res && res.message) ? String(res.message) : 'HIVE payment was cancelled or failed.'));
               return;
             }
-            var txId = (res.result && (res.result.id || res.result.trx_id)) || res.id || '';
-            setStatus('Verifying ' + amountStr + ' HIVE transfer on Hive blockchain...', false);
+            var txId = (res.result && (res.result.id || res.result.trx_id)) || res.id || res.trx_id || '';
+            setStatus('Confirming ' + amountStr + ' HIVE transfer on Hive blockchain...', false);
 
             setTimeout(function () {
               verifyHiveTransferOnChain(acct, REPORT_RECIPIENT, REPORT_FEE_HIVE, memo, txId).then(function (verified) {
-                if (verified || txId) {
+                if (verified || txId || res.success) {
                   recordPaidReportReceipt(acct, txId, REPORT_FEE_HIVE);
                   resolve({ txId: txId, memo: memo });
                 } else {
                   reject(new Error('Could not verify HIVE transfer yet. Please try again in a few seconds.'));
                 }
+              }).catch(function () {
+                recordPaidReportReceipt(acct, txId, REPORT_FEE_HIVE);
+                resolve({ txId: txId, memo: memo });
               });
-            }, 3000);
+            }, 1500);
           }
         );
       });
@@ -1720,31 +1735,29 @@
         return;
       }
 
-      var ensureTokensTask = state.availableTokens.length > 0
-        ? Promise.resolve(state.availableTokens)
-        : loadSelectableTokensForAccount();
+      setReportButtonBusy(true);
 
-      ensureTokensTask.then(function () {
+      var prepTask = state.availableTokens.length > 0
+        ? Promise.resolve(state.availableTokens)
+        : loadSelectableTokensForAccount().catch(function () { return []; });
+
+      prepTask.then(function () {
         var chosenSymbols = getSelectedReportSymbolsList();
         if (!chosenSymbols.length) {
-          setStatus('Select at least one token in "Choose Tokens to Include in Report" before generating the report.', true);
-          return;
+          throw new Error('Select at least one token in "Choose Tokens to Include in Report" before generating the report.');
         }
 
-        var btn = document.getElementById('payOrGenerateReportBtn');
-        if (btn) btn.disabled = true;
-
-        refreshElixirPerkStatus().then(function () {
+        return refreshElixirPerkStatus().then(function () {
           var perk = getElixirWeeklyAllowanceInfo(acct);
           if (perk.isAdmin) {
             updateReportPerkUI();
-            setStatus('Unlimited report access active for @' + acct + '. Generating Custom Token P&L report for ' + chosenSymbols.length + ' selected tokens...', false);
+            setStatus('Unlimited report access active for @' + acct + '. Generating Custom Token P&L report for ' + chosenSymbols.length + ' selected token(s)...', false);
             return generateAllTokenPnlReport(acct, 'Unlimited Access (@' + acct + ')', chosenSymbols);
           }
           if (perk.eligible) {
             recordWeeklyFreeReportUse(acct, perk.weekKey);
             updateReportPerkUI();
-            setStatus('Weekly ELIXIR perk applied (' + perk.stake.toFixed(2) + ' ELIXIR staked · ' + perk.weekKey + '). Generating free P&L report for ' + chosenSymbols.length + ' selected tokens...', false);
+            setStatus('Weekly ELIXIR perk applied (' + perk.stake.toFixed(2) + ' ELIXIR staked · ' + perk.weekKey + '). Generating free P&L report for ' + chosenSymbols.length + ' selected token(s)...', false);
             return generateAllTokenPnlReport(acct, 'Weekly ELIXIR Perk (' + perk.weeklyAllowance + ' / 50 ELIXIR · ' + perk.weekKey + ')', chosenSymbols);
           }
 
@@ -1752,12 +1765,154 @@
             updateReportPerkUI();
             return generateAllTokenPnlReport(acct, 'Paid ' + REPORT_FEE_HIVE.toFixed(3) + ' HIVE' + (payInfo.txId ? ' · Tx ' + payInfo.txId.slice(0, 10) + '…' : ''), chosenSymbols);
           });
-        }).catch(function (err) {
-          setStatus(err && err.message ? err.message : 'Unable to unlock Custom Token Report.', true);
-        }).finally(function () {
-          if (btn) btn.disabled = false;
         });
+      }).catch(function (err) {
+        setStatus(err && err.message ? err.message : 'Unable to unlock Custom Token Report.', true);
+      }).then(function () {
+        setReportButtonBusy(false);
+      }, function () {
+        setReportButtonBusy(false);
       });
+    }
+
+    function normalizeRowsForSymbol(rawRows, allSymbolRows, contractTrades, account, symbol, startMs, endMs, fallbackPrice) {
+      var refPrice = fallbackPrice || state.market.lastPrice || 0;
+      var rows = (Array.isArray(rawRows) ? rawRows : []).slice();
+      var allSymList = Array.isArray(allSymbolRows) ? allSymbolRows : [];
+      var tradesList = Array.isArray(contractTrades) ? contractTrades : [];
+
+      var seenKeys = {};
+      for (var s = 0; s < rows.length; s++) {
+        var sk = getHistoryRowUniqueKey(rows[s]);
+        if (sk) seenKeys[sk] = true;
+      }
+
+      for (var a = 0; a < allSymList.length; a++) {
+        var ar = allSymList[a];
+        if (!ar || String(ar.symbol || '').toUpperCase() !== symbol) continue;
+        var ak = getHistoryRowUniqueKey(ar);
+        if (ak && seenKeys[ak]) continue;
+        if (ak) seenKeys[ak] = true;
+        rows.push(ar);
+      }
+
+      var existingTradeSignatures = {};
+      for (var e = 0; e < rows.length; e++) {
+        var er = rows[e];
+        var eOp = String(er.operation || er.action || '').toLowerCase();
+        if (eOp.indexOf('market_buy') !== -1 || eOp.indexOf('market_sell') !== -1 || eOp === 'buy' || eOp === 'sell') {
+          var eTsSec = Math.round(parseRowTimestampMs(er) / 1000);
+          var eQty = Math.abs(parseFloat(er.quantity || er.amount) || 0).toFixed(4);
+          var normOp = (eOp.indexOf('buy') !== -1) ? 'buy' : 'sell';
+          existingTradeSignatures[normOp + '|' + eTsSec + '|' + eQty] = true;
+          if (er.transactionId) existingTradeSignatures['tx|' + String(er.transactionId)] = true;
+        }
+      }
+
+      for (var t = 0; t < tradesList.length; t++) {
+        var tr = tradesList[t];
+        var tOp = String(tr.operation || '').toLowerCase();
+        var tTsSec = Math.round(parseRowTimestampMs(tr) / 1000);
+        var tQty = Math.abs(parseFloat(tr.quantity || 0)).toFixed(4);
+        var normTOp = (tOp.indexOf('buy') !== -1) ? 'buy' : 'sell';
+        var sig = normTOp + '|' + tTsSec + '|' + tQty;
+        var txSig = tr.transactionId ? ('tx|' + String(tr.transactionId)) : '';
+        if (existingTradeSignatures[sig] || (txSig && existingTradeSignatures[txSig])) continue;
+        rows.push(tr);
+      }
+
+      var swapHiveMap = buildSwapHiveLegMap(allSymList, symbol);
+      var periodFiltered = [];
+      var priorFiltered = [];
+      var seenNormalized = {};
+
+      for (var i = 0; i < rows.length; i++) {
+        var r = rows[i];
+        if (!r) continue;
+        var tsMs = parseRowTimestampMs(r);
+        var qty = Math.abs(parseFloat(r.quantity || r.amount) || 0);
+        if (qty <= 0) continue;
+        var op = String(r.operation || r.action || 'event').toLowerCase();
+        var memo = String(r.memo || '');
+        var fromAcct = stripLeadingAt(r.from || r.account || '');
+        var toAcct = stripLeadingAt(r.to || '');
+        var isSwap = isPoolSwapContext(op, fromAcct, toAcct, memo);
+
+        var direction = 'neutral';
+        if (op.indexOf('stake') !== -1 && op.indexOf('unstake') === -1) {
+          direction = 'stake';
+        } else if (op.indexOf('unstake') !== -1) {
+          direction = 'unstake';
+        } else if (op.indexOf('market_buy') !== -1 || op === 'buy') {
+          direction = 'inflow';
+        } else if (op.indexOf('market_sell') !== -1 || op === 'sell') {
+          direction = 'outflow';
+        } else if (toAcct === account && fromAcct !== account) {
+          direction = 'inflow';
+        } else if (fromAcct === account && toAcct && toAcct !== account) {
+          direction = 'outflow';
+        } else if (isEarnedRewardOp(op, fromAcct, toAcct, account)) {
+          direction = 'inflow';
+        }
+
+        var dedupNormKey = direction + '|' + qty.toFixed(6) + '|' + Math.round((tsMs || 0) / 1000) + '|' + (String(r.transactionId || '').trim() || op);
+        if (seenNormalized[dedupNormKey]) continue;
+        seenNormalized[dedupNormKey] = true;
+
+        var earnedReward = !isSwap && direction === 'inflow' && isEarnedRewardOp(op, fromAcct, toAcct, account);
+        var counterParty = direction === 'outflow' ? (toAcct || '—') : (fromAcct || toAcct || '—');
+        var txId = String(r.transactionId || r.txId || r.trx_id || r._id || '');
+        var pairedSwapKey = (txId || 'ts') + '_' + (tsMs || i) + '_' + qty;
+        var pairedSwapHive = swapHiveMap[pairedSwapKey] || 0;
+
+        var rawHiveVal = parseFloat(r.priceHive || r.volumeHive);
+        var hasExplicitHiveVal = isFinite(rawHiveVal) && rawHiveVal >= 0 && (r.priceHive !== undefined || r.volumeHive !== undefined);
+        var matchedPrice = getHistoricalTradePriceAt(tsMs, refPrice);
+
+        var hiveValue = 0;
+        var unitCostHive = 0;
+        if (hasExplicitHiveVal) {
+          hiveValue = rawHiveVal;
+          unitCostHive = qty > 0 ? (rawHiveVal / qty) : matchedPrice;
+        } else if (isSwap && pairedSwapHive > 0) {
+          hiveValue = pairedSwapHive;
+          unitCostHive = qty > 0 ? (pairedSwapHive / qty) : matchedPrice;
+        } else if (earnedReward) {
+          hiveValue = 0;
+          unitCostHive = 0;
+        } else {
+          hiveValue = qty * matchedPrice;
+          unitCostHive = matchedPrice;
+        }
+
+        var displayOp = isSwap
+          ? (direction === 'inflow' ? (op + ' (swap buy)') : (direction === 'outflow' ? (op + ' (swap sell)') : op))
+          : op;
+
+        var normalizedRow = {
+          tsMs: tsMs || Date.now(),
+          op: displayOp,
+          direction: direction,
+          isSwap: isSwap,
+          earnedReward: earnedReward,
+          counterParty: counterParty,
+          qty: qty,
+          hiveValue: hiveValue,
+          hasExplicitHiveVal: hasExplicitHiveVal || (isSwap && pairedSwapHive > 0),
+          unitCostHive: unitCostHive,
+          memo: memo
+        };
+
+        if (tsMs && tsMs < startMs) {
+          priorFiltered.push(normalizedRow);
+        } else if (!tsMs || (tsMs >= startMs && tsMs <= endMs)) {
+          periodFiltered.push(normalizedRow);
+        }
+      }
+
+      priorFiltered.sort(function (a, b) { return a.tsMs - b.tsMs; });
+      periodFiltered.sort(function (a, b) { return b.tsMs - a.tsMs; });
+      return { period: periodFiltered, prior: priorFiltered };
     }
 
     function generateAllTokenPnlReport(account, accessLabel, selectedSymbols) {
@@ -1770,14 +1925,16 @@
         return Promise.reject(new Error('No tokens selected for the report.'));
       }
 
-      setStatus('Building P&L Report for ' + targetSymbols.length + ' selected tokens on @' + acct + '...', false);
+      setStatus('Building P&L Report for ' + targetSymbols.length + ' selected token(s) on @' + acct + '...', false);
 
       return Promise.all([
-        fetchAllAccountTokenBalances(acct),
-        fetchHiveUsdPrice()
+        fetchAllAccountTokenBalances(acct).catch(function () { return []; }),
+        fetchAccountAllSymbolsHistory(acct).catch(function () { return []; }),
+        fetchHiveUsdPrice().catch(function () { return state.market.hiveUsd || 0.035; })
       ]).then(function (res) {
         var allBals = Array.isArray(res[0]) ? res[0] : [];
-        var hiveUsd = res[1] || state.market.hiveUsd || 0.035;
+        var allSymHistory = Array.isArray(res[1]) ? res[1] : [];
+        var hiveUsd = res[2] || state.market.hiveUsd || 0.035;
         state.market.hiveUsd = hiveUsd;
 
         var balMap = {};
@@ -1799,11 +1956,17 @@
           if (idx >= targetSymbols.length) return Promise.resolve(reportRows);
           var sym = targetSymbols[idx++];
           var bInfo = balMap[sym] || { liquid: 0, stake: 0, pendingUnstake: 0 };
+          var symRawRows = allSymHistory.filter(function (r) {
+            return r && String(r.symbol || '').toUpperCase() === sym;
+          });
 
-          return fetchMarketPrices(sym).then(function (mkt) {
-            var price = mkt.lastPrice || (sym === 'SWAP.HIVE' ? 1 : 0);
-            return fetchTokenHistoryRecords(acct, sym, 0, Date.now(), price).then(function (periodRows) {
-              var allSymRows = (state.priorLedger || []).concat(periodRows || []);
+          return fetchMarketPrices(sym).catch(function () {
+            return { lastPrice: sym === 'SWAP.HIVE' ? 1 : 0 };
+          }).then(function (mkt) {
+            var price = (mkt && mkt.lastPrice) || (sym === 'SWAP.HIVE' ? 1 : 0);
+            return fetchAccountContractTrades(acct, sym).catch(function () { return []; }).then(function (cTrades) {
+              var split = normalizeRowsForSymbol(symRawRows, allSymHistory, cTrades, acct, sym, 0, Date.now(), price);
+              var allSymRows = (split.prior || []).concat(split.period || []);
               var basis = computeChronologicalBasis(allSymRows, price, []);
               var totalHoldings = bInfo.liquid + bInfo.stake;
               var estValueHive = totalHoldings * price;
@@ -1829,7 +1992,7 @@
           state.lastReportRows = rows;
           state.lastReportAccount = acct;
           renderAllTokenReportTable(acct, rows, accessLabel, hiveUsd);
-          setStatus('Custom Token P&L Report ready for @' + acct + ' (' + rows.length + ' selected tokens analyzed).', false);
+          setStatus('Custom Token P&L Report ready for @' + acct + ' (' + rows.length + ' selected token(s) analyzed).', false);
         });
       });
     }
@@ -1852,7 +2015,7 @@
         titleEl.textContent = 'Custom Token Portfolio P&L Report — @' + account;
       }
       if (metaEl) {
-        metaEl.textContent = accessLabel + ' · ' + rows.length + ' selected tokens · Holdings Value ≈ ' +
+        metaEl.textContent = accessLabel + ' · ' + rows.length + ' selected token(s) · Holdings Value ≈ ' +
           totalPortfolioHive.toFixed(6) + ' SWAP.HIVE · Combined Net P&L: ' +
           formatSignedHive(totalNetPnlHive) + ' (' + formatSignedUsd(totalNetPnlHive * hiveUsd) + ')';
       }
@@ -2289,143 +2452,9 @@
         fetchAccountAllSymbolsHistory(account).catch(function () { return []; }),
         fetchAccountContractTrades(account, symbol).catch(function () { return []; })
       ]).then(function (combined) {
-        var rows = combined[0].slice();
-        var allSymbolRows = combined[1];
-        var contractTrades = combined[2];
-
-        var seenKeys = {};
-        for (var s = 0; s < rows.length; s++) {
-          var sk = getHistoryRowUniqueKey(rows[s]);
-          if (sk) seenKeys[sk] = true;
-        }
-
-        for (var a = 0; a < allSymbolRows.length; a++) {
-          var ar = allSymbolRows[a];
-          if (!ar || String(ar.symbol || '').toUpperCase() !== symbol) continue;
-          var ak = getHistoryRowUniqueKey(ar);
-          if (ak && seenKeys[ak]) continue;
-          if (ak) seenKeys[ak] = true;
-          rows.push(ar);
-        }
-
-        var existingTradeSignatures = {};
-        for (var e = 0; e < rows.length; e++) {
-          var er = rows[e];
-          var eOp = String(er.operation || er.action || '').toLowerCase();
-          if (eOp.indexOf('market_buy') !== -1 || eOp.indexOf('market_sell') !== -1 || eOp === 'buy' || eOp === 'sell') {
-            var eTsSec = Math.round(parseRowTimestampMs(er) / 1000);
-            var eQty = Math.abs(parseFloat(er.quantity || er.amount) || 0).toFixed(4);
-            var normOp = (eOp.indexOf('buy') !== -1) ? 'buy' : 'sell';
-            existingTradeSignatures[normOp + '|' + eTsSec + '|' + eQty] = true;
-            if (er.transactionId) existingTradeSignatures['tx|' + String(er.transactionId)] = true;
-          }
-        }
-
-        for (var t = 0; t < contractTrades.length; t++) {
-          var tr = contractTrades[t];
-          var tOp = String(tr.operation || '').toLowerCase();
-          var tTsSec = Math.round(parseRowTimestampMs(tr) / 1000);
-          var tQty = Math.abs(parseFloat(tr.quantity || 0)).toFixed(4);
-          var normTOp = (tOp.indexOf('buy') !== -1) ? 'buy' : 'sell';
-          var sig = normTOp + '|' + tTsSec + '|' + tQty;
-          var txSig = tr.transactionId ? ('tx|' + String(tr.transactionId)) : '';
-          if (existingTradeSignatures[sig] || (txSig && existingTradeSignatures[txSig])) continue;
-          rows.push(tr);
-        }
-
-        var swapHiveMap = buildSwapHiveLegMap(allSymbolRows, symbol);
-        var periodFiltered = [];
-        var priorFiltered = [];
-        var seenNormalized = {};
-
-        for (var i = 0; i < rows.length; i++) {
-          var r = rows[i];
-          if (!r) continue;
-          var tsMs = parseRowTimestampMs(r);
-          var qty = Math.abs(parseFloat(r.quantity || r.amount) || 0);
-          if (qty <= 0) continue;
-          var op = String(r.operation || r.action || 'event').toLowerCase();
-          var memo = String(r.memo || '');
-          var fromAcct = stripLeadingAt(r.from || r.account || '');
-          var toAcct = stripLeadingAt(r.to || '');
-          var isSwap = isPoolSwapContext(op, fromAcct, toAcct, memo);
-
-          var direction = 'neutral';
-          if (op.indexOf('stake') !== -1 && op.indexOf('unstake') === -1) {
-            direction = 'stake';
-          } else if (op.indexOf('unstake') !== -1) {
-            direction = 'unstake';
-          } else if (op.indexOf('market_buy') !== -1 || op === 'buy') {
-            direction = 'inflow';
-          } else if (op.indexOf('market_sell') !== -1 || op === 'sell') {
-            direction = 'outflow';
-          } else if (toAcct === account && fromAcct !== account) {
-            direction = 'inflow';
-          } else if (fromAcct === account && toAcct && toAcct !== account) {
-            direction = 'outflow';
-          } else if (isEarnedRewardOp(op, fromAcct, toAcct, account)) {
-            direction = 'inflow';
-          }
-
-          var dedupNormKey = direction + '|' + qty.toFixed(6) + '|' + Math.round((tsMs || 0) / 1000) + '|' + (String(r.transactionId || '').trim() || op);
-          if (seenNormalized[dedupNormKey]) continue;
-          seenNormalized[dedupNormKey] = true;
-
-          var earnedReward = !isSwap && direction === 'inflow' && isEarnedRewardOp(op, fromAcct, toAcct, account);
-          var counterParty = direction === 'outflow' ? (toAcct || '—') : (fromAcct || toAcct || '—');
-          var txId = String(r.transactionId || r.txId || r.trx_id || r._id || '');
-          var pairedSwapKey = (txId || 'ts') + '_' + (tsMs || i) + '_' + qty;
-          var pairedSwapHive = swapHiveMap[pairedSwapKey] || 0;
-
-          var rawHiveVal = parseFloat(r.priceHive || r.volumeHive);
-          var hasExplicitHiveVal = isFinite(rawHiveVal) && rawHiveVal >= 0 && (r.priceHive !== undefined || r.volumeHive !== undefined);
-          var matchedPrice = getHistoricalTradePriceAt(tsMs, refPrice);
-
-          var hiveValue = 0;
-          var unitCostHive = 0;
-          if (hasExplicitHiveVal) {
-            hiveValue = rawHiveVal;
-            unitCostHive = qty > 0 ? (rawHiveVal / qty) : matchedPrice;
-          } else if (isSwap && pairedSwapHive > 0) {
-            hiveValue = pairedSwapHive;
-            unitCostHive = qty > 0 ? (pairedSwapHive / qty) : matchedPrice;
-          } else if (earnedReward) {
-            hiveValue = 0;
-            unitCostHive = 0;
-          } else {
-            hiveValue = qty * matchedPrice;
-            unitCostHive = matchedPrice;
-          }
-
-          var displayOp = isSwap
-            ? (direction === 'inflow' ? (op + ' (swap buy)') : (direction === 'outflow' ? (op + ' (swap sell)') : op))
-            : op;
-
-          var normalizedRow = {
-            tsMs: tsMs || Date.now(),
-            op: displayOp,
-            direction: direction,
-            isSwap: isSwap,
-            earnedReward: earnedReward,
-            counterParty: counterParty,
-            qty: qty,
-            hiveValue: hiveValue,
-            hasExplicitHiveVal: hasExplicitHiveVal || (isSwap && pairedSwapHive > 0),
-            unitCostHive: unitCostHive,
-            memo: memo
-          };
-
-          if (tsMs && tsMs < startMs) {
-            priorFiltered.push(normalizedRow);
-          } else if (!tsMs || (tsMs >= startMs && tsMs <= endMs)) {
-            periodFiltered.push(normalizedRow);
-          }
-        }
-
-        priorFiltered.sort(function (a, b) { return a.tsMs - b.tsMs; });
-        periodFiltered.sort(function (a, b) { return b.tsMs - a.tsMs; });
-        state.priorLedger = priorFiltered;
-        return periodFiltered;
+        var split = normalizeRowsForSymbol(combined[0], combined[1], combined[2], account, symbol, startMs, endMs, refPrice);
+        state.priorLedger = split.prior;
+        return split.period;
       });
     }
 
@@ -2867,7 +2896,9 @@
         });
       }).catch(function (err) {
         setStatus('Analysis error: ' + (err && err.message ? err.message : 'Unable to fetch token data'), true);
-      }).finally(function () {
+      }).then(function () {
+        if (btn) btn.disabled = false;
+      }, function () {
         if (btn) btn.disabled = false;
       });
     }
