@@ -942,9 +942,12 @@
 
     var HISTORY_PAGE_SIZE = 500;
     var RPC_PAGE_SIZE = 1000;
-    var MAX_HISTORY_PAGES = 400;
-    var CROSS_CHECK_CONCURRENCY = 3;
-    var CROSS_CHECK_RETRIES = 4;
+    var MAX_HISTORY_PAGES = 120;
+    var COUNTERPARTY_MAX_PAGES = 15;
+    var CROSS_CHECK_MAX_HOLDERS = 40;
+    var CROSS_CHECK_CONCURRENCY = 6;
+    var CROSS_CHECK_RETRIES = 2;
+    var REQUEST_TIMEOUT_MS = 8000;
     var EPSILON = 0.000001;
 
     var HIVE_RPC_ENDPOINTS = [
@@ -997,6 +1000,21 @@
 
     function sleep(ms) {
       return new Promise(function (resolve) { setTimeout(resolve, ms); });
+    }
+
+    function fetchWithTimeout(url, options, timeoutMs) {
+      var ms = timeoutMs || REQUEST_TIMEOUT_MS;
+      if (typeof AbortController === 'undefined') {
+        return fetch(url, options);
+      }
+      var controller = new AbortController();
+      var timer = setTimeout(function () {
+        try { controller.abort(); } catch (e) {}
+      }, ms);
+      var opts = Object.assign({}, options || {}, { signal: controller.signal });
+      return fetch(url, opts).finally(function () {
+        clearTimeout(timer);
+      });
     }
 
     function mapWithConcurrency(items, limit, worker) {
@@ -1348,11 +1366,11 @@
       function next() {
         if (idx >= endpoints.length) return Promise.reject(new Error('All endpoints failed'));
         var url = endpoints[idx++];
-        return fetch(url, {
+        return fetchWithTimeout(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: body
-        }).then(function (res) {
+        }, REQUEST_TIMEOUT_MS).then(function (res) {
           if (!res.ok) throw new Error('HTTP ' + res.status);
           return res.json();
         }).then(function (data) {
@@ -1366,7 +1384,7 @@
     }
 
     function fetchHiveUsdPrice() {
-      return fetch('https://api.coingecko.com/api/v3/simple/price?ids=hive&vs_currencies=usd')
+      return fetchWithTimeout('https://api.coingecko.com/api/v3/simple/price?ids=hive&vs_currencies=usd', {}, 5000)
         .then(function (res) {
           if (!res.ok) throw new Error('CoinGecko HTTP ' + res.status);
           return res.json();
@@ -1456,7 +1474,7 @@
           for (var i = 0; i < list.length; i++) {
             allBalances.push(list[i]);
           }
-          if (list.length < RPC_PAGE_SIZE) {
+          if (list.length < RPC_PAGE_SIZE || allBalances.length >= 2000) {
             return allBalances
               .filter(function (b) {
                 var acct = stripLeadingAt(b && b.account);
@@ -1474,7 +1492,8 @@
                   total: liq + stk + pend
                 };
               })
-              .filter(function (b) { return b.total > 0; });
+              .filter(function (b) { return b.total > 0; })
+              .sort(function (a, b) { return b.total - a.total; });
           }
           offset += RPC_PAGE_SIZE;
           return nextBatch();
@@ -1776,7 +1795,7 @@
           return Promise.resolve(false);
         }
         var url = HIVE_RPC_ENDPOINTS[idx];
-        return fetch(url, {
+        return fetchWithTimeout(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1935,8 +1954,6 @@
       return 'neutral';
     }
 
-    // Reconciles pruned historical sales for any analyzed token by cross-checking
-    // counterparty buyer histories and holder balances when the account has seller activity.
     function recoverPrunedSalesForSymbol(account, symbol, sellerHistoryRows, contractTrades, refPrice) {
       var sellerLower = stripLeadingAt(account);
       var symUpper = String(symbol || '').toUpperCase();
@@ -1945,6 +1962,7 @@
       }
 
       var hasSellerActivity = false;
+      var recordedSellQty = 0;
       var candidateAccounts = new Set();
       var knownSaleSignatures = [];
 
@@ -1963,9 +1981,11 @@
         var tFrom = stripLeadingAt((tr && (tr.from || tr.sender || tr.seller)) || '');
         if (tOp.indexOf('sell') !== -1 && (!tFrom || tFrom === sellerLower)) {
           hasSellerActivity = true;
+          var tQty = extractQty(tr);
+          recordedSellQty += tQty;
           var bAcct = stripLeadingAt(tr.to || tr.buyer || '');
           if (bAcct) candidateAccounts.add(bAcct);
-          recordKnownSaleSig(bAcct, extractQty(tr), parseRowTimestampMs(tr), txIdsOf(tr));
+          recordKnownSaleSig(bAcct, tQty, parseRowTimestampMs(tr), txIdsOf(tr));
         }
       }
 
@@ -1979,6 +1999,7 @@
         var sTs = parseRowTimestampMs(sr);
         if (sOp === 'market_sell' && sFrom === sellerLower) {
           hasSellerActivity = true;
+          recordedSellQty += sQty;
           if (sTo) candidateAccounts.add(sTo);
           recordKnownSaleSig(sTo, sQty, sTs, txIdsOf(sr));
         }
@@ -1992,11 +2013,24 @@
       }
 
       return fetchTokenHolderRichList(symUpper, sellerLower).then(function (richList) {
+        var totalHolderTokens = 0;
         for (var k = 0; k < richList.length; k++) {
-          candidateAccounts.add(richList[k].account);
+          totalHolderTokens += richList[k].total;
+          if (k < CROSS_CHECK_MAX_HOLDERS) {
+            candidateAccounts.add(richList[k].account);
+          }
         }
 
-        var accountList = Array.from(candidateAccounts).slice(0, 120);
+        // If seller history already shows outbound sales matching or exceeding holder balances,
+        // avoid slow counterparty sweeps unless a clear gap exists.
+        if (recordedSellQty > 0 && recordedSellQty + EPSILON >= totalHolderTokens && candidateAccounts.size === 0) {
+          return {
+            recoveredRows: [],
+            meta: { checkedAccounts: 0, failedAccounts: 0, recoveredCount: 0, reconstructedGap: 0 }
+          };
+        }
+
+        var accountList = Array.from(candidateAccounts).slice(0, CROSS_CHECK_MAX_HOLDERS);
         var otherSellerInflow = {};
         var tracedSoldToAccount = {};
 
@@ -2012,7 +2046,7 @@
         var recoveredCount = 0;
 
         function checkCounterparty(acctName) {
-          return fetchPaginatedAccountHistory(acctName, symUpper, MAX_HISTORY_PAGES).then(function (resObj) {
+          return fetchPaginatedAccountHistory(acctName, symUpper, COUNTERPARTY_MAX_PAGES).then(function (resObj) {
             var recs = Array.isArray(resObj) ? resObj : (resObj && resObj.records ? resObj.records : []);
             var failed = Boolean(resObj && resObj.failed);
             if (failed) return { account: acctName, failed: true, buys: [], otherIn: 0 };
@@ -2061,7 +2095,7 @@
           function runSequentialRetries(pos) {
             if (pos >= retryIndices.length) return Promise.resolve();
             var idx = retryIndices[pos];
-            return sleep(750).then(function () {
+            return sleep(250).then(function () {
               return checkCounterparty(accountList[idx]).then(function (fresh) {
                 results[idx] = fresh;
               }).catch(function () {});
@@ -2688,7 +2722,7 @@
           '&limit=' + HISTORY_PAGE_SIZE +
           '&offset=' + offset;
 
-        return fetch(url)
+        return fetchWithTimeout(url, {}, REQUEST_TIMEOUT_MS)
           .then(function (res) {
             if (!res.ok) throw new Error('HTTP ' + res.status);
             return res.json();
@@ -2709,7 +2743,7 @@
           .catch(function () {
             hadFailure = true;
             if (rowsOut.length === 0 && tryNum < CROSS_CHECK_RETRIES - 1) {
-              return sleep(450 * (tryNum + 1) * (tryNum + 1)).then(function () {
+              return sleep(250 * (tryNum + 1)).then(function () {
                 return fetchHistoryFromSingleBase(baseUrl, account, symbol, maxPages, tryNum + 1);
               });
             }
@@ -2729,41 +2763,28 @@
         return Promise.resolve(historyCache.get(cacheKey));
       }
 
-      var tasks = HIVE_ENGINE_HISTORY_ENDPOINTS.map(function (baseUrl) {
-        return fetchHistoryFromSingleBase(baseUrl, acctClean, symClean, cap, 0);
-      });
-
-      return Promise.all(tasks).then(function (results) {
-        var merged = [];
-        var seen = {};
-        var anySucceeded = false;
-
-        for (var i = 0; i < results.length; i++) {
-          var resObj = results[i] || {};
-          var list = Array.isArray(resObj.records) ? resObj.records : [];
-          if (!resObj.failed || list.length > 0) anySucceeded = true;
-          for (var j = 0; j < list.length; j++) {
-            var r = list[j];
-            if (!r) continue;
-            var k = getHistoryRowUniqueKey(r);
-            if (k && seen[k]) continue;
-            if (k) seen[k] = true;
-            merged.push(r);
+      function tryBase(idx) {
+        if (idx >= HIVE_ENGINE_HISTORY_ENDPOINTS.length) {
+          return Promise.resolve({ records: [], failed: true });
+        }
+        return fetchHistoryFromSingleBase(HIVE_ENGINE_HISTORY_ENDPOINTS[idx], acctClean, symClean, cap, 0).then(function (resObj) {
+          var list = resObj && Array.isArray(resObj.records) ? resObj.records : [];
+          if (!resObj.failed || list.length > 0) {
+            var out = { records: list, failed: false };
+            historyCache.set(cacheKey, out);
+            return out;
           }
-        }
+          return tryBase(idx + 1);
+        });
+      }
 
-        var out = { records: merged, failed: !anySucceeded };
-        if (anySucceeded) {
-          historyCache.set(cacheKey, out);
-        }
-        return out;
-      });
+      return tryBase(0);
     }
 
     function fetchPaginatedContractTradesByRole(queryObj, maxPages) {
       var allRows = [];
       var offset = 0;
-      var cap = maxPages || 25;
+      var cap = maxPages || 15;
 
       function nextBatch() {
         if (allRows.length >= cap * RPC_PAGE_SIZE) return Promise.resolve(allRows);
@@ -2796,8 +2817,8 @@
     }
 
     function fetchAccountContractTrades(account, symbol) {
-      var buyerTask = fetchPaginatedContractTradesByRole({ symbol: symbol, buyer: account }, 25);
-      var sellerTask = fetchPaginatedContractTradesByRole({ symbol: symbol, seller: account }, 25);
+      var buyerTask = fetchPaginatedContractTradesByRole({ symbol: symbol, buyer: account }, 15);
+      var sellerTask = fetchPaginatedContractTradesByRole({ symbol: symbol, seller: account }, 15);
 
       return Promise.all([buyerTask, sellerTask]).then(function (res) {
         var buys = Array.isArray(res[0]) ? res[0] : [];
@@ -3399,17 +3420,23 @@
 
       var btn = document.getElementById('analyzeBtn');
       if (btn) btn.disabled = true;
-      setStatus('Scanning full multi-node history, pruned sales & FIFO buy/sell lots for ' + symbol + ' for @' + account + '...', false);
+      setStatus('Scanning history, pruned sales & FIFO buy/sell lots for ' + symbol + ' for @' + account + '...', false);
+
+      var elixirTask = symbol === 'ELIXIR'
+        ? Promise.resolve(null)
+        : fetchTokenBalanceAndPrecision(account, 'ELIXIR').catch(function () { return null; });
 
       Promise.all([
         fetchTokenBalanceAndPrecision(account, symbol),
-        fetchTokenBalanceAndPrecision(account, 'ELIXIR'),
+        elixirTask,
         fetchMarketPrices(symbol),
         fetchHiveUsdPrice(),
         loadSelectableTokensForAccount()
       ]).then(function (baseData) {
         state.balances = baseData[0];
-        state.elixirStake = (baseData[1] && baseData[1].stake) || 0;
+        state.elixirStake = symbol === 'ELIXIR'
+          ? (baseData[0] && baseData[0].stake) || 0
+          : ((baseData[1] && baseData[1].stake) || 0);
         state.market = Object.assign({}, baseData[2], { hiveUsd: baseData[3] });
         updateReportPerkUI();
         setTokenActionTab(state.actionTab);
