@@ -943,11 +943,11 @@
     var HISTORY_PAGE_SIZE = 500;
     var RPC_PAGE_SIZE = 1000;
     var MAX_HISTORY_PAGES = 120;
-    var COUNTERPARTY_MAX_PAGES = 15;
-    var CROSS_CHECK_MAX_HOLDERS = 40;
-    var CROSS_CHECK_CONCURRENCY = 6;
-    var CROSS_CHECK_RETRIES = 2;
-    var REQUEST_TIMEOUT_MS = 8000;
+    var COUNTERPARTY_MAX_PAGES = 5;
+    var CROSS_CHECK_MAX_HOLDERS = 25;
+    var CROSS_CHECK_CONCURRENCY = 8;
+    var CROSS_CHECK_RETRIES = 1;
+    var REQUEST_TIMEOUT_MS = 6000;
     var EPSILON = 0.000001;
 
     var HIVE_RPC_ENDPOINTS = [
@@ -968,6 +968,9 @@
     ];
 
     var historyCache = new Map();
+    var allAccountHistoryCache = new Map();
+    var contractTradesCache = new Map();
+    var marketDataCache = new Map();
 
     var state = {
       kcUser: '',
@@ -1393,7 +1396,7 @@
     }
 
     function fetchHiveUsdPrice() {
-      return fetchWithTimeout('https://api.coingecko.com/api/v3/simple/price?ids=hive&vs_currencies=usd', {}, 5000)
+      return fetchWithTimeout('https://api.coingecko.com/api/v3/simple/price?ids=hive&vs_currencies=usd', {}, 4000)
         .then(function (res) {
           if (!res.ok) throw new Error('CoinGecko HTTP ' + res.status);
           return res.json();
@@ -1927,6 +1930,7 @@
 
       var knownBuyers = new Set();
       var knownSaleSignatures = [];
+      var hasUnpricedOrUnpairedSell = false;
 
       function recordKnownSaleSig(buyer, qty, tsMs, txList) {
         knownSaleSignatures.push({
@@ -1956,18 +1960,25 @@
         var sTo = stripLeadingAt(sr.to || sr.receiver || sr.buyer || '');
         if (sOp === 'market_sell' && sFrom === sellerLower) {
           if (sTo) knownBuyers.add(sTo);
-          recordKnownSaleSig(sTo, extractQty(sr), parseRowTimestampMs(sr), txIdsOf(sr));
+          var sQty = extractQty(sr);
+          var sPrice = deriveRecordHivePrice(sr, sQty, 0);
+          var sHive = parseFloat(sr.priceHive || sr.volumeHive || sr.quantityHive);
+          if (!sPrice && (!isFinite(sHive) || sHive <= 0)) {
+            hasUnpricedOrUnpairedSell = true;
+          }
+          recordKnownSaleSig(sTo, sQty, parseRowTimestampMs(sr), txIdsOf(sr));
         }
       }
 
-      var buyerList = Array.from(knownBuyers).slice(0, CROSS_CHECK_MAX_HOLDERS);
-      if (!buyerList.length) {
+      // Skip heavy buyer-history crawls unless there is a known buyer with an unpriced/unpaired sell
+      if (!hasUnpricedOrUnpairedSell || knownBuyers.size === 0) {
         return Promise.resolve({
           recoveredRows: [],
           meta: { checkedAccounts: 0, failedAccounts: 0, recoveredCount: 0, reconstructedGap: 0 }
         });
       }
 
+      var buyerList = Array.from(knownBuyers).slice(0, CROSS_CHECK_MAX_HOLDERS);
       var recoveredRows = [];
       var crossCheckFailed = 0;
       var recoveredCount = 0;
@@ -2004,76 +2015,56 @@
       }
 
       return mapWithConcurrency(buyerList, CROSS_CHECK_CONCURRENCY, checkBuyer).then(function (results) {
-        var retryIndices = [];
         for (var i = 0; i < results.length; i++) {
-          var r = results[i];
-          if (!r || r.error || r.failed) retryIndices.push(i);
-        }
-
-        function runSequentialRetries(pos) {
-          if (pos >= retryIndices.length) return Promise.resolve();
-          var idx = retryIndices[pos];
-          return sleep(250).then(function () {
-            return checkBuyer(buyerList[idx]).then(function (fresh) {
-              results[idx] = fresh;
-            }).catch(function () {});
-          }).then(function () {
-            return runSequentialRetries(pos + 1);
-          });
-        }
-
-        return runSequentialRetries(0).then(function () {
-          for (var i = 0; i < results.length; i++) {
-            var res = results[i];
-            if (!res || res.error || res.failed) {
-              crossCheckFailed++;
-              continue;
+          var res = results[i];
+          if (!res || res.error || res.failed) {
+            crossCheckFailed++;
+            continue;
+          }
+          for (var bIdx = 0; bIdx < res.buys.length; bIdx++) {
+            var buy = res.buys[bIdx];
+            var exists = false;
+            for (var kIdx = 0; kIdx < knownSaleSignatures.length; kIdx++) {
+              var ks = knownSaleSignatures[kIdx];
+              if (ks.buyer && ks.buyer !== res.account) continue;
+              var sameTx = buy.txIds.length > 0 && ks.txIds.length > 0 && buy.txIds.some(function (t) { return ks.txIds.indexOf(t) !== -1; });
+              var sameQty = Math.abs(ks.qty - buy.qty) < EPSILON;
+              var sameTime = Math.abs((ks.tsMs || 0) - (buy.tsMs || 0)) <= 120000;
+              if (sameTx || (sameQty && sameTime)) {
+                exists = true;
+                break;
+              }
             }
-            for (var bIdx = 0; bIdx < res.buys.length; bIdx++) {
-              var buy = res.buys[bIdx];
-              var exists = false;
-              for (var kIdx = 0; kIdx < knownSaleSignatures.length; kIdx++) {
-                var ks = knownSaleSignatures[kIdx];
-                if (ks.buyer && ks.buyer !== res.account) continue;
-                var sameTx = buy.txIds.length > 0 && ks.txIds.length > 0 && buy.txIds.some(function (t) { return ks.txIds.indexOf(t) !== -1; });
-                var sameQty = Math.abs(ks.qty - buy.qty) < EPSILON;
-                var sameTime = Math.abs((ks.tsMs || 0) - (buy.tsMs || 0)) <= 120000;
-                if (sameTx || (sameQty && sameTime)) {
-                  exists = true;
-                  break;
-                }
-              }
 
-              if (!exists) {
-                var pHive = buy.price > 0 ? (buy.qty * buy.price) : (buy.qty * (refPrice || 0));
-                recoveredRows.push({
-                  _id: 'pruned_buyer_' + res.account + '_' + bIdx + '_' + Math.round(buy.tsMs || 0),
-                  transactionId: buy.txIds[0] || '',
-                  timestamp: buy.tsMs || 0,
-                  operation: 'market_sell',
-                  symbol: symUpper,
-                  from: sellerLower,
-                  to: res.account,
-                  quantity: String(buy.qty),
-                  priceHive: pHive,
-                  memo: 'Recovered sale by @' + sellerLower
-                });
-                recordKnownSaleSig(res.account, buy.qty, buy.tsMs, buy.txIds);
-                recoveredCount++;
-              }
+            if (!exists) {
+              var pHive = buy.price > 0 ? (buy.qty * buy.price) : (buy.qty * (refPrice || 0));
+              recoveredRows.push({
+                _id: 'pruned_buyer_' + res.account + '_' + bIdx + '_' + Math.round(buy.tsMs || 0),
+                transactionId: buy.txIds[0] || '',
+                timestamp: buy.tsMs || 0,
+                operation: 'market_sell',
+                symbol: symUpper,
+                from: sellerLower,
+                to: res.account,
+                quantity: String(buy.qty),
+                priceHive: pHive,
+                memo: 'Recovered sale by @' + sellerLower
+              });
+              recordKnownSaleSig(res.account, buy.qty, buy.tsMs, buy.txIds);
+              recoveredCount++;
             }
           }
+        }
 
-          return {
-            recoveredRows: recoveredRows,
-            meta: {
-              checkedAccounts: buyerList.length,
-              failedAccounts: crossCheckFailed,
-              recoveredCount: recoveredCount,
-              reconstructedGap: 0
-            }
-          };
-        });
+        return {
+          recoveredRows: recoveredRows,
+          meta: {
+            checkedAccounts: buyerList.length,
+            failedAccounts: crossCheckFailed,
+            recoveredCount: recoveredCount,
+            reconstructedGap: 0
+          }
+        };
       });
     }
 
@@ -2250,7 +2241,7 @@
         return Promise.reject(new Error('No tokens selected for the report.'));
       }
 
-      setStatus('Scanning full history & recovering pruned sales for @' + acct + ' across ' + targetSymbols.length + ' selected token(s)...', false);
+      setStatus('Scanning full history & FIFO P&L for @' + acct + ' across ' + targetSymbols.length + ' selected token(s)...', false);
 
       return Promise.all([
         fetchAllAccountTokenBalances(acct).catch(function () { return []; }),
@@ -2274,60 +2265,50 @@
           };
         }
 
-        var idx = 0;
-        var reportRows = [];
-
-        function processNextSymbol() {
-          if (idx >= targetSymbols.length) return Promise.resolve(reportRows);
-          var sym = targetSymbols[idx++];
+        function computeSingleTokenRow(sym) {
           var bInfo = balMap[sym] || { liquid: 0, stake: 0, pendingUnstake: 0 };
           var symRawRows = allSymHistory.filter(function (r) {
             return r && String(r.symbol || '').toUpperCase() === sym;
           });
 
-          return fetchMarketPrices(sym).catch(function () {
-            return { lastPrice: sym === 'SWAP.HIVE' ? 1 : 0 };
-          }).then(function (mkt) {
+          return Promise.all([
+            fetchMarketPrices(sym).catch(function () { return { lastPrice: sym === 'SWAP.HIVE' ? 1 : 0 }; }),
+            fetchAccountContractTrades(acct, sym).catch(function () { return []; })
+          ]).then(function (extraRes) {
+            var mkt = extraRes[0] || {};
+            var cTrades = extraRes[1] || [];
             var price = (mkt && mkt.lastPrice) || (sym === 'SWAP.HIVE' ? 1 : 0);
-            return Promise.all([
-              fetchPaginatedAccountHistory(acct, sym, MAX_HISTORY_PAGES).catch(function () { return []; }),
-              fetchAccountContractTrades(acct, sym).catch(function () { return []; })
-            ]).then(function (extraRes) {
-              var symHist = extraRes[0] || [];
-              var cTrades = extraRes[1] || [];
-              var mergedRaw = symRawRows.concat(symHist);
 
-              return recoverPrunedSalesForSymbol(acct, sym, mergedRaw, cTrades, price).then(function (prunedRes) {
-                var allWithPruned = mergedRaw.concat((prunedRes && prunedRes.recoveredRows) || []);
-                var split = normalizeRowsForSymbol(allWithPruned, allSymHistory, cTrades, acct, sym, 0, Date.now(), price);
-                var allSymRows = (split.prior || []).concat(split.period || []);
-                var basis = computeChronologicalBasis(allSymRows, price, []);
-                var totalHoldings = bInfo.liquid + bInfo.stake;
-                var estValueHive = totalHoldings * price;
+            return recoverPrunedSalesForSymbol(acct, sym, symRawRows, cTrades, price).then(function (prunedRes) {
+              var allWithPruned = symRawRows.concat((prunedRes && prunedRes.recoveredRows) || []);
+              var split = normalizeRowsForSymbol(allWithPruned, allSymHistory, cTrades, acct, sym, 0, Date.now(), price);
+              var allSymRows = (split.prior || []).concat(split.period || []);
+              var basis = computeChronologicalBasis(allSymRows, price, []);
+              var totalHoldings = bInfo.liquid + bInfo.stake;
+              var estValueHive = totalHoldings * price;
 
-                reportRows.push({
-                  symbol: sym,
-                  liquid: bInfo.liquid,
-                  stake: bInfo.stake,
-                  price: price,
-                  avgBasis: basis.avgBasisHive,
-                  realizedPnl: basis.realizedPnlHive,
-                  unrealizedPnl: basis.unrealizedPnlHive,
-                  netPnl: basis.totalNetPnlHive,
-                  estValueHive: estValueHive
-                });
-                return processNextSymbol();
-              });
+              return {
+                symbol: sym,
+                liquid: bInfo.liquid,
+                stake: bInfo.stake,
+                price: price,
+                avgBasis: basis.avgBasisHive,
+                realizedPnl: basis.realizedPnlHive,
+                unrealizedPnl: basis.unrealizedPnlHive,
+                netPnl: basis.totalNetPnlHive,
+                estValueHive: estValueHive
+              };
             });
           });
         }
 
-        return processNextSymbol().then(function (rows) {
-          rows.sort(function (a, b) { return b.estValueHive - a.estValueHive; });
-          state.lastReportRows = rows;
+        return mapWithConcurrency(targetSymbols, 6, computeSingleTokenRow).then(function (rows) {
+          var validRows = rows.filter(function (r) { return r && !r.error && r.symbol; });
+          validRows.sort(function (a, b) { return b.estValueHive - a.estValueHive; });
+          state.lastReportRows = validRows;
           state.lastReportAccount = acct;
-          renderAllTokenReportTable(acct, rows, accessLabel, hiveUsd);
-          setStatus('Full-history Custom Token P&L Report ready for @' + acct + ' (' + rows.length + ' selected token(s) analyzed).', false);
+          renderAllTokenReportTable(acct, validRows, accessLabel, hiveUsd);
+          setStatus('Full-history Custom Token P&L Report ready for @' + acct + ' (' + validRows.length + ' selected token(s) analyzed).', false);
         });
       });
     }
@@ -2414,13 +2395,20 @@
     }
 
     function fetchMarketPrices(symbol) {
+      var symUpper = String(symbol || '').trim().toUpperCase();
+      if (marketDataCache.has(symUpper)) {
+        var cached = marketDataCache.get(symUpper);
+        state.tradeHistory = cached.tradeHistory;
+        return Promise.resolve(cached.market);
+      }
+
       var metricTask = postJsonWithFallback(HIVE_ENGINE_CONTRACTS_ENDPOINTS, {
         jsonrpc: '2.0',
         method: 'find',
         params: {
           contract: 'market',
           table: 'metrics',
-          query: { symbol: symbol },
+          query: { symbol: symUpper },
           limit: 1
         },
         id: 3
@@ -2432,7 +2420,7 @@
         params: {
           contract: 'market',
           table: 'tradesHistory',
-          query: { symbol: symbol },
+          query: { symbol: symUpper },
           limit: RPC_PAGE_SIZE,
           indexes: [{ index: '_id', descending: true }]
         },
@@ -2451,12 +2439,12 @@
         if (!last && trades.length > 0) {
           last = parseFloat(trades[0].price) || 0;
         }
-        if (symbol === 'SWAP.HIVE' && !last) {
+        if (symUpper === 'SWAP.HIVE' && !last) {
           last = 1;
         }
 
         var price = last || bid || ask || 0;
-        state.tradeHistory = trades.map(function (t) {
+        var parsedTrades = trades.map(function (t) {
           var rawTs = t.timestamp;
           var tsMs = typeof rawTs === 'number'
             ? (rawTs < 2e12 ? rawTs * 1000 : rawTs)
@@ -2467,16 +2455,19 @@
           };
         }).filter(function (t) { return t.price > 0; }).sort(function (a, b) { return a.tsMs - b.tsMs; });
 
-        return {
+        state.tradeHistory = parsedTrades;
+        var mktOut = {
           lastPrice: price,
           highestBid: bid,
           lowestAsk: ask,
           volume24h: vol
         };
+        marketDataCache.set(symUpper, { market: mktOut, tradeHistory: parsedTrades });
+        return mktOut;
       }).catch(function () {
         state.tradeHistory = [];
         return {
-          lastPrice: symbol === 'SWAP.HIVE' ? 1 : 0,
+          lastPrice: symUpper === 'SWAP.HIVE' ? 1 : 0,
           highestBid: 0,
           lowestAsk: 0,
           volume24h: 0
@@ -2655,8 +2646,8 @@
           })
           .catch(function () {
             hadFailure = true;
-            if (rowsOut.length === 0 && tryNum < CROSS_CHECK_RETRIES - 1) {
-              return sleep(250 * (tryNum + 1)).then(function () {
+            if (rowsOut.length === 0 && tryNum < CROSS_CHECK_RETRIES) {
+              return sleep(150 * (tryNum + 1)).then(function () {
                 return fetchHistoryFromSingleBase(baseUrl, account, symbol, maxPages, tryNum + 1);
               });
             }
@@ -2697,7 +2688,7 @@
     function fetchPaginatedContractTradesByRole(queryObj, maxPages) {
       var allRows = [];
       var offset = 0;
-      var cap = maxPages || 15;
+      var cap = maxPages || 8;
 
       function nextBatch() {
         if (allRows.length >= cap * RPC_PAGE_SIZE) return Promise.resolve(allRows);
@@ -2731,8 +2722,14 @@
 
     function fetchAccountContractTrades(account, symbol) {
       var acctClean = stripLeadingAt(account);
-      var buyerTask = fetchPaginatedContractTradesByRole({ symbol: symbol, buyer: acctClean }, 15);
-      var sellerTask = fetchPaginatedContractTradesByRole({ symbol: symbol, seller: acctClean }, 15);
+      var symClean = String(symbol || '').trim().toUpperCase();
+      var cacheKey = acctClean + '|' + symClean;
+      if (contractTradesCache.has(cacheKey)) {
+        return Promise.resolve(contractTradesCache.get(cacheKey));
+      }
+
+      var buyerTask = fetchPaginatedContractTradesByRole({ symbol: symClean, buyer: acctClean }, 8);
+      var sellerTask = fetchPaginatedContractTradesByRole({ symbol: symClean, seller: acctClean }, 8);
 
       return Promise.all([buyerTask, sellerTask]).then(function (res) {
         var buys = Array.isArray(res[0]) ? res[0] : [];
@@ -2750,7 +2747,7 @@
             transactionId: b.buyTxId || b.txId || '',
             timestamp: b.timestamp,
             operation: 'market_buy',
-            symbol: symbol,
+            symbol: symClean,
             from: stripLeadingAt(b.seller || 'market'),
             to: acctClean,
             quantity: String(bQty),
@@ -2770,7 +2767,7 @@
             transactionId: s.sellTxId || s.txId || '',
             timestamp: s.timestamp,
             operation: 'market_sell',
-            symbol: symbol,
+            symbol: symClean,
             from: acctClean,
             to: stripLeadingAt(s.buyer || 'market'),
             quantity: String(sQty),
@@ -2779,13 +2776,20 @@
           });
         }
 
+        contractTradesCache.set(cacheKey, converted);
         return converted;
       });
     }
 
     function fetchAccountAllSymbolsHistory(account) {
-      return fetchPaginatedAccountHistory(account, '', MAX_HISTORY_PAGES).then(function (resObj) {
-        return resObj && Array.isArray(resObj.records) ? resObj.records : [];
+      var acctClean = stripLeadingAt(account);
+      if (allAccountHistoryCache.has(acctClean)) {
+        return Promise.resolve(allAccountHistoryCache.get(acctClean));
+      }
+      return fetchPaginatedAccountHistory(acctClean, '', MAX_HISTORY_PAGES).then(function (resObj) {
+        var list = resObj && Array.isArray(resObj.records) ? resObj.records : [];
+        allAccountHistoryCache.set(acctClean, list);
+        return list;
       });
     }
 
@@ -2870,18 +2874,23 @@
       var refPrice = fallbackPrice || state.market.lastPrice || 0;
 
       return Promise.all([
+        fetchAccountAllSymbolsHistory(account).catch(function () { return []; }),
         fetchPaginatedAccountHistory(account, symbol, MAX_HISTORY_PAGES).then(function (o) {
           return o && Array.isArray(o.records) ? o.records : [];
         }),
-        fetchAccountAllSymbolsHistory(account).catch(function () { return []; }),
         fetchAccountContractTrades(account, symbol).catch(function () { return []; })
       ]).then(function (combined) {
-        var symHist = combined[0] || [];
-        var allSymHist = combined[1] || [];
+        var allSymHist = combined[0] || [];
+        var symHist = combined[1] || [];
         var cTrades = combined[2] || [];
 
-        return recoverPrunedSalesForSymbol(account, symbol, symHist, cTrades, refPrice).then(function (prunedInfo) {
-          var combinedWithPruned = symHist.concat((prunedInfo && prunedInfo.recoveredRows) || []);
+        var allSymFiltered = allSymHist.filter(function (r) {
+          return r && String(r.symbol || '').toUpperCase() === symbol;
+        });
+        var mergedSymHist = symHist.length >= allSymFiltered.length ? symHist : allSymFiltered;
+
+        return recoverPrunedSalesForSymbol(account, symbol, mergedSymHist, cTrades, refPrice).then(function (prunedInfo) {
+          var combinedWithPruned = mergedSymHist.concat((prunedInfo && prunedInfo.recoveredRows) || []);
           var split = normalizeRowsForSymbol(combinedWithPruned, allSymHist, cTrades, account, symbol, startMs, endMs, refPrice);
           state.priorLedger = split.prior;
           return split.period;
@@ -3331,6 +3340,7 @@
 
       var btn = document.getElementById('analyzeBtn');
       if (btn) btn.disabled = true;
+      var tStart = Date.now();
       setStatus('Scanning history, sales & FIFO buy/sell lots for ' + symbol + ' for @' + account + '...', false);
 
       var elixirTask = symbol === 'ELIXIR'
@@ -3369,9 +3379,10 @@
           renderLedgerTable(ledgerRows, symbol);
           if (state.chartVisible) drawLineChart();
 
+          var elapsedSec = ((Date.now() - tStart) / 1000).toFixed(1);
           var oldestEntry = ledgerRows.length ? ledgerRows[ledgerRows.length - 1] : (state.priorLedger.length ? state.priorLedger[0] : null);
           var oldestNote = oldestEntry && oldestEntry.hasExplicitTs ? (' · oldest record: ' + formatDateInputValue(oldestEntry.tsMs)) : '';
-          setStatus('Analysis complete for @' + account + ' (' + symbol + ') — ' + state.priorLedger.length + ' prior history rows + ' + ledgerRows.length + ' period entries' + oldestNote + '.', false);
+          setStatus('Analysis complete in ' + elapsedSec + 's for @' + account + ' (' + symbol + ') — ' + state.priorLedger.length + ' prior history rows + ' + ledgerRows.length + ' period entries' + oldestNote + '.', false);
         });
       }).catch(function (err) {
         setStatus('Analysis error: ' + (err && err.message ? err.message : 'Unable to fetch token data'), true);
@@ -3676,6 +3687,9 @@
         function (res) {
           if (res && res.success) {
             setStatus('Success: ' + titleLabel + '. Refreshing balances...', false);
+            historyCache.clear();
+            allAccountHistoryCache.clear();
+            contractTradesCache.clear();
             setTimeout(function () {
               runTokenAnalysis();
             }, 2500);
@@ -3706,6 +3720,9 @@
       }
       if (accInput) {
         accInput.addEventListener('change', function () {
+          historyCache.clear();
+          allAccountHistoryCache.clear();
+          contractTradesCache.clear();
           state.availableTokens = [];
           state.selectedReportSymbols = {};
           renderTokenSelectionGrid();
