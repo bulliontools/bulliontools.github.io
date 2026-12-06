@@ -1674,7 +1674,7 @@
         if (status.isAdmin) {
           sumEl.innerHTML = '<strong>Unlimited Access Active:</strong> <code>@' + escapeHtml(acct) + '</code> has <strong>unlimited Custom Token Reports</strong> enabled at no fee.';
         } else if (status.eligible) {
-          sumEl.innerHTML = '<strong>Weekly ELIXIR Perk Active:</strong> With <strong>' + status.stake.toFixed(3) + ' ELIXIR</strong> staked, you have <strong>' + status.remainingThisWeek + ' of ' + status.weeklyAllowance + ' free report' + (status.weeklyAllowance === 1 ? '' : 's') + '</strong> available for week <code>' + status.weekKey + '</code>.';
+          sumEl.innerHTML = '<strong>Weekly ELIXIR Perk Active:</strong> With <strong>' + status.stake.toFixed(3) + ' ELIXIR</strong> staked, you have <strong>' + status.remainingThisWeek + ' of ' + status.weeklyAllowance + ' free report' + (status.remainingThisWeek === 1 ? '' : 's') + '</strong> available for week <code>' + status.weekKey + '</code>.';
         } else {
           sumEl.innerHTML = 'Standard rate: <strong>' + REPORT_FEE_HIVE.toFixed(3) + ' HIVE</strong> to <code>@' + REPORT_RECIPIENT + '</code> · Earn <strong>1 free report per 50 ELIXIR staked</strong> (usable <strong>once per week</strong>) · <code>@bulliontools</code> has <strong>unlimited reports</strong>.';
         }
@@ -1925,9 +1925,6 @@
       if (lowOp.indexOf('buy') !== -1 || lowOp.indexOf('swap') !== -1 || lowOp.indexOf('pool') !== -1) {
         return true;
       }
-      if (!isEarnedRewardOp(op, fromAcct, toAcct, toAcct, memo)) {
-        return true;
-      }
       return false;
     }
 
@@ -2008,42 +2005,54 @@
         seenNormalized[dedupNormKey] = true;
 
         var isPurchase = direction === 'inflow' && isDirectPurchaseOp(op, isSwap, direction, fromAcct, toAcct, memo);
-        var earnedReward = !isSwap && !isPurchase && direction === 'inflow' && isEarnedRewardOp(op, fromAcct, toAcct, acct, memo);
+        var isBuyOrSwapInflow = direction === 'inflow' && (isPurchase || isSwap);
+        var earnedReward = !isBuyOrSwapInflow && direction === 'inflow' && isEarnedRewardOp(op, fromAcct, toAcct, acct, memo);
         var counterParty = direction === 'outflow' ? (toAcct || '—') : (fromAcct || toAcct || '—');
         var txId = String(r.transactionId || r.txId || r.trx_id || r._id || '');
         var pairedSwapKey = (txId || 'ts') + '_' + (tsMs || i) + '_' + qty;
         var pairedSwapHive = swapHiveMap[pairedSwapKey];
 
         var rawHiveVal = parseFloat(r.priceHive || r.volumeHive || r.quantityHive);
-        var hasExplicitHiveVal = !earnedReward && isFinite(rawHiveVal) && rawHiveVal >= 0 && (r.priceHive !== undefined || r.volumeHive !== undefined || r.quantityHive !== undefined);
+        var hasExplicitHiveVal = !earnedReward && isFinite(rawHiveVal) && rawHiveVal > 0 && (r.priceHive !== undefined || r.volumeHive !== undefined || r.quantityHive !== undefined);
+        var hasPairedSwapVal = !earnedReward && typeof pairedSwapHive === 'number' && isFinite(pairedSwapHive) && pairedSwapHive > 0;
         var derivedPrice = deriveRecordHivePrice(r, qty, 0);
-        var historicalPrice = getHistoricalTradePriceAt(tsMs, refPrice);
-        var matchedPrice = earnedReward ? 0 : (derivedPrice > 0 ? derivedPrice : (historicalPrice || refPrice || 0));
+        var historicalPrice = getHistoricalTradePriceAt(tsMs, 0);
+
+        var hasAccuratePrice = !earnedReward && (
+          hasExplicitHiveVal ||
+          hasPairedSwapVal ||
+          (isFinite(derivedPrice) && derivedPrice > 0) ||
+          (isFinite(historicalPrice) && historicalPrice > 0)
+        );
 
         var hiveValue = 0;
         var unitCostHive = 0;
         var hasKnownCost = false;
 
-        if (earnedReward) {
+        if (!isBuyOrSwapInflow) {
           hiveValue = 0;
           unitCostHive = 0;
           hasKnownCost = true;
-        } else if (hasExplicitHiveVal && rawHiveVal > 0) {
+        } else if (hasExplicitHiveVal) {
           hiveValue = rawHiveVal;
-          unitCostHive = qty > 0 ? (rawHiveVal / qty) : matchedPrice;
-          hasKnownCost = true;
-        } else if (typeof pairedSwapHive === 'number' && pairedSwapHive > 0) {
+          unitCostHive = qty > 0 ? (rawHiveVal / qty) : 0;
+          hasKnownCost = unitCostHive > 0;
+        } else if (hasPairedSwapVal) {
           hiveValue = pairedSwapHive;
-          unitCostHive = qty > 0 ? (pairedSwapHive / qty) : matchedPrice;
+          unitCostHive = qty > 0 ? (pairedSwapHive / qty) : 0;
+          hasKnownCost = unitCostHive > 0;
+        } else if (isFinite(derivedPrice) && derivedPrice > 0) {
+          hiveValue = qty * derivedPrice;
+          unitCostHive = derivedPrice;
           hasKnownCost = true;
-        } else if ((isPurchase || isSwap) && matchedPrice > 0) {
-          hiveValue = qty * matchedPrice;
-          unitCostHive = matchedPrice;
+        } else if (isFinite(historicalPrice) && historicalPrice > 0) {
+          hiveValue = qty * historicalPrice;
+          unitCostHive = historicalPrice;
           hasKnownCost = true;
         } else {
-          hiveValue = qty * (matchedPrice || 0);
-          unitCostHive = matchedPrice || 0;
-          hasKnownCost = Boolean(matchedPrice > 0);
+          hiveValue = 0;
+          unitCostHive = 0;
+          hasKnownCost = false;
         }
 
         var displayOp = isSwap
@@ -2058,11 +2067,12 @@
           isSwap: isSwap,
           earnedReward: earnedReward,
           isPurchase: isPurchase,
+          hasAccuratePrice: hasAccuratePrice,
           hasKnownCost: hasKnownCost,
           counterParty: counterParty,
           qty: qty,
           hiveValue: hiveValue,
-          hasExplicitHiveVal: !earnedReward && ((hasExplicitHiveVal && rawHiveVal > 0) || (typeof pairedSwapHive === 'number' && pairedSwapHive > 0)),
+          hasExplicitHiveVal: isBuyOrSwapInflow && (hasExplicitHiveVal || hasPairedSwapVal),
           unitCostHive: unitCostHive,
           memo: memo
         };
@@ -3013,12 +3023,17 @@
         var r = ledgerRows[i];
         if (r.direction === 'inflow') {
           earnedQty += r.qty;
-          var rowCostHive = r.earnedReward
-            ? 0
-            : (r.hasKnownCost
-                ? (r.hasExplicitHiveVal ? r.hiveValue : (r.qty * (r.unitCostHive || 0)))
-                : (r.qty * (state.market.lastPrice || 0)));
-          periodEarnedCostHive += rowCostHive;
+          if (
+            (r.isPurchase || r.isSwap) &&
+            isFinite(r.qty) && r.qty > 0 &&
+            r.hasAccuratePrice &&
+            isFinite(r.unitCostHive) && r.unitCostHive > 0
+          ) {
+            var rowCostHive = r.hasExplicitHiveVal && isFinite(r.hiveValue) && r.hiveValue > 0
+              ? r.hiveValue
+              : (r.qty * r.unitCostHive);
+            periodEarnedCostHive += rowCostHive;
+          }
         } else if (r.direction === 'outflow') {
           outflowQty += r.qty;
           if (isRealizedSaleOrSwapOp(r.op, r.isSwap, r.direction)) {
