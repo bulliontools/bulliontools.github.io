@@ -739,7 +739,7 @@
     </div>
 
     <div class="scan-estimate-note" id="scanEstimateNote">
-      <strong>Estimated Scan Time (30D):</strong> ~15–60 seconds on a first cold scan depending on account history size and connection speed. <strong>Additional searches take less time</strong> after the first scan because history, market prices, and fast endpoints are cached for your session.
+      <strong>Estimated Scan Time (30D):</strong> ~15–60 seconds on a first cold scan depending on account history size and mobile connection speed. <strong>Additional searches take less time</strong> after the first scan because history, market prices, and fast endpoints are cached for your session.
     </div>
 
     <div class="dividend-toggle-row">
@@ -778,9 +778,9 @@
           <div class="metric-sub" id="metricEarnedVal">≈ 0.000000 SWAP.HIVE</div>
         </div>
         <div class="metric-card">
-          <div class="metric-label">Period Gross Earnings</div>
-          <div class="metric-val pos-text" id="metricPeriodGrossEarnings">0.000000 SWAP.HIVE</div>
-          <div class="metric-sub" id="metricPeriodGrossEarningsSub">≈ $0.00 USD</div>
+          <div class="metric-label">Realized P&amp;L (Sells / Swaps)</div>
+          <div class="metric-val" id="metricRealizedPnl">0.000000 SWAP.HIVE</div>
+          <div class="metric-sub" id="metricRealizedSub">≈ $0.00 USD · Proceeds vs. FIFO basis</div>
         </div>
         <div class="metric-card">
           <div class="metric-label">Period Inflow Cost</div>
@@ -788,7 +788,7 @@
           <div class="metric-sub" id="metricPeriodEarnedCostUsd">≈ $0.00 USD</div>
         </div>
         <div class="metric-card">
-          <div class="metric-label">Net Profit / Loss (P&amp;L)</div>
+          <div class="metric-label">Net Profit / Loss (Realized + Unrealized)</div>
           <div class="metric-val" id="metricPnl">0.000000 SWAP.HIVE</div>
           <div class="metric-sub" id="metricPnlUsd">≈ $0.00 USD</div>
         </div>
@@ -889,7 +889,7 @@
                 <th>Staked</th>
                 <th>Price (SWAP.HIVE)</th>
                 <th>Avg Basis</th>
-                <th>Gross Earnings</th>
+                <th>Realized P&amp;L</th>
                 <th>Inflow Cost</th>
                 <th>Unrealized P&amp;L</th>
                 <th>Net P&amp;L (HIVE)</th>
@@ -1061,7 +1061,7 @@
       }
 
       return '<strong>Estimated Scan Time (' + escapeHtml(label) + '):</strong> ' + estimateRange +
-        ' on a first cold scan depending on account history size, token activity, and connection speed. ' +
+        ' on a first cold scan depending on account history size, token activity, and mobile connection speed. ' +
         '<strong>Additional searches take less time</strong> after the first scan because history, market prices, and fast endpoints are cached for your session.';
     }
 
@@ -2389,15 +2389,6 @@
     function isMatchedTokenDividendPayout(senderAcct, memo, symbol) {
       var lowMemo = String(memo || '').toLowerCase().trim();
       var from = stripLeadingAt(senderAcct);
-      var sym = String(symbol || '').trim().toLowerCase();
-
-      if (sym === 'clan' && from === 'toekins') {
-        if (lowMemo.indexOf('refund') !== -1 || lowMemo.indexOf('swap') !== -1 || lowMemo.indexOf('order') !== -1) {
-          return false;
-        }
-        return true;
-      }
-
       if (memoAttributesTokenDividend(lowMemo, symbol)) return true;
       if (isProjectDividendSender(from, symbol)) {
         if (lowMemo.indexOf('refund') !== -1 || lowMemo.indexOf('swap') !== -1 || lowMemo.indexOf('order') !== -1) {
@@ -2504,7 +2495,7 @@
           var sr = heRows[j];
           if (!sr) continue;
           var rowCur = String(sr.symbol || '').trim().toUpperCase();
-          if (!rowCur || (rowCur === sym && !(sym === 'CLAN' && stripLeadingAt(sr.from || sr.sender || '') === 'toekins'))) continue;
+          if (!rowCur || rowCur === sym) continue;
           var op = String(sr.operation || sr.action || '').toLowerCase();
           var toAcct = stripLeadingAt(sr.to || sr.receiver || '');
           var fromAcct = stripLeadingAt(sr.from || sr.sender || '');
@@ -2797,7 +2788,7 @@
       return { period: periodFiltered, prior: priorFiltered };
     }
 
-    function computeSummaryMetricsFromLedger(ledgerRows, marketObj, hiveUsd, tradeHistoryOverride, extraDividendHive) {
+    function computeSummaryMetricsFromLedger(ledgerRows, marketObj, hiveUsd, tradeHistoryOverride, extraDividendHive, priorRows) {
       var mkt = marketObj || {};
       var thList = Array.isArray(tradeHistoryOverride) ? tradeHistoryOverride : state.tradeHistory;
       var usd = hiveUsd || state.market.hiveUsd || 0.035;
@@ -2820,23 +2811,19 @@
 
       var earnedQty = 0;
       var outflowQty = 0;
-      var periodGrossEarningsHive = divHive;
       var periodEarnedCostHive = 0;
 
       for (var i = 0; i < ledgerRows.length; i++) {
         var r = ledgerRows[i];
         if (r.isDividendPayout) {
-          if (r.hiveValue > 0 && divHive === 0) {
-            periodGrossEarningsHive += r.hiveValue;
-          }
           continue;
         }
         if (r.direction === 'inflow') {
           earnedQty += r.qty;
-          if (r.isPoolFeeDist || r.isSameTokenDividend) {
-            var distMarkUnit = getHistoricalTradePriceAt(r.tsMs, price, thList) || price || 0;
-            periodGrossEarningsHive += r.qty * distMarkUnit;
-          } else if (
+          if (
+            !r.isPoolFeeDist &&
+            !r.isSameTokenDividend &&
+            !r.earnedReward &&
             (r.isPurchase || r.isSwap) &&
             r.hasKnownCost &&
             isFinite(r.qty) && r.qty > 0 &&
@@ -2849,23 +2836,14 @@
           }
         } else if (r.direction === 'outflow') {
           outflowQty += r.qty;
-          var countsAsSaleOrSwap = Boolean(r.isSaleOrOutgoingSwap) ||
-            isRealizedSaleOrSwapOp(r.op, r.isSwap, r.direction, r.counterParty, r.memo);
-          if (countsAsSaleOrSwap) {
-            var saleUnit = r.hiveValue > 0 && r.qty > 0
-              ? (r.hiveValue / r.qty)
-              : (r.unitCostHive > 0 ? r.unitCostHive : getHistoricalTradePriceAt(r.tsMs, price, thList));
-            var saleProceeds = r.hiveValue > 0
-              ? r.hiveValue
-              : (r.qty * (saleUnit || price || 0));
-            periodGrossEarningsHive += saleProceeds;
-          }
         }
       }
 
       var earnedHive = (earnedQty * price) + divHive;
-      var basisInfo = computeChronologicalBasis(ledgerRows, price, [], thList);
-      var pnlHive = periodGrossEarningsHive - periodEarnedCostHive;
+      var basisInfo = computeChronologicalBasis(ledgerRows, price, priorRows, thList);
+      var realizedPnlHive = basisInfo.realizedPnlHive;
+      var unrealizedPnlHive = basisInfo.unrealizedPnlHive;
+      var pnlHive = realizedPnlHive + unrealizedPnlHive + divHive;
       var pnlUsd = pnlHive * usd;
 
       return {
@@ -2874,7 +2852,8 @@
         earnedHive: earnedHive,
         dividendHive: divHive,
         outflowQty: outflowQty,
-        periodGrossEarningsHive: periodGrossEarningsHive,
+        realizedPnlHive: realizedPnlHive,
+        unrealizedPnlHive: unrealizedPnlHive,
         periodEarnedCostHive: periodEarnedCostHive,
         pnlHive: pnlHive,
         pnlUsd: pnlUsd,
@@ -2901,7 +2880,7 @@
         hasAnyDividendToken
           ? fetchPaginatedAccountHistory(acct, '', Infinity, 0).catch(function () { return { records: [] }; })
           : fetchPaginatedAccountHistory(acct, 'SWAP.HIVE', Infinity, 0).catch(function () { return { records: [] }; }),
-        fetchHiveAndHbdUsdPrices().catch(function () { return { hiveUsd: state.market.hiveUsd || 0.035, hbdUsd: state.market.hbdUsd || 1.0 }; })
+        fetchHiveAndHbdUsdPrices().catch(function () { return { hiveUsd: state.market.hiveUsd || 0.035, hbdUsd: 1.0 }; })
       ]).then(function (res) {
         var allBals = Array.isArray(res[0]) ? res[0] : [];
         var unifiedHeRows = (res[1] && Array.isArray(res[1].records)) ? res[1].records : [];
@@ -2951,7 +2930,7 @@
 
             var split = normalizeRowsForSymbol(directSymRows, swapHiveRows, cTrades, acct, sym, 0, Date.now(), price, symTrades);
             var allSymRows = (split.prior || []).concat(split.period || []);
-            var summary = computeSummaryMetricsFromLedger(allSymRows, mkt, hiveUsd, symTrades, divInfo.totalHive || 0);
+            var summary = computeSummaryMetricsFromLedger(allSymRows, mkt, hiveUsd, symTrades, divInfo.totalHive || 0, []);
             var totalHoldings = bInfo.liquid + bInfo.stake;
             var estValueHive = totalHoldings * summary.price;
 
@@ -2963,9 +2942,9 @@
               stake: bInfo.stake,
               price: summary.price,
               avgBasis: summary.basisInfo.avgBasisHive,
-              grossEarnings: summary.periodGrossEarningsHive,
+              realizedPnl: summary.realizedPnlHive,
               inflowCost: summary.periodEarnedCostHive,
-              unrealizedPnl: summary.basisInfo.unrealizedPnlHive,
+              unrealizedPnl: summary.unrealizedPnlHive,
               netPnl: summary.pnlHive,
               estValueHive: estValueHive
             };
@@ -2991,12 +2970,14 @@
       if (!outBox || !tbody) return;
 
       var totalNetPnlHive = 0;
-      var totalGrossHive = 0;
+      var totalRealizedHive = 0;
+      var totalUnrealizedHive = 0;
       var totalCostHive = 0;
       var totalPortfolioHive = 0;
       for (var i = 0; i < rows.length; i++) {
         totalNetPnlHive += rows[i].netPnl;
-        totalGrossHive += rows[i].grossEarnings;
+        totalRealizedHive += rows[i].realizedPnl;
+        totalUnrealizedHive += rows[i].unrealizedPnl;
         totalCostHive += rows[i].inflowCost;
         totalPortfolioHive += rows[i].estValueHive;
       }
@@ -3006,7 +2987,8 @@
       }
       if (metaEl) {
         metaEl.textContent = accessLabel + ' · ' + rows.length + ' selected token(s) · Holdings ≈ ' +
-          totalPortfolioHive.toFixed(6) + ' SWAP.HIVE · Gross: ' + totalGrossHive.toFixed(6) +
+          totalPortfolioHive.toFixed(6) + ' SWAP.HIVE · Realized: ' + formatSignedHive(totalRealizedHive) +
+          ' · Unrealized: ' + formatSignedHive(totalUnrealizedHive) +
           ' · Inflow Cost: ' + totalCostHive.toFixed(6) + ' · Net P&L: ' +
           formatSignedHive(totalNetPnlHive) + ' (' + formatSignedUsd(totalNetPnlHive * hiveUsd) + ')';
       }
@@ -3014,6 +2996,8 @@
       var html = '';
       for (var j = 0; j < rows.length; j++) {
         var r = rows[j];
+        var relCls = r.realizedPnl > 0 ? 'pos-text' : (r.realizedPnl < 0 ? 'neg-text' : '');
+        var unrCls = r.unrealizedPnl > 0 ? 'pos-text' : (r.unrealizedPnl < 0 ? 'neg-text' : '');
         var netCls = r.netPnl > 0 ? 'pos-text' : (r.netPnl < 0 ? 'neg-text' : '');
         var divTag = r.isDividendToken ? '<span class="div-badge-inline">DIV · 0 BASIS</span>' : '';
         html += '<tr>' +
@@ -3022,9 +3006,9 @@
           '<td>' + r.stake.toFixed(4) + '</td>' +
           '<td>' + r.price.toFixed(8) + '</td>' +
           '<td>' + r.avgBasis.toFixed(6) + '</td>' +
-          '<td class="pos-text">' + r.grossEarnings.toFixed(6) + '</td>' +
+          '<td class="' + relCls + '">' + formatSignedHive(r.realizedPnl) + '</td>' +
           '<td>' + r.inflowCost.toFixed(6) + '</td>' +
-          '<td>' + formatSignedHive(r.unrealizedPnl) + '</td>' +
+          '<td class="' + unrCls + '">' + formatSignedHive(r.unrealizedPnl) + '</td>' +
           '<td class="' + netCls + '"><strong>' + formatSignedHive(r.netPnl) + '</strong></td>' +
           '</tr>';
       }
@@ -3037,7 +3021,7 @@
         alert('Generate the Custom Token P&L Report first.');
         return;
       }
-      var headers = ['Token', 'Dividend_Token', 'Liquid', 'Staked', 'Price_SWAP_HIVE', 'Avg_Basis_SWAP_HIVE', 'Gross_Earnings_HIVE', 'Inflow_Cost_HIVE', 'Unrealized_PNL_HIVE', 'Net_PNL_HIVE'];
+      var headers = ['Token', 'Dividend_Token', 'Liquid', 'Staked', 'Price_SWAP_HIVE', 'Avg_Basis_SWAP_HIVE', 'Realized_PNL_HIVE', 'Inflow_Cost_HIVE', 'Unrealized_PNL_HIVE', 'Net_PNL_HIVE'];
       var lines = [headers.join(',')];
       for (var i = 0; i < state.lastReportRows.length; i++) {
         var r = state.lastReportRows[i];
@@ -3048,7 +3032,7 @@
           r.stake.toFixed(6),
           r.price.toFixed(8),
           r.avgBasis.toFixed(6),
-          r.grossEarnings.toFixed(6),
+          r.realizedPnl.toFixed(6),
           r.inflowCost.toFixed(6),
           r.unrealizedPnl.toFixed(6),
           r.netPnl.toFixed(6)
@@ -3866,11 +3850,11 @@
       if (badgeEl) badgeEl.textContent = formatDateInputValue(state.startMs) + ' to ' + formatDateInputValue(state.endMs);
 
       var hiveUsd = state.market.hiveUsd || 0.035;
-      var summary = computeSummaryMetricsFromLedger(ledgerRows, state.market, hiveUsd, state.tradeHistory, state.dividendPayoutsHive || 0);
+      var summary = computeSummaryMetricsFromLedger(ledgerRows, state.market, hiveUsd, state.tradeHistory, state.dividendPayoutsHive || 0, state.priorLedger);
       var price = summary.price;
       var earnedQty = summary.earnedQty;
       var outflowQty = summary.outflowQty;
-      var periodGrossEarningsHive = summary.periodGrossEarningsHive;
+      var realizedPnlHive = summary.realizedPnlHive;
       var periodEarnedCostHive = summary.periodEarnedCostHive;
       var earnedHive = summary.earnedHive;
       var basisInfo = summary.basisInfo;
@@ -3882,8 +3866,8 @@
       var stakedDeltaEl = document.getElementById('metricStakedDelta');
       var earnedEl = document.getElementById('metricEarned');
       var earnedSubEl = document.getElementById('metricEarnedVal');
-      var grossEarnEl = document.getElementById('metricPeriodGrossEarnings');
-      var grossEarnSubEl = document.getElementById('metricPeriodGrossEarningsSub');
+      var realizedEl = document.getElementById('metricRealizedPnl');
+      var realizedSubEl = document.getElementById('metricRealizedSub');
       var periodCostEl = document.getElementById('metricPeriodEarnedCost');
       var periodCostUsdEl = document.getElementById('metricPeriodEarnedCostUsd');
       var pnlEl = document.getElementById('metricPnl');
@@ -3907,10 +3891,12 @@
         earnedSubEl.textContent = '≈ ' + earnedHive.toFixed(6) + ' SWAP.HIVE' + divNote;
       }
 
-      if (grossEarnEl) grossEarnEl.textContent = periodGrossEarningsHive.toFixed(6) + ' SWAP.HIVE';
-      if (grossEarnSubEl) {
-        var divSub = state.dividendPayoutsHive > 0 ? (' (incl. ' + state.dividendPayoutsHive.toFixed(6) + ' SWAP.HIVE div @ 0 basis)') : '';
-        grossEarnSubEl.textContent = '≈ $' + (periodGrossEarningsHive * hiveUsd).toFixed(2) + ' USD' + divSub;
+      if (realizedEl) {
+        realizedEl.textContent = formatSignedHive(realizedPnlHive);
+        realizedEl.className = 'metric-val ' + (realizedPnlHive > 0 ? 'pos-text' : (realizedPnlHive < 0 ? 'neg-text' : ''));
+      }
+      if (realizedSubEl) {
+        realizedSubEl.textContent = '≈ ' + formatSignedUsd(realizedPnlHive * hiveUsd) + ' · Proceeds vs. FIFO basis';
       }
 
       if (periodCostEl) periodCostEl.textContent = periodEarnedCostHive.toFixed(6) + ' SWAP.HIVE';
@@ -3923,7 +3909,7 @@
         pnlEl.className = 'metric-val ' + (pnlHive > 0 ? 'pos-text' : (pnlHive < 0 ? 'neg-text' : ''));
       }
       if (pnlUsdEl) {
-        pnlUsdEl.textContent = '≈ ' + formatSignedUsd(pnlUsd) + ' · Gross Earnings - Period Inflow Cost';
+        pnlUsdEl.textContent = '≈ ' + formatSignedUsd(pnlUsd) + ' · Realized + Unrealized P&L';
       }
 
       if (unrealizedEl) {
