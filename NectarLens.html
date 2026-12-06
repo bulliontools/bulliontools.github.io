@@ -716,7 +716,7 @@
     <div class="dividend-toggle-row">
       <label class="dividend-checkbox-label" for="hiveDividendCheckbox">
         <input type="checkbox" id="hiveDividendCheckbox" onchange="onDividendCheckboxChange()" />
-        <span id="hiveDividendLabelText">Dividend Token (0 Cost Basis)</span>
+        <span id="hiveDividendLabelText">Dividend Token</span>
       </label>
       <span style="font-size:12px; color:var(--text-muted);" id="dividendScanStatusText">Scans Hive &amp; Hive-Engine incoming transfers (HIVE, SWAP.HIVE, HBD, SWAP.HBD &amp; other tokens) via memos and project accounts at 0 cost basis.</span>
     </div>
@@ -947,7 +947,9 @@
 
     var HISTORY_PAGE_SIZE = 500;
     var RPC_PAGE_SIZE = 1000;
-    var REQUEST_TIMEOUT_MS = 2400;
+    var REQUEST_TIMEOUT_MS = 2200;
+    var MAX_CONTRACT_TRADE_PAGES = 12;
+    var MAX_HIVE_TRANSFER_BATCHES = 20;
 
     var HIVE_RPC_ENDPOINTS = [
       'https://api.hive.blog',
@@ -971,6 +973,9 @@
     var marketDataCache = new Map();
     var quickMetricCache = new Map();
     var hiveWalletHistoryCache = new Map();
+    var preferredContractsUrl = '';
+    var preferredHistoryUrl = '';
+    var preferredHiveRpcUrl = '';
     var pricePairCache = null;
 
     var state = {
@@ -1044,6 +1049,12 @@
           })(list[i]);
         }
       });
+    }
+
+    function orderWithPreferred(urls, preferred) {
+      var list = Array.isArray(urls) ? urls.filter(Boolean) : [];
+      if (!preferred || list.indexOf(preferred) === -1) return list.slice();
+      return [preferred].concat(list.filter(function (u) { return u !== preferred; }));
     }
 
     function mapWithConcurrency(items, limit, worker) {
@@ -1189,7 +1200,7 @@
       var desc = document.getElementById('dividendScanStatusText');
       var checked = isHiveDividendMarked(account, sym);
       if (chk) chk.checked = checked;
-      if (lbl) lbl.textContent = 'Dividend Token (0 Cost Basis)';
+      if (lbl) lbl.textContent = 'Dividend Token';
       if (desc) {
         if (checked) {
           desc.textContent = 'Active for ' + sym + ': scanning Hive & Hive-Engine incoming transfers (HIVE, SWAP.HIVE, HBD, SWAP.HBD & other tokens) via memos and project accounts at 0 cost basis.';
@@ -1474,24 +1485,37 @@
       var list = Array.isArray(endpoints) ? endpoints.filter(Boolean) : [];
       if (!list.length) return Promise.reject(new Error('No RPC endpoints'));
       var body = JSON.stringify(payloadObj);
-      var fastBatch = list.slice(0, 2);
-      var remaining = list.slice(2);
+      var isContracts = list[0] === HIVE_ENGINE_CONTRACTS_ENDPOINTS[0];
+      var isHiveRpc = list[0] === HIVE_RPC_ENDPOINTS[0];
+      var preferred = isContracts ? preferredContractsUrl : (isHiveRpc ? preferredHiveRpcUrl : '');
+      var ordered = orderWithPreferred(list, preferred);
 
-      return raceFirstSuccess(fastBatch, function (url, ms) {
-        return postJsonSingle(url, body, ms);
-      }, REQUEST_TIMEOUT_MS).catch(function () {
-        if (!remaining.length) throw new Error('All endpoints failed');
-        return raceFirstSuccess(remaining, function (url, ms) {
-          return postJsonSingle(url, body, ms + 600);
-        }, REQUEST_TIMEOUT_MS + 600);
-      });
+      if (preferred && ordered[0] === preferred) {
+        return postJsonSingle(preferred, body, REQUEST_TIMEOUT_MS).catch(function () {
+          return raceFirstSuccess(ordered.slice(1), function (url, ms) {
+            return postJsonSingle(url, body, ms + 400).then(function (res) {
+              if (isContracts) preferredContractsUrl = url;
+              if (isHiveRpc) preferredHiveRpcUrl = url;
+              return res;
+            });
+          }, REQUEST_TIMEOUT_MS + 400);
+        });
+      }
+
+      return raceFirstSuccess(ordered, function (url, ms) {
+        return postJsonSingle(url, body, ms).then(function (res) {
+          if (isContracts) preferredContractsUrl = url;
+          if (isHiveRpc) preferredHiveRpcUrl = url;
+          return res;
+        });
+      }, REQUEST_TIMEOUT_MS);
     }
 
     function fetchHiveAndHbdUsdPrices() {
       if (pricePairCache && (Date.now() - pricePairCache.ts < 60000)) {
         return Promise.resolve(pricePairCache.val);
       }
-      return fetchWithTimeout('https://api.coingecko.com/api/v3/simple/price?ids=hive,hive_dollar&vs_currencies=usd', {}, 2400)
+      return fetchWithTimeout('https://api.coingecko.com/api/v3/simple/price?ids=hive,hive_dollar&vs_currencies=usd', {}, REQUEST_TIMEOUT_MS)
         .then(function (res) {
           if (!res.ok) throw new Error('CoinGecko HTTP ' + res.status);
           return res.json();
@@ -1637,7 +1661,7 @@
             '</label>' +
             '<label class="token-choice-div-toggle' + (isDivToken ? ' active' : '') + '">' +
               '<input type="checkbox" ' + (isDivToken ? 'checked' : '') + ' onchange="toggleReportTokenDividend(\'' + escapeHtml(t.symbol) + '\', this.checked)" />' +
-              '<span>Dividend Token (0 Cost Basis)</span>' +
+              '<span>Dividend Token</span>' +
             '</label>' +
           '</div>';
       }
@@ -1865,7 +1889,7 @@
       return postJsonWithFallback(HIVE_RPC_ENDPOINTS, {
         jsonrpc: '2.0',
         method: 'condenser_api.get_account_history',
-        params: [toClean, -1, 500, 4, 0],
+        params: [toClean, -1, 250, 4, 0],
         id: 91
       }).then(function (hist) {
         var list = Array.isArray(hist) ? hist : [];
@@ -1970,19 +1994,19 @@
           var perk = getElixirWeeklyAllowanceInfo(acct);
           if (perk.unlimited) {
             updateReportPerkUI();
-            setStatus('Unlimited free report unlocked for @' + acct + '. Scanning full account history for ' + chosenSymbols.length + ' selected token(s)...', false);
-            return generateAllTokenPnlReport(acct, 'Unlimited Free Report (@' + acct + ') · Full History', chosenSymbols);
+            setStatus('Unlimited free report unlocked for @' + acct + '. Scanning account history for ' + chosenSymbols.length + ' selected token(s)...', false);
+            return generateAllTokenPnlReport(acct, 'Unlimited Free Report (@' + acct + ')', chosenSymbols);
           }
           if (perk.eligible) {
             recordWeeklyFreeReportUse(acct, perk.weekKey);
             updateReportPerkUI();
-            setStatus('Weekly ELIXIR perk applied (' + perk.stake.toFixed(2) + ' ELIXIR staked · ' + perk.weekKey + '). Scanning full account history for ' + chosenSymbols.length + ' selected token(s)...', false);
-            return generateAllTokenPnlReport(acct, 'Weekly ELIXIR Perk (50+ ELIXIR · ' + perk.weekKey + ') · Full History', chosenSymbols);
+            setStatus('Weekly ELIXIR perk applied (' + perk.stake.toFixed(2) + ' ELIXIR staked · ' + perk.weekKey + '). Scanning account history for ' + chosenSymbols.length + ' selected token(s)...', false);
+            return generateAllTokenPnlReport(acct, 'Weekly ELIXIR Perk (50+ ELIXIR · ' + perk.weekKey + ')', chosenSymbols);
           }
 
           return requestHivePaymentForReport(acct).then(function (payInfo) {
             updateReportPerkUI();
-            return generateAllTokenPnlReport(acct, 'Paid ' + REPORT_FEE_HIVE.toFixed(3) + ' HIVE to @' + REPORT_RECIPIENT + (payInfo.txId ? ' · Tx ' + payInfo.txId.slice(0, 10) + '…' : '') + ' · Full History', chosenSymbols);
+            return generateAllTokenPnlReport(acct, 'Paid ' + REPORT_FEE_HIVE.toFixed(3) + ' HIVE to @' + REPORT_RECIPIENT + (payInfo.txId ? ' · Tx ' + payInfo.txId.slice(0, 10) + '…' : ''), chosenSymbols);
           });
         });
       }).catch(function (err) {
@@ -2157,20 +2181,19 @@
       var acct = stripLeadingAt(account);
       if (!acct) return Promise.resolve([]);
       var rangeFloor = typeof startMs === 'number' && startMs > 0 ? startMs : 0;
-      var cacheKey = acct + '|hive_transfers_v4|' + rangeFloor;
+      var cacheKey = acct + '|hive_transfers_v5|' + rangeFloor;
       if (hiveWalletHistoryCache.has(cacheKey)) {
         return Promise.resolve(filterHiveTransfersByRange(hiveWalletHistoryCache.get(cacheKey), startMs, endMs));
       }
 
       var maxBatchSize = 1000;
-      var maxBatches = 120;
 
       function fetchFromSingleNode(url, useTransferFilter) {
         var collected = [];
         var seenSeq = {};
 
         function pageFrom(startIndex, batchCount) {
-          if (batchCount >= maxBatches) return Promise.resolve(collected);
+          if (batchCount >= MAX_HIVE_TRANSFER_BATCHES) return Promise.resolve(collected);
           var reqLimit = startIndex === -1 ? maxBatchSize : Math.min(maxBatchSize, startIndex + 1);
           if (reqLimit <= 0) return Promise.resolve(collected);
 
@@ -2236,17 +2259,20 @@
         return pageFrom(-1, 0);
       }
 
-      var primaryRace = raceFirstSuccess(HIVE_RPC_ENDPOINTS.slice(0, 2), function (url) {
-        return fetchFromSingleNode(url, true);
+      var orderedRpc = orderWithPreferred(HIVE_RPC_ENDPOINTS, preferredHiveRpcUrl);
+
+      return raceFirstSuccess(orderedRpc, function (url) {
+        return fetchFromSingleNode(url, true).then(function (list) {
+          preferredHiveRpcUrl = url;
+          return list;
+        });
       }, REQUEST_TIMEOUT_MS).catch(function () {
-        return raceFirstSuccess(HIVE_RPC_ENDPOINTS, function (url) {
+        return raceFirstSuccess(orderedRpc, function (url) {
           return fetchFromSingleNode(url, false);
-        }, REQUEST_TIMEOUT_MS + 600);
+        }, REQUEST_TIMEOUT_MS + 400);
       }).catch(function () {
         return [];
-      });
-
-      return primaryRace.then(function (list) {
+      }).then(function (list) {
         hiveWalletHistoryCache.set(cacheKey, list);
         return filterHiveTransfersByRange(list, startMs, endMs);
       });
@@ -2436,7 +2462,7 @@
 
         var neededList = Object.keys(currenciesNeeded);
         var priceFetchTask = neededList.length > 0
-          ? mapWithConcurrency(neededList, 8, function (cSym) {
+          ? mapWithConcurrency(neededList, 6, function (cSym) {
               return fetchFastTokenMetricPrice(cSym).then(function (p) {
                 return { sym: cSym, price: p };
               });
@@ -2793,7 +2819,7 @@
 
       var hasAnyDividendToken = targetSymbols.some(function (s) { return isHiveDividendMarked(acct, s); });
 
-      setStatus('Scanning full account history & P&L calculations for @' + acct + ' across ' + targetSymbols.length + ' selected token(s)...', false);
+      setStatus('Scanning account history & P&L calculations for @' + acct + ' across ' + targetSymbols.length + ' selected token(s)...', false);
 
       return Promise.all([
         fetchAllAccountTokenBalances(acct).catch(function () { return []; }),
@@ -2871,13 +2897,13 @@
           });
         }
 
-        return mapWithConcurrency(targetSymbols, 8, computeSingleTokenRow).then(function (rows) {
+        return mapWithConcurrency(targetSymbols, 6, computeSingleTokenRow).then(function (rows) {
           var validRows = rows.filter(function (r) { return r && !r.error && r.symbol; });
           validRows.sort(function (a, b) { return b.estValueHive - a.estValueHive; });
           state.lastReportRows = validRows;
           state.lastReportAccount = acct;
           renderAllTokenReportTable(acct, validRows, accessLabel, hiveUsd);
-          setStatus('Full-history Custom Token P&L Report ready for @' + acct + ' (' + validRows.length + ' selected token(s) analyzed).', false);
+          setStatus('Custom Token P&L Report ready for @' + acct + ' (' + validRows.length + ' selected token(s) analyzed).', false);
         });
       });
     }
@@ -2901,7 +2927,7 @@
       }
 
       if (titleEl) {
-        titleEl.textContent = 'Custom Token Portfolio P&L Report (Entire Account History) — @' + account;
+        titleEl.textContent = 'Custom Token Portfolio P&L Report — @' + account;
       }
       if (metaEl) {
         metaEl.textContent = accessLabel + ' · ' + rows.length + ' selected token(s) · Holdings ≈ ' +
@@ -3277,26 +3303,45 @@
         return Promise.resolve(historyCache.get(cacheKey));
       }
 
-      var fastBases = HIVE_ENGINE_HISTORY_ENDPOINTS.slice(0, 2);
-      var fallbackBases = HIVE_ENGINE_HISTORY_ENDPOINTS.slice(2);
+      var orderedBases = orderWithPreferred(HIVE_ENGINE_HISTORY_ENDPOINTS, preferredHistoryUrl);
 
-      return raceFirstSuccess(fastBases, function (baseUrl) {
+      if (preferredHistoryUrl && orderedBases[0] === preferredHistoryUrl) {
+        return fetchHistoryFromSingleBase(preferredHistoryUrl, acctClean, symClean, cap, cutoff).then(function (resObj) {
+          var list = resObj && Array.isArray(resObj.records) ? resObj.records : [];
+          if (!resObj.failed || list.length > 0) {
+            var outPref = { records: list, failed: false };
+            historyCache.set(cacheKey, outPref);
+            return outPref;
+          }
+          throw new Error('Preferred history endpoint failed');
+        }).catch(function () {
+          return raceFirstSuccess(orderedBases.slice(1), function (baseUrl) {
+            return fetchHistoryFromSingleBase(baseUrl, acctClean, symClean, cap, cutoff).then(function (resObj) {
+              var list = resObj && Array.isArray(resObj.records) ? resObj.records : [];
+              if (resObj.failed && !list.length) throw new Error('History base failed');
+              preferredHistoryUrl = baseUrl;
+              return { records: list, failed: false };
+            });
+          }, REQUEST_TIMEOUT_MS + 400).catch(function () {
+            return { records: [], failed: true };
+          }).then(function (out) {
+            if (!out.failed || (out.records && out.records.length > 0)) {
+              historyCache.set(cacheKey, out);
+            }
+            return out;
+          });
+        });
+      }
+
+      return raceFirstSuccess(orderedBases, function (baseUrl) {
         return fetchHistoryFromSingleBase(baseUrl, acctClean, symClean, cap, cutoff).then(function (resObj) {
           var list = resObj && Array.isArray(resObj.records) ? resObj.records : [];
           if (resObj.failed && !list.length) throw new Error('History base failed');
+          preferredHistoryUrl = baseUrl;
           return { records: list, failed: false };
         });
       }, REQUEST_TIMEOUT_MS).catch(function () {
-        if (!fallbackBases.length) return { records: [], failed: true };
-        return raceFirstSuccess(fallbackBases, function (baseUrl) {
-          return fetchHistoryFromSingleBase(baseUrl, acctClean, symClean, cap, cutoff).then(function (resObj) {
-            var list = resObj && Array.isArray(resObj.records) ? resObj.records : [];
-            if (resObj.failed && !list.length) throw new Error('Fallback history base failed');
-            return { records: list, failed: false };
-          });
-        }, REQUEST_TIMEOUT_MS + 600).catch(function () {
-          return { records: [], failed: true };
-        });
+        return { records: [], failed: true };
       }).then(function (out) {
         if (!out.failed || (out.records && out.records.length > 0)) {
           historyCache.set(cacheKey, out);
@@ -3308,7 +3353,7 @@
     function fetchPaginatedContractTradesByRole(queryObj, maxPages, stopBeforeMs) {
       var allRows = [];
       var offset = 0;
-      var cap = (typeof maxPages === 'number' && isFinite(maxPages) && maxPages > 0) ? maxPages : Infinity;
+      var cap = (typeof maxPages === 'number' && isFinite(maxPages) && maxPages > 0) ? maxPages : MAX_CONTRACT_TRADE_PAGES;
       var cutoffMs = typeof stopBeforeMs === 'number' && stopBeforeMs > 0 ? stopBeforeMs : 0;
 
       function nextBatch() {
@@ -3355,8 +3400,8 @@
         return Promise.resolve(contractTradesCache.get(cacheKey));
       }
 
-      var buyerTask = fetchPaginatedContractTradesByRole({ symbol: symClean, buyer: acctClean }, Infinity, cutoff);
-      var sellerTask = fetchPaginatedContractTradesByRole({ symbol: symClean, seller: acctClean }, Infinity, cutoff);
+      var buyerTask = fetchPaginatedContractTradesByRole({ symbol: symClean, buyer: acctClean }, MAX_CONTRACT_TRADE_PAGES, cutoff);
+      var sellerTask = fetchPaginatedContractTradesByRole({ symbol: symClean, seller: acctClean }, MAX_CONTRACT_TRADE_PAGES, cutoff);
 
       return Promise.all([buyerTask, sellerTask]).then(function (res) {
         var buys = Array.isArray(res[0]) ? res[0] : [];
@@ -3534,7 +3579,7 @@
       if (divMarked) {
         return Promise.all([
           fetchPaginatedAccountHistory(account, '', Infinity, 0).catch(function () { return { records: [] }; }),
-          fetchAccountContractTrades(account, symbol, 0).catch(function () { return []; })
+          fetchAccountContractTrades(account, symbol, swapHiveCutoff).catch(function () { return []; })
         ]).then(function (combined) {
           var allHeRows = (combined[0] && Array.isArray(combined[0].records)) ? combined[0].records : [];
           var directSymHist = allHeRows.filter(function (r) {
@@ -3563,7 +3608,7 @@
         symbol === 'SWAP.HIVE'
           ? Promise.resolve({ records: [] })
           : fetchPaginatedAccountHistory(account, 'SWAP.HIVE', Infinity, swapHiveCutoff).catch(function () { return { records: [] }; }),
-        fetchAccountContractTrades(account, symbol, 0).catch(function () { return []; })
+        fetchAccountContractTrades(account, symbol, swapHiveCutoff).catch(function () { return []; })
       ]).then(function (combined) {
         var directSymHist = (combined[0] && Array.isArray(combined[0].records)) ? combined[0].records : [];
         var swapHiveRows = (combined[1] && Array.isArray(combined[1].records)) ? combined[1].records : [];
