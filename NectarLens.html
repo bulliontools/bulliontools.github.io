@@ -2261,16 +2261,19 @@
       });
     }
 
-    function hasDividendKeywordInMemo(memo) {
+    function hasDividendKeywordInMemo(memo, symbol) {
       var lowMemo = String(memo || '').toLowerCase().trim();
       if (!lowMemo) return false;
-      return (
+      var sym = String(symbol || '').toLowerCase().trim();
+      var baseMatch = (
         lowMemo.indexOf('dividend') !== -1 ||
-        lowMemo.indexOf('div') !== -1 ||
+        /\bdiv\b/.test(lowMemo) ||
         lowMemo.indexOf('payout') !== -1 ||
-        lowMemo.indexOf('curation') !== -1 ||
-        lowMemo.indexOf('dab') !== -1
+        lowMemo.indexOf('curation') !== -1
       );
+      if (baseMatch) return true;
+      if (sym === 'dab' && /\bdab\b/.test(lowMemo)) return true;
+      return false;
     }
 
     function memoAttributesTokenDividend(memo, symbol, forceAllDivs, fromAcct) {
@@ -2278,7 +2281,7 @@
       var sym = String(symbol || '').toLowerCase().trim();
       var sender = stripLeadingAt(fromAcct || '');
       if (!sym) return false;
-      if (!hasDividendKeywordInMemo(lowMemo) && sender.indexOf(sym) === -1) return false;
+      if (!hasDividendKeywordInMemo(lowMemo, sym) && sender.indexOf(sym) === -1) return false;
 
       var escapedSym = sym.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       var hasTokenRef = new RegExp('(^|[^a-z0-9._-])' + escapedSym + '($|[^a-z0-9._-])').test(lowMemo);
@@ -2291,7 +2294,7 @@
 
       if (forceAllDivs) {
         var mentionsAnyKnownToken = /\b(elixir|pimp|bbh|pizza|leo|sps|dec|bro|dab|swap\.hive|swap\.hbd|hive|hbd|pob)\b/.test(lowMemo);
-        if (!mentionsAnyKnownToken && hasDividendKeywordInMemo(lowMemo)) return true;
+        if (!mentionsAnyKnownToken && hasDividendKeywordInMemo(lowMemo, sym)) return true;
       }
       return false;
     }
@@ -2555,7 +2558,8 @@
         if (seenNormalized[dedupNormKey]) continue;
         seenNormalized[dedupNormKey] = true;
 
-        var earnedReward = !isUnstakeTransition && !isLiquidityOp && direction === 'inflow' && isEarnedRewardOp(op, fromAcct, toAcct, acct, memo);
+        var isGiftedCurationTipOrDist = isEarnedRewardOp(op, fromAcct, toAcct, acct, memo);
+        var earnedReward = !isUnstakeTransition && !isLiquidityOp && direction === 'inflow' && isGiftedCurationTipOrDist;
         var isPurchase = !isUnstakeTransition && !isLiquidityOp && !earnedReward && direction === 'inflow' && isDirectPurchaseOp(op, isSwap, direction, fromAcct, toAcct, memo);
         var isCostEligibleInflow = !isUnstakeTransition && !isLiquidityOp && direction === 'inflow' && (isPurchase || isSwap);
         var isSaleOrOutgoingSwap = !isUnstakeTransition && !isLiquidityOp && direction === 'outflow' && isRealizedSaleOrSwapOp(op, isSwap, direction, toAcct, memo);
@@ -2606,6 +2610,7 @@
             hasKnownCost = true;
           }
         } else if (direction === 'outflow') {
+          var allowedZeroOutflow = isGiftedCurationTipOrDist;
           if (hasExplicitHiveVal) {
             hiveValue = effectiveExplicitHive;
             unitCostHive = qty > 0 ? (effectiveExplicitHive / qty) : 0;
@@ -2626,6 +2631,10 @@
             hiveValue = qty * refPrice;
             unitCostHive = refPrice;
             hasKnownCost = true;
+          } else if (!allowedZeroOutflow) {
+            hiveValue = 0;
+            unitCostHive = 0;
+            hasKnownCost = false;
           }
         }
 
@@ -2721,12 +2730,18 @@
           var countsAsSaleOrSwap = Boolean(r.isSaleOrOutgoingSwap) ||
             isRealizedSaleOrSwapOp(r.op, r.isSwap, r.direction, r.counterParty, r.memo);
           if (countsAsSaleOrSwap) {
+            var isGiftCurationTipOrDistOut = isEarnedRewardOp(r.op, r.counterParty, '', '', r.memo);
+            var effectiveFallbackPrice = price || (mkt.highestBid || 0) || (mkt.lowestAsk || 0) || (ledgerSampleCount > 0 ? (ledgerImpliedPrice / ledgerSampleCount) : 0);
             var saleUnit = r.hiveValue > 0 && r.qty > 0
               ? (r.hiveValue / r.qty)
-              : (r.unitCostHive > 0 ? r.unitCostHive : getHistoricalTradePriceAt(r.tsMs, price, thList));
-            saleProceedsHive += r.hiveValue > 0
+              : (r.unitCostHive > 0 ? r.unitCostHive : getHistoricalTradePriceAt(r.tsMs, effectiveFallbackPrice, thList));
+            var computedSaleHive = r.hiveValue > 0
               ? r.hiveValue
-              : (r.qty * (saleUnit || price || 0));
+              : (r.qty * (saleUnit || effectiveFallbackPrice || 0));
+            if (computedSaleHive <= 0 && !isGiftCurationTipOrDistOut && effectiveFallbackPrice > 0 && r.qty > 0) {
+              computedSaleHive = r.qty * effectiveFallbackPrice;
+            }
+            saleProceedsHive += computedSaleHive;
           }
         }
       }
