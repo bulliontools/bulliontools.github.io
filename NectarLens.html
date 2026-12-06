@@ -1951,16 +1951,34 @@
       });
     }
 
-    function isMarketOrPoolAccount(name) {
+    function isOrderEscrowOrCancelRow(op, fromAcct, toAcct, memo) {
+      var lowOp = String(op || '').toLowerCase();
+      var lowMemo = String(memo || '').toLowerCase();
+      var f = stripLeadingAt(fromAcct);
+      var t = stripLeadingAt(toAcct);
+      if (
+        lowOp.indexOf('cancel') !== -1 ||
+        lowOp.indexOf('expire') !== -1 ||
+        lowMemo.indexOf('cancel') !== -1 ||
+        lowMemo.indexOf('expire') !== -1
+      ) {
+        return true;
+      }
+      if ((f === 'market' || f === 'ssc-mainnet-hive') && lowOp.indexOf('transferfromcontract') !== -1 && lowOp.indexOf('buy') === -1 && lowOp.indexOf('sell') === -1) {
+        return true;
+      }
+      if (t === 'market' && lowOp.indexOf('transfertocontract') !== -1 && lowOp.indexOf('buy') === -1 && lowOp.indexOf('sell') === -1) {
+        return true;
+      }
+      return false;
+    }
+
+    function isLiquidityPoolAccount(name) {
       var n = stripLeadingAt(name);
       if (!n) return false;
       return (
-        n === 'hive-engine' ||
-        n === 'ssc-mainnet-hive' ||
-        n === 'null' ||
         n.indexOf('pool') !== -1 ||
-        n.indexOf('swap') !== -1 ||
-        n.indexOf('market') !== -1 ||
+        n.indexOf('marketpools') !== -1 ||
         n.indexOf('diesel') !== -1 ||
         n.indexOf('beeswap') !== -1 ||
         n.indexOf('tribaldex') !== -1 ||
@@ -1969,8 +1987,22 @@
         n.indexOf('uswap') !== -1 ||
         n.indexOf('leodex') !== -1 ||
         n.indexOf('dswap') !== -1 ||
-        n.indexOf('bridge') !== -1 ||
-        n.indexOf('dex') !== -1
+        n.indexOf('swap.') === 0
+      );
+    }
+
+    function isMarketOrPoolAccount(name) {
+      var n = stripLeadingAt(name);
+      if (!n) return false;
+      return (
+        n === 'market' ||
+        n === 'hive-engine' ||
+        n === 'ssc-mainnet-hive' ||
+        n === 'null' ||
+        isLiquidityPoolAccount(n) ||
+        n.indexOf('swap') !== -1 ||
+        n.indexOf('dex') !== -1 ||
+        n.indexOf('bridge') !== -1
       );
     }
 
@@ -1982,6 +2014,7 @@
       var kcAcct = getConnectedUser();
       var acct = kcAcct || stripLeadingAt(account);
 
+      if (isOrderEscrowOrCancelRow(op, fromAcct, toAcct, memo)) return 'neutral';
       if (op.indexOf('stake') !== -1 && op.indexOf('unstake') === -1) return 'stake';
       if (op.indexOf('unstake') !== -1) return 'unstake';
       if (op.indexOf('buy') !== -1) {
@@ -2005,6 +2038,7 @@
 
     function isIncomingSwapOp(op, isSwap, direction, fromAcct, toAcct, memo) {
       if (direction !== 'inflow') return false;
+      if (isOrderEscrowOrCancelRow(op, fromAcct, toAcct, memo)) return false;
       var lowOp = String(op || '').toLowerCase();
       var lowMemo = String(memo || '').toLowerCase();
       if (isSwap) return true;
@@ -2014,7 +2048,7 @@
       if (lowMemo.indexOf('swap') !== -1 || lowMemo.indexOf('pool') !== -1) {
         return true;
       }
-      if (isMarketOrPoolAccount(fromAcct)) {
+      if (isLiquidityPoolAccount(fromAcct)) {
         return true;
       }
       return false;
@@ -2022,6 +2056,7 @@
 
     function isDirectPurchaseOp(op, isSwap, direction, fromAcct, toAcct, memo) {
       if (direction !== 'inflow') return false;
+      if (isOrderEscrowOrCancelRow(op, fromAcct, toAcct, memo)) return false;
       var lowOp = String(op || '').toLowerCase();
       if (lowOp.indexOf('market_buy') !== -1 || lowOp === 'buy' || lowOp.indexOf('buy') !== -1) {
         return true;
@@ -2276,16 +2311,18 @@
         rows.push(r0);
       }
 
-      var existingTradeCounts = {};
+      var existingTrades = [];
       for (var e = 0; e < rows.length; e++) {
         var er = rows[e];
         var eOp = String(er.operation || er.action || '').toLowerCase();
         if (eOp.indexOf('buy') !== -1 || eOp.indexOf('sell') !== -1) {
-          var eTsSec = Math.round(parseRowTimestampMs(er) / 1000);
-          var eQty = extractQty(er).toFixed(6);
-          var normOp = (eOp.indexOf('buy') !== -1) ? 'buy' : 'sell';
-          var sigKey = normOp + '|' + eTsSec + '|' + eQty;
-          existingTradeCounts[sigKey] = (existingTradeCounts[sigKey] || 0) + 1;
+          existingTrades.push({
+            normOp: (eOp.indexOf('buy') !== -1) ? 'buy' : 'sell',
+            tsMs: parseRowTimestampMs(er),
+            qty: extractQty(er),
+            txId: String(er.transactionId || er.txId || er.trx_id || '').split('-')[0],
+            matched: false
+          });
         }
       }
 
@@ -2300,14 +2337,27 @@
         if (isSellTrade && tFrom && tFrom !== acct) continue;
         if (isBuyTrade && tTo && tTo !== acct) continue;
 
-        var tTsSec = Math.round(parseRowTimestampMs(tr) / 1000);
-        var tQty = extractQty(tr).toFixed(6);
+        var tTsMs = parseRowTimestampMs(tr);
+        var tQty = extractQty(tr);
         var normTOp = isBuyTrade ? 'buy' : 'sell';
-        var sig = normTOp + '|' + tTsSec + '|' + tQty;
-        if ((existingTradeCounts[sig] || 0) > 0) {
-          existingTradeCounts[sig] -= 1;
-          continue;
+        var tTxBase = String(tr.transactionId || tr.txId || '').split('-')[0];
+
+        var isDupTrade = false;
+        for (var m = 0; m < existingTrades.length; m++) {
+          var ex = existingTrades[m];
+          if (ex.matched || ex.normOp !== normTOp) continue;
+          var qtyDiff = Math.abs(ex.qty - tQty);
+          var qtyTol = Math.max(1e-5, tQty * 0.0005);
+          if (qtyDiff > qtyTol) continue;
+          var txMatch = tTxBase && ex.txId && tTxBase === ex.txId;
+          var timeMatch = ex.tsMs > 0 && tTsMs > 0 && Math.abs(ex.tsMs - tTsMs) <= 6000;
+          if (txMatch || timeMatch) {
+            ex.matched = true;
+            isDupTrade = true;
+            break;
+          }
         }
+        if (isDupTrade) continue;
         rows.push(tr);
       }
 
@@ -2788,6 +2838,7 @@
     }
 
     function isEarnedRewardOp(op, fromAcct, toAcct, account, memo) {
+      if (isOrderEscrowOrCancelRow(op, fromAcct, toAcct, memo)) return false;
       var lowOp = String(op || '').toLowerCase();
       var lowMemo = String(memo || '').toLowerCase();
       if (
@@ -2822,6 +2873,7 @@
     }
 
     function isPoolSwapContext(op, fromAcct, toAcct, memo, direction) {
+      if (isOrderEscrowOrCancelRow(op, fromAcct, toAcct, memo)) return false;
       var lowOp = String(op || '').toLowerCase();
       var lowMemo = String(memo || '').toLowerCase();
       var cp = (fromAcct || '') + ' ' + (toAcct || '');
@@ -2877,7 +2929,7 @@
       ) {
         return true;
       }
-      if (toAcct && isMarketOrPoolAccount(toAcct)) {
+      if (toAcct && isLiquidityPoolAccount(toAcct)) {
         return true;
       }
       return false;
@@ -2912,7 +2964,7 @@
     }
 
     function parseRowTimestampMs(r) {
-      var rawTs = r && r.timestamp;
+      var rawTs = (r && (r.timestamp !== undefined ? r.timestamp : (r.time !== undefined ? r.time : (r.date !== undefined ? r.date : r.blockTime))));
       if (typeof rawTs === 'number') {
         if (rawTs <= 0) return 0;
         return rawTs < 2e12 ? rawTs * 1000 : rawTs;
@@ -3176,6 +3228,7 @@
         var memo = String(sr.memo || '');
         var fromAcct = stripLeadingAt(sr.from || sr.sender || sr.seller || sr.account || '');
         var toAcct = stripLeadingAt(sr.to || sr.receiver || sr.buyer || '');
+        if (isOrderEscrowOrCancelRow(op, fromAcct, toAcct, memo)) continue;
         var sDir = acct ? inferRowDirection(sr, acct) : 'neutral';
         var isSwapOrMarket = isPoolSwapContext(op, fromAcct, toAcct, memo, sDir) ||
           op.indexOf('buy') !== -1 ||
