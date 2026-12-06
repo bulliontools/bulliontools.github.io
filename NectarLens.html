@@ -1793,6 +1793,7 @@
 
     function inferRowDirection(r, account) {
       var op = String((r && (r.operation || r.action)) || 'event').toLowerCase();
+      var memo = String((r && r.memo) || '');
       var fromAcct = stripLeadingAt((r && (r.from || r.account)) || '');
       var toAcct = stripLeadingAt((r && r.to) || '');
       var acct = stripLeadingAt(account);
@@ -1803,7 +1804,7 @@
       if (op.indexOf('market_sell') !== -1 || op === 'sell') return 'outflow';
       if (toAcct === acct && fromAcct !== acct) return 'inflow';
       if (fromAcct === acct && toAcct && toAcct !== acct) return 'outflow';
-      if (isEarnedRewardOp(op, fromAcct, toAcct, acct)) return 'inflow';
+      if (isEarnedRewardOp(op, fromAcct, toAcct, acct, memo)) return 'inflow';
       return 'neutral';
     }
 
@@ -1876,27 +1877,27 @@
         if (seenNormalized[dedupNormKey]) continue;
         seenNormalized[dedupNormKey] = true;
 
-        var earnedReward = !isSwap && direction === 'inflow' && isEarnedRewardOp(op, fromAcct, toAcct, acct);
+        var earnedReward = !isSwap && direction === 'inflow' && isEarnedRewardOp(op, fromAcct, toAcct, acct, memo);
         var counterParty = direction === 'outflow' ? (toAcct || '—') : (fromAcct || toAcct || '—');
         var txId = String(r.transactionId || r.txId || r.trx_id || r._id || '');
         var pairedSwapKey = (txId || 'ts') + '_' + (tsMs || i) + '_' + qty;
         var pairedSwapHive = swapHiveMap[pairedSwapKey];
 
         var rawHiveVal = parseFloat(r.priceHive || r.volumeHive);
-        var hasExplicitHiveVal = isFinite(rawHiveVal) && rawHiveVal >= 0 && (r.priceHive !== undefined || r.volumeHive !== undefined);
-        var matchedPrice = getHistoricalTradePriceAt(tsMs, refPrice);
+        var hasExplicitHiveVal = !earnedReward && isFinite(rawHiveVal) && rawHiveVal >= 0 && (r.priceHive !== undefined || r.volumeHive !== undefined);
+        var matchedPrice = earnedReward ? 0 : getHistoricalTradePriceAt(tsMs, refPrice);
 
         var hiveValue = 0;
         var unitCostHive = 0;
-        if (hasExplicitHiveVal) {
+        if (earnedReward) {
+          hiveValue = 0;
+          unitCostHive = 0;
+        } else if (hasExplicitHiveVal) {
           hiveValue = rawHiveVal;
           unitCostHive = qty > 0 ? (rawHiveVal / qty) : matchedPrice;
         } else if (isSwap && typeof pairedSwapHive === 'number' && pairedSwapHive > 0) {
           hiveValue = pairedSwapHive;
           unitCostHive = qty > 0 ? (pairedSwapHive / qty) : matchedPrice;
-        } else if (earnedReward) {
-          hiveValue = 0;
-          unitCostHive = 0;
         } else {
           hiveValue = qty * matchedPrice;
           unitCostHive = matchedPrice;
@@ -1915,7 +1916,7 @@
           counterParty: counterParty,
           qty: qty,
           hiveValue: hiveValue,
-          hasExplicitHiveVal: hasExplicitHiveVal || (isSwap && typeof pairedSwapHive === 'number' && pairedSwapHive > 0),
+          hasExplicitHiveVal: !earnedReward && (hasExplicitHiveVal || (isSwap && typeof pairedSwapHive === 'number' && pairedSwapHive > 0)),
           unitCostHive: unitCostHive,
           memo: memo
         };
@@ -2166,8 +2167,9 @@
       });
     }
 
-    function isEarnedRewardOp(op, fromAcct, toAcct, account) {
+    function isEarnedRewardOp(op, fromAcct, toAcct, account, memo) {
       var lowOp = String(op || '').toLowerCase();
+      var lowMemo = String(memo || '').toLowerCase();
       if (
         lowOp.indexOf('mine') !== -1 ||
         lowOp.indexOf('reward') !== -1 ||
@@ -2176,7 +2178,20 @@
         lowOp.indexOf('airdrop') !== -1 ||
         lowOp.indexOf('claim') !== -1 ||
         lowOp.indexOf('issue') !== -1 ||
-        lowOp.indexOf('interest') !== -1
+        lowOp.indexOf('interest') !== -1 ||
+        lowMemo.indexOf('reward') !== -1 ||
+        lowMemo.indexOf('curation') !== -1 ||
+        lowMemo.indexOf('dividend') !== -1 ||
+        lowMemo.indexOf('airdrop') !== -1 ||
+        lowMemo.indexOf('claim') !== -1 ||
+        lowMemo.indexOf('tip') !== -1 ||
+        lowMemo.indexOf('payout') !== -1 ||
+        lowMemo.indexOf('prize') !== -1 ||
+        lowMemo.indexOf('raffle') !== -1 ||
+        lowMemo.indexOf('giveaway') !== -1 ||
+        lowMemo.indexOf('faucet') !== -1 ||
+        lowMemo.indexOf('bounty') !== -1 ||
+        lowMemo.indexOf('bonus') !== -1
       ) {
         return true;
       }
@@ -2537,6 +2552,7 @@
 
         if (row.earnedReward) {
           acc.earnedQty += row.qty;
+          unitHive = 0;
         } else {
           acc.purchasedQty += row.qty;
           acc.purchasedCostHive += row.qty * unitHive;
@@ -2762,7 +2778,7 @@
             periodGrossEarningsHive += saleProceeds;
           }
         }
-        if (r.qty > 0 && r.hiveValue > 0) {
+        if (!r.earnedReward && r.qty > 0 && r.hiveValue > 0) {
           ledgerImpliedPrice += (r.hiveValue / r.qty);
           ledgerSampleCount++;
         }
@@ -2803,13 +2819,13 @@
       }
 
       if (earnedEl) earnedEl.textContent = '+' + earnedQty.toFixed(prec) + ' ' + symbol;
-      if (earnedSubEl) earnedSubEl.textContent = '≈ ' + earnedHive.toFixed(6) + ' SWAP.HIVE (Rewards: ' + basisInfo.earnedQty.toFixed(prec) + ')';
+      if (earnedSubEl) earnedSubEl.textContent = '≈ ' + earnedHive.toFixed(6) + ' SWAP.HIVE (Earned @ 0 basis: ' + basisInfo.earnedQty.toFixed(prec) + ')';
 
       if (grossEarnEl) grossEarnEl.textContent = periodGrossEarningsHive.toFixed(6) + ' SWAP.HIVE';
       if (grossEarnSubEl) grossEarnSubEl.textContent = '≈ $' + (periodGrossEarningsHive * hiveUsd).toFixed(2) + ' USD · ' + soldQtyPeriod.toFixed(prec) + ' ' + symbol + ' sold';
 
       if (periodCostEl) periodCostEl.textContent = periodEarnedCostHive.toFixed(6) + ' SWAP.HIVE';
-      if (periodCostUsdEl) periodCostUsdEl.textContent = '≈ $' + (periodEarnedCostHive * hiveUsd).toFixed(2) + ' USD · Bought cost: ' + basisInfo.purchasedCostHive.toFixed(6) + ' HIVE';
+      if (periodCostUsdEl) periodCostUsdEl.textContent = '≈ $' + (periodEarnedCostHive * hiveUsd).toFixed(2) + ' USD · Earned basis: 0.000000';
 
       if (pnlEl) {
         pnlEl.textContent = formatSignedHive(pnlHive);
