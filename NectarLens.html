@@ -734,7 +734,7 @@
         <span class="report-status-pill" id="elixirPerkBadge">ELIXIR Perk: 1 Free / 50 Staked (Once / Week)</span>
       </div>
       <p style="margin:0 0 12px 0; font-size:13px; color:var(--text-muted);">
-        Searches the <strong>entire history of the account</strong> across your selected tokens—not just the date range above—to calculate full chronological FIFO cost basis and unrealized P&amp;L.
+        Searches the <strong>entire history of the account</strong> across your selected tokens—not just the date range above—using the same P&amp;L, gross earnings, inflow cost, and chronological FIFO cost basis calculations.
       </p>
 
       <div class="report-banner-box">
@@ -791,6 +791,8 @@
                 <th>Staked</th>
                 <th>Price (SWAP.HIVE)</th>
                 <th>Avg Basis</th>
+                <th>Gross Earnings</th>
+                <th>Inflow Cost</th>
                 <th>Unrealized P&amp;L</th>
                 <th>Net P&amp;L (HIVE)</th>
               </tr>
@@ -1869,7 +1871,8 @@
       return false;
     }
 
-    function normalizeRowsForSymbol(rawRows, swapHiveRows, contractTrades, account, symbol, startMs, endMs, fallbackPrice) {
+    function normalizeRowsForSymbol(rawRows, swapHiveRows, contractTrades, account, symbol, startMs, endMs, fallbackPrice, tradeHistoryOverride) {
+      var thList = Array.isArray(tradeHistoryOverride) ? tradeHistoryOverride : state.tradeHistory;
       var refPrice = fallbackPrice || state.market.lastPrice || state.market.highestBid || state.market.lowestAsk || 0;
       var kcUser = getConnectedUser();
       var acct = stripLeadingAt(kcUser || account);
@@ -1964,7 +1967,7 @@
           r.hiveAmount !== undefined
         );
         var derivedPrice = deriveRecordHivePrice(r, qty, 0);
-        var historicalPrice = getHistoricalTradePriceAt(tsMs, refPrice);
+        var historicalPrice = getHistoricalTradePriceAt(tsMs, refPrice, thList);
 
         var hasAccuratePrice = !earnedReward && (
           hasExplicitHiveVal ||
@@ -2056,6 +2059,80 @@
       return { period: periodFiltered, prior: priorFiltered };
     }
 
+    function computeSummaryMetricsFromLedger(ledgerRows, marketObj, hiveUsd, tradeHistoryOverride) {
+      var mkt = marketObj || {};
+      var thList = Array.isArray(tradeHistoryOverride) ? tradeHistoryOverride : state.tradeHistory;
+      var usd = hiveUsd || state.market.hiveUsd || 0.035;
+
+      var ledgerImpliedPrice = 0;
+      var ledgerSampleCount = 0;
+      for (var sIdx = 0; sIdx < ledgerRows.length; sIdx++) {
+        var sr = ledgerRows[sIdx];
+        if (!sr.earnedReward && sr.qty > 0 && sr.hiveValue > 0) {
+          ledgerImpliedPrice += (sr.hiveValue / sr.qty);
+          ledgerSampleCount++;
+        }
+      }
+
+      var price = mkt.lastPrice ||
+        mkt.highestBid ||
+        mkt.lowestAsk ||
+        (ledgerSampleCount > 0 ? (ledgerImpliedPrice / ledgerSampleCount) : 0);
+
+      var earnedQty = 0;
+      var outflowQty = 0;
+      var periodGrossEarningsHive = 0;
+      var periodEarnedCostHive = 0;
+
+      for (var i = 0; i < ledgerRows.length; i++) {
+        var r = ledgerRows[i];
+        if (r.direction === 'inflow') {
+          earnedQty += r.qty;
+          if (
+            (r.isPurchase || r.isSwap) &&
+            isFinite(r.qty) && r.qty > 0 &&
+            r.hasAccuratePrice &&
+            isFinite(r.unitCostHive) && r.unitCostHive > 0
+          ) {
+            var rowCostHive = r.hasExplicitHiveVal && isFinite(r.hiveValue) && r.hiveValue > 0
+              ? r.hiveValue
+              : (r.qty * r.unitCostHive);
+            periodEarnedCostHive += rowCostHive;
+          }
+        } else if (r.direction === 'outflow') {
+          outflowQty += r.qty;
+          var countsAsSaleOrSwap = Boolean(r.isSaleOrOutgoingSwap) ||
+            isRealizedSaleOrSwapOp(r.op, r.isSwap, r.direction, r.counterParty, r.memo);
+          if (countsAsSaleOrSwap) {
+            var saleUnit = r.hiveValue > 0 && r.qty > 0
+              ? (r.hiveValue / r.qty)
+              : (r.unitCostHive > 0 ? r.unitCostHive : getHistoricalTradePriceAt(r.tsMs, price, thList));
+            var saleProceeds = r.hiveValue > 0
+              ? r.hiveValue
+              : (r.qty * (saleUnit || price || 0));
+            periodGrossEarningsHive += saleProceeds;
+          }
+        }
+      }
+
+      var earnedHive = earnedQty * price;
+      var basisInfo = computeChronologicalBasis(ledgerRows, price, [], thList);
+      var pnlHive = periodGrossEarningsHive - periodEarnedCostHive;
+      var pnlUsd = pnlHive * usd;
+
+      return {
+        price: price,
+        earnedQty: earnedQty,
+        earnedHive: earnedHive,
+        outflowQty: outflowQty,
+        periodGrossEarningsHive: periodGrossEarningsHive,
+        periodEarnedCostHive: periodEarnedCostHive,
+        pnlHive: pnlHive,
+        pnlUsd: pnlUsd,
+        basisInfo: basisInfo
+      };
+    }
+
     function generateAllTokenPnlReport(account, accessLabel, selectedSymbols) {
       var acct = stripLeadingAt(getConnectedUser() || account);
       var targetSymbols = Array.isArray(selectedSymbols) && selectedSymbols.length
@@ -2066,7 +2143,7 @@
         return Promise.reject(new Error('No tokens selected for the report.'));
       }
 
-      setStatus('Scanning full history & FIFO P&L for @' + acct + ' across ' + targetSymbols.length + ' selected token(s)...', false);
+      setStatus('Scanning full history & P&L calculations for @' + acct + ' across ' + targetSymbols.length + ' selected token(s)...', false);
 
       return Promise.all([
         fetchAllAccountTokenBalances(acct).catch(function () { return []; }),
@@ -2102,22 +2179,26 @@
             var directSymRows = Array.isArray(symHistObj.records) ? symHistObj.records : [];
             var mkt = extraRes[1] || {};
             var cTrades = extraRes[2] || [];
+            var cachedMkt = marketDataCache.get(sym);
+            var symTrades = cachedMkt && Array.isArray(cachedMkt.tradeHistory) ? cachedMkt.tradeHistory : [];
             var price = (mkt && (mkt.lastPrice || mkt.highestBid || mkt.lowestAsk)) || (sym === 'SWAP.HIVE' ? 1 : 0);
 
-            var split = normalizeRowsForSymbol(directSymRows, swapHiveRows, cTrades, acct, sym, 0, Date.now(), price);
+            var split = normalizeRowsForSymbol(directSymRows, swapHiveRows, cTrades, acct, sym, 0, Date.now(), price, symTrades);
             var allSymRows = (split.prior || []).concat(split.period || []);
-            var basis = computeChronologicalBasis(allSymRows, price, []);
+            var summary = computeSummaryMetricsFromLedger(allSymRows, mkt, hiveUsd, symTrades);
             var totalHoldings = bInfo.liquid + bInfo.stake;
-            var estValueHive = totalHoldings * price;
+            var estValueHive = totalHoldings * summary.price;
 
             return {
               symbol: sym,
               liquid: bInfo.liquid,
               stake: bInfo.stake,
-              price: price,
-              avgBasis: basis.avgBasisHive,
-              unrealizedPnl: basis.unrealizedPnlHive,
-              netPnl: basis.totalNetPnlHive,
+              price: summary.price,
+              avgBasis: summary.basisInfo.avgBasisHive,
+              grossEarnings: summary.periodGrossEarningsHive,
+              inflowCost: summary.periodEarnedCostHive,
+              unrealizedPnl: summary.basisInfo.unrealizedPnlHive,
+              netPnl: summary.pnlHive,
               estValueHive: estValueHive
             };
           });
@@ -2142,9 +2223,13 @@
       if (!outBox || !tbody) return;
 
       var totalNetPnlHive = 0;
+      var totalGrossHive = 0;
+      var totalCostHive = 0;
       var totalPortfolioHive = 0;
       for (var i = 0; i < rows.length; i++) {
         totalNetPnlHive += rows[i].netPnl;
+        totalGrossHive += rows[i].grossEarnings;
+        totalCostHive += rows[i].inflowCost;
         totalPortfolioHive += rows[i].estValueHive;
       }
 
@@ -2152,8 +2237,9 @@
         titleEl.textContent = 'Custom Token Portfolio P&L Report (Entire Account History) — @' + account;
       }
       if (metaEl) {
-        metaEl.textContent = accessLabel + ' · ' + rows.length + ' selected token(s) · Holdings Value ≈ ' +
-          totalPortfolioHive.toFixed(6) + ' SWAP.HIVE · Combined Net P&L: ' +
+        metaEl.textContent = accessLabel + ' · ' + rows.length + ' selected token(s) · Holdings ≈ ' +
+          totalPortfolioHive.toFixed(6) + ' SWAP.HIVE · Gross: ' + totalGrossHive.toFixed(6) +
+          ' · Inflow Cost: ' + totalCostHive.toFixed(6) + ' · Net P&L: ' +
           formatSignedHive(totalNetPnlHive) + ' (' + formatSignedUsd(totalNetPnlHive * hiveUsd) + ')';
       }
 
@@ -2167,11 +2253,13 @@
           '<td>' + r.stake.toFixed(4) + '</td>' +
           '<td>' + r.price.toFixed(8) + '</td>' +
           '<td>' + r.avgBasis.toFixed(6) + '</td>' +
+          '<td class="pos-text">' + r.grossEarnings.toFixed(6) + '</td>' +
+          '<td>' + r.inflowCost.toFixed(6) + '</td>' +
           '<td>' + formatSignedHive(r.unrealizedPnl) + '</td>' +
           '<td class="' + netCls + '"><strong>' + formatSignedHive(r.netPnl) + '</strong></td>' +
           '</tr>';
       }
-      tbody.innerHTML = html || '<tr><td colspan="7" style="text-align:center; color:var(--text-muted);">No token rows generated.</td></tr>';
+      tbody.innerHTML = html || '<tr><td colspan="9" style="text-align:center; color:var(--text-muted);">No token rows generated.</td></tr>';
       outBox.style.display = 'block';
     }
 
@@ -2180,7 +2268,7 @@
         alert('Generate the Custom Token P&L Report first.');
         return;
       }
-      var headers = ['Token', 'Liquid', 'Staked', 'Price_SWAP_HIVE', 'Avg_Basis_SWAP_HIVE', 'Unrealized_PNL_HIVE', 'Net_PNL_HIVE'];
+      var headers = ['Token', 'Liquid', 'Staked', 'Price_SWAP_HIVE', 'Avg_Basis_SWAP_HIVE', 'Gross_Earnings_HIVE', 'Inflow_Cost_HIVE', 'Unrealized_PNL_HIVE', 'Net_PNL_HIVE'];
       var lines = [headers.join(',')];
       for (var i = 0; i < state.lastReportRows.length; i++) {
         var r = state.lastReportRows[i];
@@ -2190,6 +2278,8 @@
           r.stake.toFixed(6),
           r.price.toFixed(8),
           r.avgBasis.toFixed(6),
+          r.grossEarnings.toFixed(6),
+          r.inflowCost.toFixed(6),
           r.unrealizedPnl.toFixed(6),
           r.netPnl.toFixed(6)
         ].join(','));
@@ -2390,16 +2480,17 @@
       return false;
     }
 
-    function getHistoricalTradePriceAt(tsMs, fallbackPrice) {
+    function getHistoricalTradePriceAt(tsMs, fallbackPrice, tradeHistoryOverride) {
+      var thList = Array.isArray(tradeHistoryOverride) ? tradeHistoryOverride : state.tradeHistory;
       var base = typeof fallbackPrice === 'number' && isFinite(fallbackPrice) && fallbackPrice > 0
         ? fallbackPrice
         : (state.market.lastPrice || state.market.highestBid || state.market.lowestAsk || 0);
-      if (state.tradeHistory && state.tradeHistory.length > 0 && tsMs > 0) {
+      if (thList && thList.length > 0 && tsMs > 0) {
         var matchedAtOrBefore = null;
         var nearestTrade = null;
         var nearestDiff = Infinity;
-        for (var i = 0; i < state.tradeHistory.length; i++) {
-          var tr = state.tradeHistory[i];
+        for (var i = 0; i < thList.length; i++) {
+          var tr = thList[i];
           if (tr.tsMs && tr.tsMs <= tsMs) {
             matchedAtOrBefore = tr.price;
           }
@@ -2793,7 +2884,7 @@
       acc.runningCostHive = Math.max(0, c);
     }
 
-    function stepBasisRow(acc, row, currentPrice, trackRealized) {
+    function stepBasisRow(acc, row, currentPrice, trackRealized, tradeHistoryOverride) {
       var shouldRecordRealized = trackRealized !== false;
 
       if (row.direction === 'inflow' && row.qty > 0) {
@@ -2803,7 +2894,7 @@
               ? (row.hiveValue / row.qty)
               : (typeof row.unitCostHive === 'number' && row.unitCostHive > 0
                   ? row.unitCostHive
-                  : (row.earnedReward ? 0 : getHistoricalTradePriceAt(row.tsMs, currentPrice))));
+                  : (row.earnedReward ? 0 : getHistoricalTradePriceAt(row.tsMs, currentPrice, tradeHistoryOverride))));
 
         if (row.earnedReward) {
           acc.earnedQty += row.qty;
@@ -2831,7 +2922,7 @@
           ? (row.hiveValue / row.qty)
           : (row.hiveValue > 0 && row.qty > 0
               ? (row.hiveValue / row.qty)
-              : getHistoricalTradePriceAt(row.tsMs, currentPrice));
+              : getHistoricalTradePriceAt(row.tsMs, currentPrice, tradeHistoryOverride));
         var remainingToConsume = row.qty;
         var matchedCostHive = 0;
         var matchedQty = 0;
@@ -2872,14 +2963,14 @@
         return saleUnitPrice;
       }
 
-      return getHistoricalTradePriceAt(row.tsMs, currentPrice);
+      return getHistoricalTradePriceAt(row.tsMs, currentPrice, tradeHistoryOverride);
     }
 
-    function computeChronologicalBasis(ledgerRows, currentPrice, priorRows) {
+    function computeChronologicalBasis(ledgerRows, currentPrice, priorRows, tradeHistoryOverride) {
       var acc = createBasisAccumulator();
       var priorAsc = (priorRows || state.priorLedger || []).slice().sort(function (a, b) { return a.tsMs - b.tsMs; });
       for (var p = 0; p < priorAsc.length; p++) {
-        stepBasisRow(acc, priorAsc[p], currentPrice, false);
+        stepBasisRow(acc, priorAsc[p], currentPrice, false, tradeHistoryOverride);
       }
 
       acc.realizedPnlHive = 0;
@@ -2890,7 +2981,7 @@
 
       var asc = ledgerRows.slice().sort(function (a, b) { return a.tsMs - b.tsMs; });
       for (var i = 0; i < asc.length; i++) {
-        stepBasisRow(acc, asc[i], currentPrice, true);
+        stepBasisRow(acc, asc[i], currentPrice, true, tradeHistoryOverride);
       }
 
       var avgBasisHive = acc.runningQty > 0 ? (acc.runningCostHive / acc.runningQty) : 0;
@@ -2936,63 +3027,17 @@
       if (headingEl) headingEl.textContent = symbol + ' Staked Holdings, Earnings & P&L (@' + account + ')';
       if (badgeEl) badgeEl.textContent = formatDateInputValue(state.startMs) + ' to ' + formatDateInputValue(state.endMs);
 
-      var ledgerImpliedPrice = 0;
-      var ledgerSampleCount = 0;
-      for (var sIdx = 0; sIdx < ledgerRows.length; sIdx++) {
-        var sr = ledgerRows[sIdx];
-        if (!sr.earnedReward && sr.qty > 0 && sr.hiveValue > 0) {
-          ledgerImpliedPrice += (sr.hiveValue / sr.qty);
-          ledgerSampleCount++;
-        }
-      }
-
-      var price = state.market.lastPrice ||
-        state.market.highestBid ||
-        state.market.lowestAsk ||
-        (ledgerSampleCount > 0 ? (ledgerImpliedPrice / ledgerSampleCount) : 0);
       var hiveUsd = state.market.hiveUsd || 0.035;
-
-      var earnedQty = 0;
-      var outflowQty = 0;
-      var periodGrossEarningsHive = 0;
-      var periodEarnedCostHive = 0;
-
-      for (var i = 0; i < ledgerRows.length; i++) {
-        var r = ledgerRows[i];
-        if (r.direction === 'inflow') {
-          earnedQty += r.qty;
-          if (
-            (r.isPurchase || r.isSwap) &&
-            isFinite(r.qty) && r.qty > 0 &&
-            r.hasAccuratePrice &&
-            isFinite(r.unitCostHive) && r.unitCostHive > 0
-          ) {
-            var rowCostHive = r.hasExplicitHiveVal && isFinite(r.hiveValue) && r.hiveValue > 0
-              ? r.hiveValue
-              : (r.qty * r.unitCostHive);
-            periodEarnedCostHive += rowCostHive;
-          }
-        } else if (r.direction === 'outflow') {
-          outflowQty += r.qty;
-          var countsAsSaleOrSwap = Boolean(r.isSaleOrOutgoingSwap) ||
-            isRealizedSaleOrSwapOp(r.op, r.isSwap, r.direction, r.counterParty, r.memo);
-          if (countsAsSaleOrSwap) {
-            var saleUnit = r.hiveValue > 0 && r.qty > 0
-              ? (r.hiveValue / r.qty)
-              : (r.unitCostHive > 0 ? r.unitCostHive : getHistoricalTradePriceAt(r.tsMs, price));
-            var saleProceeds = r.hiveValue > 0
-              ? r.hiveValue
-              : (r.qty * (saleUnit || price || 0));
-            periodGrossEarningsHive += saleProceeds;
-          }
-        }
-      }
-
-      var earnedHive = earnedQty * price;
-
-      var basisInfo = computeChronologicalBasis(ledgerRows, price, state.priorLedger);
-      var pnlHive = periodGrossEarningsHive - periodEarnedCostHive;
-      var pnlUsd = pnlHive * hiveUsd;
+      var summary = computeSummaryMetricsFromLedger(ledgerRows, state.market, hiveUsd, state.tradeHistory);
+      var price = summary.price;
+      var earnedQty = summary.earnedQty;
+      var outflowQty = summary.outflowQty;
+      var periodGrossEarningsHive = summary.periodGrossEarningsHive;
+      var periodEarnedCostHive = summary.periodEarnedCostHive;
+      var earnedHive = summary.earnedHive;
+      var basisInfo = summary.basisInfo;
+      var pnlHive = summary.pnlHive;
+      var pnlUsd = summary.pnlUsd;
 
       var prec = Math.min(8, Math.max(2, state.balances.precision || 3));
       var stakedTrendEl = document.getElementById('metricStakedTrend');
