@@ -949,7 +949,7 @@
     var contractTradesCache = new Map();
     var marketDataCache = new Map();
     var hiveWalletHistoryCache = new Map();
-    var poolRewardTokensCache = new Map();
+    var poolDiscoveryCache = new Map();
 
     var state = {
       kcUser: '',
@@ -1166,7 +1166,7 @@
       if (lbl) lbl.textContent = sym ? ('Include Pool & Dividend Payouts for ' + sym) : 'Include Pool & Dividend Payouts';
       if (desc) {
         if (checked && sym) {
-          desc.textContent = 'On for ' + sym + ': discovers pool reward tokens and counts pool rewards, farming payouts, and dividends without double-counting.';
+          desc.textContent = 'On for ' + sym + ': checks real pools for ' + sym + ' and payouts explicitly referencing ' + sym + ' without double-counting.';
         } else {
           desc.textContent = 'Check this to include pool rewards, farming payouts, and dividends paid for this token.';
         }
@@ -1531,11 +1531,11 @@
       });
     }
 
-    function discoverPoolRewardTokensForSymbol(symbol) {
+    function discoverPoolInfoForSymbol(symbol) {
       var sym = String(symbol || '').trim().toUpperCase();
-      if (!sym) return Promise.resolve([]);
-      if (poolRewardTokensCache.has(sym)) {
-        return Promise.resolve(poolRewardTokensCache.get(sym));
+      if (!sym) return Promise.resolve({ poolCount: 0, rewardTokens: [] });
+      if (poolDiscoveryCache.has(sym)) {
+        return Promise.resolve(poolDiscoveryCache.get(sym));
       }
 
       var poolsQuery = postJsonWithFallback(HIVE_ENGINE_CONTRACTS_ENDPOINTS, {
@@ -1550,7 +1550,7 @@
         id: 61
       }).catch(function () { return []; });
 
-      var poolHistoryQuery = postJsonWithFallback(HIVE_ENGINE_CONTRACTS_ENDPOINTS, {
+      var rewardPoolsQuery = postJsonWithFallback(HIVE_ENGINE_CONTRACTS_ENDPOINTS, {
         jsonrpc: '2.0',
         method: 'find',
         params: {
@@ -1562,11 +1562,12 @@
         id: 62
       }).catch(function () { return []; });
 
-      return Promise.all([poolsQuery, poolHistoryQuery]).then(function (res) {
+      return Promise.all([poolsQuery, rewardPoolsQuery]).then(function (res) {
         var pools = Array.isArray(res[0]) ? res[0] : [];
         var rewardPools = Array.isArray(res[1]) ? res[1] : [];
         var discovered = new Set();
         var matchingPoolNames = new Set();
+        var poolCount = 0;
 
         for (var i = 0; i < pools.length; i++) {
           var p = pools[i];
@@ -1574,8 +1575,8 @@
           var pair = String(p.tokenPair || '').toUpperCase();
           var parts = pair.split(':');
           if (parts.indexOf(sym) !== -1) {
+            poolCount++;
             if (p.tokenPair) matchingPoolNames.add(String(p.tokenPair).toUpperCase());
-            if (p.precisionToken) discovered.add(String(p.precisionToken).toUpperCase());
             var rewardKeys = ['rewardToken', 'rewardSymbol', 'tokenReward', 'poolRewardToken'];
             for (var rk = 0; rk < rewardKeys.length; rk++) {
               var rVal = String(p[rewardKeys[rk]] || '').trim().toUpperCase();
@@ -1590,19 +1591,21 @@
           var rpPair = String(rp.tokenPair || rp.poolId || '').toUpperCase();
           var rpParts = rpPair.split(':');
           if (rpParts.indexOf(sym) !== -1 || matchingPoolNames.has(rpPair)) {
+            if (!poolCount) poolCount = 1;
             var rTok = String(rp.rewardToken || rp.symbol || rp.rewardSymbol || '').trim().toUpperCase();
             if (rTok && rTok !== sym) discovered.add(rTok);
           }
         }
 
-        discovered.add('SWAP.HIVE');
-        discovered.add('SWAP.HBD');
-        var list = Array.from(discovered).filter(function (s) { return s && s !== sym; });
-        poolRewardTokensCache.set(sym, list);
-        return list;
+        var out = {
+          poolCount: poolCount,
+          rewardTokens: poolCount > 0 ? Array.from(discovered) : []
+        };
+        poolDiscoveryCache.set(sym, out);
+        return out;
       }).catch(function () {
-        var fallback = ['SWAP.HIVE', 'SWAP.HBD'].filter(function (s) { return s !== sym; });
-        poolRewardTokensCache.set(sym, fallback);
+        var fallback = { poolCount: 0, rewardTokens: [] };
+        poolDiscoveryCache.set(sym, fallback);
         return fallback;
       });
     }
@@ -2370,7 +2373,7 @@
       );
     }
 
-    function memoAttributesTokenDividend(memo, symbol, forceAllDivs, fromAcct, opName, rewardTokenSet) {
+    function memoAttributesTokenDividend(memo, symbol, forceAllDivs, fromAcct, opName, poolInfo) {
       var lowMemo = String(memo || '').toLowerCase().trim();
       var lowOp = String(opName || '').toLowerCase().trim();
       var sym = String(symbol || '').toLowerCase().trim();
@@ -2389,17 +2392,24 @@
         lowOp.indexOf('issue') !== -1 ||
         lowOp.indexOf('claim') !== -1;
 
-      var isPoolRewardSender = isLiquidityPoolAccount(sender) || (rewardTokenSet && rewardTokenSet.size > 0 && hasPayoutWord);
+      var hasRealPoolForSym = Boolean(poolInfo && poolInfo.poolCount > 0);
+      var rewardTokenSet = new Set((poolInfo && Array.isArray(poolInfo.rewardTokens)) ? poolInfo.rewardTokens : []);
 
-      if (hasExplicitTokenRef && (hasPayoutWord || lowMemo.indexOf('share') !== -1 || isPoolRewardSender)) {
+      // Only attribute a payout to `symbol` when the memo or sender explicitly references `symbol`.
+      // Never attribute generic curation/reward/pool payouts for other tokens to `symbol`.
+      if (hasExplicitTokenRef && (hasPayoutWord || lowMemo.indexOf('share') !== -1 || isLiquidityPoolAccount(sender))) {
         return true;
       }
 
-      if (senderMatchesSym && (hasPayoutWord || isPoolRewardSender)) {
+      if (senderMatchesSym && (hasPayoutWord || isLiquidityPoolAccount(sender))) {
         return true;
       }
 
-      if (forceAllDivs && (hasExplicitTokenRef || isPoolRewardSender || hasPayoutWord)) {
+      if (forceAllDivs && hasRealPoolForSym && hasExplicitTokenRef) {
+        return true;
+      }
+
+      if (rewardTokenSet.size > 0 && hasExplicitTokenRef && hasPayoutWord) {
         return true;
       }
 
@@ -2438,7 +2448,7 @@
       var acct = stripLeadingAt(account);
       var sym = String(symbol || '').trim().toUpperCase();
       if (!acct || !sym) {
-        return Promise.resolve({ totalHive: 0, count: 0, entries: [], discoveredRewardTokens: [] });
+        return Promise.resolve({ totalHive: 0, count: 0, entries: [], poolInfo: { poolCount: 0, rewardTokens: [] } });
       }
       var forceAll = isHiveDividendMarked(acct, sym);
       var usd = hiveUsdPrice || state.market.hiveUsd || 0.035;
@@ -2446,18 +2456,17 @@
 
       return Promise.all([
         fetchHiveAccountTransfers(acct, startMs, endMs),
-        discoverPoolRewardTokensForSymbol(sym)
+        discoverPoolInfoForSymbol(sym)
       ]).then(function (pairRes) {
         var hiveTransfers = pairRes[0] || [];
-        var discoveredTokens = pairRes[1] || [];
-        var rewardTokenSet = new Set(discoveredTokens);
+        var poolInfo = pairRes[1] || { poolCount: 0, rewardTokens: [] };
 
         var candidates = [];
         var seenTx = {};
 
         for (var i = 0; i < hiveTransfers.length; i++) {
           var ht = hiveTransfers[i];
-          if (!memoAttributesTokenDividend(ht.memo, sym, forceAll, ht.from, 'transfer', rewardTokenSet)) continue;
+          if (!memoAttributesTokenDividend(ht.memo, sym, forceAll, ht.from, 'transfer', poolInfo)) continue;
           var key = (ht.trxId || 'no_tx') + '|' + ht.currency + '|' + ht.amount.toFixed(6) + '|' + ht.memo;
           if (seenTx[key]) continue;
           seenTx[key] = true;
@@ -2485,8 +2494,7 @@
           if (fromAcct === acct && !toAcct) continue;
           var memo = String(sr.memo || '');
           var opName = String(sr.operation || sr.action || '');
-          var isDiscoveredReward = rewardTokenSet.has(sSym);
-          if (!memoAttributesTokenDividend(memo, sym, forceAll || isDiscoveredReward, fromAcct, opName, rewardTokenSet)) continue;
+          if (!memoAttributesTokenDividend(memo, sym, forceAll, fromAcct, opName, poolInfo)) continue;
           var amt = extractQty(sr);
           if (amt <= 0) continue;
           var tsMs = parseRowTimestampMs(sr);
@@ -2572,7 +2580,7 @@
             totalHive: totalHive,
             count: entries.length,
             entries: entries,
-            discoveredRewardTokens: discoveredTokens
+            poolInfo: poolInfo
           };
         });
       });
@@ -4147,7 +4155,7 @@
             historyCache.clear();
             contractTradesCache.clear();
             hiveWalletHistoryCache.clear();
-            poolRewardTokensCache.clear();
+            poolDiscoveryCache.clear();
             setTimeout(function () {
               runTokenAnalysis();
             }, 2500);
@@ -4177,7 +4185,7 @@
           historyCache.clear();
           contractTradesCache.clear();
           hiveWalletHistoryCache.clear();
-          poolRewardTokensCache.clear();
+          poolDiscoveryCache.clear();
           state.availableTokens = [];
           state.selectedReportSymbols = {};
           renderTokenSelectionGrid();
