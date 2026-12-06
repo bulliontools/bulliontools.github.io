@@ -937,11 +937,11 @@
     var HISTORY_PAGE_SIZE = 500;
     var RPC_PAGE_SIZE = 1000;
     var MAX_HISTORY_PAGES = 120;
-    var COUNTERPARTY_MAX_PAGES = 5;
-    var CROSS_CHECK_MAX_HOLDERS = 25;
+    var COUNTERPARTY_MAX_PAGES = 4;
+    var CROSS_CHECK_MAX_HOLDERS = 20;
     var CROSS_CHECK_CONCURRENCY = 8;
     var CROSS_CHECK_RETRIES = 1;
-    var REQUEST_TIMEOUT_MS = 6000;
+    var REQUEST_TIMEOUT_MS = 4000;
     var EPSILON = 0.000001;
 
     var HIVE_RPC_ENDPOINTS = [
@@ -1390,7 +1390,7 @@
     }
 
     function fetchHiveUsdPrice() {
-      return fetchWithTimeout('https://api.coingecko.com/api/v3/simple/price?ids=hive&vs_currencies=usd', {}, 4000)
+      return fetchWithTimeout('https://api.coingecko.com/api/v3/simple/price?ids=hive&vs_currencies=usd', {}, 3500)
         .then(function (res) {
           if (!res.ok) throw new Error('CoinGecko HTTP ' + res.status);
           return res.json();
@@ -2294,7 +2294,7 @@
           });
         }
 
-        return mapWithConcurrency(targetSymbols, 6, computeSingleTokenRow).then(function (rows) {
+        return mapWithConcurrency(targetSymbols, 8, computeSingleTokenRow).then(function (rows) {
           var validRows = rows.filter(function (r) { return r && !r.error && r.symbol; });
           validRows.sort(function (a, b) { return b.estValueHive - a.estValueHive; });
           state.lastReportRows = validRows;
@@ -2637,7 +2637,7 @@
           .catch(function () {
             hadFailure = true;
             if (rowsOut.length === 0 && tryNum < CROSS_CHECK_RETRIES) {
-              return sleep(150 * (tryNum + 1)).then(function () {
+              return sleep(100 * (tryNum + 1)).then(function () {
                 return fetchHistoryFromSingleBase(baseUrl, account, symbol, maxPages, tryNum + 1);
               });
             }
@@ -2678,7 +2678,7 @@
     function fetchPaginatedContractTradesByRole(queryObj, maxPages) {
       var allRows = [];
       var offset = 0;
-      var cap = maxPages || 8;
+      var cap = maxPages || 6;
 
       function nextBatch() {
         if (allRows.length >= cap * RPC_PAGE_SIZE) return Promise.resolve(allRows);
@@ -2718,8 +2718,8 @@
         return Promise.resolve(contractTradesCache.get(cacheKey));
       }
 
-      var buyerTask = fetchPaginatedContractTradesByRole({ symbol: symClean, buyer: acctClean }, 8);
-      var sellerTask = fetchPaginatedContractTradesByRole({ symbol: symClean, seller: acctClean }, 8);
+      var buyerTask = fetchPaginatedContractTradesByRole({ symbol: symClean, buyer: acctClean }, 6);
+      var sellerTask = fetchPaginatedContractTradesByRole({ symbol: symClean, seller: acctClean }, 6);
 
       return Promise.all([buyerTask, sellerTask]).then(function (res) {
         var buys = Array.isArray(res[0]) ? res[0] : [];
@@ -2789,6 +2789,9 @@
       var acct = stripLeadingAt(account);
 
       var hiveLegs = [];
+      var byTx = {};
+      var byBlock = {};
+
       for (var i = 0; i < allHistoryRows.length; i++) {
         var r = allHistoryRows[i];
         if (!r || String(r.symbol || '').toUpperCase() !== 'SWAP.HIVE') continue;
@@ -2796,16 +2799,26 @@
         if (qty <= 0) continue;
         var tsMs = parseRowTimestampMs(r);
         var txId = String(r.transactionId || r.txId || r.trx_id || '').trim();
-        var blockNum = r.blockNumber || r.block_num || '';
+        var blockNum = String(r.blockNumber || r.block_num || '').trim();
         var hDir = acct ? inferRowDirection(r, acct) : 'neutral';
-        hiveLegs.push({
+        var leg = {
+          idx: hiveLegs.length,
           tsMs: tsMs,
           qty: qty,
           txId: txId,
-          blockNum: String(blockNum),
+          blockNum: blockNum,
           dir: hDir,
           used: false
-        });
+        };
+        hiveLegs.push(leg);
+        if (txId) {
+          if (!byTx[txId]) byTx[txId] = [];
+          byTx[txId].push(leg);
+        }
+        if (blockNum) {
+          if (!byBlock[blockNum]) byBlock[blockNum] = [];
+          byBlock[blockNum].push(leg);
+        }
       }
 
       for (var j = 0; j < allHistoryRows.length; j++) {
@@ -2821,39 +2834,51 @@
         var expectedHiveDir = sDir === 'outflow' ? 'inflow' : (sDir === 'inflow' ? 'outflow' : 'any');
         var sTs = parseRowTimestampMs(sr);
         var sTx = String(sr.transactionId || sr.txId || sr.trx_id || '').trim();
-        var sBlock = String(sr.blockNumber || sr.block_num || '');
-        var bestIdx = -1;
-        var bestScore = Infinity;
+        var sBlock = String(sr.blockNumber || sr.block_num || '').trim();
+        var matchedLeg = null;
 
-        for (var k = 0; k < hiveLegs.length; k++) {
-          var hl = hiveLegs[k];
-          if (hl.used) continue;
-          var dirMatches = expectedHiveDir === 'any' || hl.dir === expectedHiveDir || hl.dir === 'neutral';
-          if (!dirMatches) continue;
-
-          if (sTx && hl.txId && sTx === hl.txId) {
-            bestIdx = k;
-            break;
-          }
-          if (sBlock && hl.blockNum && sBlock === hl.blockNum) {
-            var bDiff = Math.abs((hl.tsMs || 0) - (sTs || 0));
-            if (bDiff <= 5000 && bDiff < bestScore) {
-              bestScore = bDiff;
-              bestIdx = k;
-            }
-          } else if (sTs && hl.tsMs) {
-            var tDiff = Math.abs(hl.tsMs - sTs);
-            if (tDiff <= 5000 && tDiff < bestScore) {
-              bestScore = tDiff;
-              bestIdx = k;
+        if (sTx && byTx[sTx]) {
+          for (var tIdx = 0; tIdx < byTx[sTx].length; tIdx++) {
+            var cTx = byTx[sTx][tIdx];
+            if (!cTx.used && (expectedHiveDir === 'any' || cTx.dir === expectedHiveDir || cTx.dir === 'neutral')) {
+              matchedLeg = cTx;
+              break;
             }
           }
         }
 
-        if (bestIdx !== -1) {
-          hiveLegs[bestIdx].used = true;
+        if (!matchedLeg && sBlock && byBlock[sBlock]) {
+          var bestScore = Infinity;
+          for (var bIdx = 0; bIdx < byBlock[sBlock].length; bIdx++) {
+            var cBlk = byBlock[sBlock][bIdx];
+            if (cBlk.used) continue;
+            if (!(expectedHiveDir === 'any' || cBlk.dir === expectedHiveDir || cBlk.dir === 'neutral')) continue;
+            var bDiff = Math.abs((cBlk.tsMs || 0) - (sTs || 0));
+            if (bDiff <= 5000 && bDiff < bestScore) {
+              bestScore = bDiff;
+              matchedLeg = cBlk;
+            }
+          }
+        }
+
+        if (!matchedLeg && sTs) {
+          var bestTimeDiff = Infinity;
+          for (var k = 0; k < hiveLegs.length; k++) {
+            var hl = hiveLegs[k];
+            if (hl.used || !hl.tsMs) continue;
+            if (!(expectedHiveDir === 'any' || hl.dir === expectedHiveDir || hl.dir === 'neutral')) continue;
+            var tDiff = Math.abs(hl.tsMs - sTs);
+            if (tDiff <= 5000 && tDiff < bestTimeDiff) {
+              bestTimeDiff = tDiff;
+              matchedLeg = hl;
+            }
+          }
+        }
+
+        if (matchedLeg) {
+          matchedLeg.used = true;
           var key = (sTx || 'ts') + '_' + (sTs || j) + '_' + extractQty(sr);
-          swapMap[key] = hiveLegs[bestIdx].qty;
+          swapMap[key] = matchedLeg.qty;
         }
       }
 
@@ -2865,19 +2890,14 @@
 
       return Promise.all([
         fetchAccountAllSymbolsHistory(account).catch(function () { return []; }),
-        fetchPaginatedAccountHistory(account, symbol, MAX_HISTORY_PAGES).then(function (o) {
-          return o && Array.isArray(o.records) ? o.records : [];
-        }),
         fetchAccountContractTrades(account, symbol).catch(function () { return []; })
       ]).then(function (combined) {
         var allSymHist = combined[0] || [];
-        var symHist = combined[1] || [];
-        var cTrades = combined[2] || [];
+        var cTrades = combined[1] || [];
 
-        var allSymFiltered = allSymHist.filter(function (r) {
+        var mergedSymHist = allSymHist.filter(function (r) {
           return r && String(r.symbol || '').toUpperCase() === symbol;
         });
-        var mergedSymHist = symHist.length >= allSymFiltered.length ? symHist : allSymFiltered;
 
         return recoverPrunedSalesForSymbol(account, symbol, mergedSymHist, cTrades, refPrice).then(function (prunedInfo) {
           var combinedWithPruned = mergedSymHist.concat((prunedInfo && prunedInfo.recoveredRows) || []);
@@ -3320,7 +3340,6 @@
 
       var btn = document.getElementById('analyzeBtn');
       if (btn) btn.disabled = true;
-      var tStart = Date.now();
       setStatus('Scanning history, sales & FIFO buy/sell lots for ' + symbol + ' for @' + account + '...', false);
 
       var elixirTask = symbol === 'ELIXIR'
@@ -3359,10 +3378,9 @@
           renderLedgerTable(ledgerRows, symbol);
           if (state.chartVisible) drawLineChart();
 
-          var elapsedSec = ((Date.now() - tStart) / 1000).toFixed(1);
           var oldestEntry = ledgerRows.length ? ledgerRows[ledgerRows.length - 1] : (state.priorLedger.length ? state.priorLedger[0] : null);
           var oldestNote = oldestEntry && oldestEntry.hasExplicitTs ? (' · oldest record: ' + formatDateInputValue(oldestEntry.tsMs)) : '';
-          setStatus('Analysis complete in ' + elapsedSec + 's for @' + account + ' (' + symbol + ') — ' + state.priorLedger.length + ' prior history rows + ' + ledgerRows.length + ' period entries' + oldestNote + '.', false);
+          setStatus('Analysis complete for @' + account + ' (' + symbol + ') — ' + state.priorLedger.length + ' prior history rows + ' + ledgerRows.length + ' period entries' + oldestNote + '.', false);
         });
       }).catch(function (err) {
         setStatus('Analysis error: ' + (err && err.message ? err.message : 'Unable to fetch token data'), true);
