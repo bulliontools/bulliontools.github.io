@@ -732,7 +732,7 @@
         <div class="metric-card">
           <div class="metric-label">Period Gross Earnings</div>
           <div class="metric-val pos-text" id="metricPeriodGrossEarnings">0.000000 SWAP.HIVE</div>
-          <div class="metric-sub" id="metricPeriodGrossEarningsSub">≈ $0.00 USD · 0.000 sold</div>
+          <div class="metric-sub" id="metricPeriodGrossEarningsSub">≈ $0.00 USD</div>
         </div>
         <div class="metric-card">
           <div class="metric-label">Period Inflow Cost</div>
@@ -936,9 +936,9 @@
 
     var HISTORY_PAGE_SIZE = 500;
     var RPC_PAGE_SIZE = 1000;
-    var MAX_SYMBOL_PAGES = 160;
-    var MAX_SWAP_HIVE_PAGES = 80;
-    var REQUEST_TIMEOUT_MS = 5500;
+    var MAX_SYMBOL_PAGES = 80;
+    var MAX_SWAP_HIVE_PAGES = 40;
+    var REQUEST_TIMEOUT_MS = 4500;
 
     var HIVE_RPC_ENDPOINTS = [
       'https://api.hive.blog',
@@ -2289,7 +2289,10 @@
 
         var price = last || bid || ask || 0;
         var parsedTrades = trades.map(function (t) {
-          var tsMs = parseRowTimestampMs(t);
+          var rawTs = t.timestamp;
+          var tsMs = typeof rawTs === 'number'
+            ? (rawTs < 2e12 ? rawTs * 1000 : rawTs)
+            : (Date.parse(rawTs || '') || 0);
           return {
             tsMs: tsMs,
             price: parseFloat(t.price) || 0
@@ -2425,12 +2428,8 @@
         return rawTs < 2e12 ? rawTs * 1000 : rawTs;
       }
       if (typeof rawTs === 'string') {
-        var trimmed = rawTs.trim();
-        if (!trimmed) return 0;
-        var hasZone = /[zZ]|[+-]\d{2}:?\d{2}$/.test(trimmed);
-        var normalizedIso = hasZone ? trimmed : (trimmed.indexOf('T') !== -1 ? trimmed + 'Z' : trimmed.replace(' ', 'T') + 'Z');
-        var parsed = Date.parse(normalizedIso);
-        if (isNaN(parsed)) parsed = Number(trimmed) || 0;
+        if (!rawTs.trim()) return 0;
+        var parsed = Date.parse(rawTs.endsWith('Z') ? rawTs : rawTs + 'Z') || Number(rawTs) || 0;
         if (parsed <= 0) return 0;
         return parsed < 2e12 ? parsed * 1000 : parsed;
       }
@@ -2515,38 +2514,32 @@
         return Promise.resolve(historyCache.get(cacheKey));
       }
 
-      return Promise.all(HIVE_ENGINE_HISTORY_ENDPOINTS.map(function (ep) {
-        return fetchHistoryFromSingleBase(ep, acctClean, symClean, cap, cutoff);
-      })).then(function (results) {
-        var merged = [];
-        var seen = {};
-        var anySuccess = false;
-        for (var i = 0; i < results.length; i++) {
-          var rObj = results[i];
-          if (!rObj) continue;
-          if (!rObj.failed) anySuccess = true;
-          var list = Array.isArray(rObj.records) ? rObj.records : [];
-          for (var j = 0; j < list.length; j++) {
-            var item = list[j];
-            var k = getHistoryRowUniqueKey(item);
-            if (k && seen[k]) continue;
-            if (k) seen[k] = true;
-            merged.push(item);
-          }
+      function tryBase(idx) {
+        if (idx >= HIVE_ENGINE_HISTORY_ENDPOINTS.length) {
+          return Promise.resolve({ records: [], failed: true });
         }
-        var out = { records: merged, failed: !anySuccess && merged.length === 0 };
-        if (!out.failed) historyCache.set(cacheKey, out);
-        return out;
-      });
+        return fetchHistoryFromSingleBase(HIVE_ENGINE_HISTORY_ENDPOINTS[idx], acctClean, symClean, cap, cutoff).then(function (resObj) {
+          var list = resObj && Array.isArray(resObj.records) ? resObj.records : [];
+          if (!resObj.failed || list.length > 0) {
+            var out = { records: list, failed: false };
+            historyCache.set(cacheKey, out);
+            return out;
+          }
+          return tryBase(idx + 1);
+        });
+      }
+
+      return tryBase(0);
     }
 
     function fetchPaginatedContractTradesByRole(queryObj, maxPages, stopBeforeMs) {
       var allRows = [];
       var offset = 0;
-      var cap = maxPages || 25;
+      var cap = maxPages || 15;
       var cutoffMs = typeof stopBeforeMs === 'number' && stopBeforeMs > 0 ? stopBeforeMs : 0;
 
-      function fetchBatchWithFallback(curOffset) {
+      function nextBatch() {
+        if (allRows.length >= cap * RPC_PAGE_SIZE) return Promise.resolve(allRows);
         return postJsonWithFallback(HIVE_ENGINE_CONTRACTS_ENDPOINTS, {
           jsonrpc: '2.0',
           method: 'find',
@@ -2555,29 +2548,11 @@
             table: 'tradesHistory',
             query: queryObj,
             limit: RPC_PAGE_SIZE,
-            offset: curOffset
+            offset: offset,
+            indexes: [{ index: '_id', descending: true }]
           },
           id: 33
-        }).catch(function () {
-          return postJsonWithFallback(HIVE_ENGINE_CONTRACTS_ENDPOINTS, {
-            jsonrpc: '2.0',
-            method: 'find',
-            params: {
-              contract: 'market',
-              table: 'tradesHistory',
-              query: queryObj,
-              limit: RPC_PAGE_SIZE,
-              offset: curOffset,
-              indexes: [{ index: '_id', descending: true }]
-            },
-            id: 34
-          });
-        });
-      }
-
-      function nextBatch() {
-        if (allRows.length >= cap * RPC_PAGE_SIZE) return Promise.resolve(allRows);
-        return fetchBatchWithFallback(offset).then(function (rows) {
+        }).then(function (rows) {
           var list = Array.isArray(rows) ? rows : [];
           var reachedCutoff = false;
           for (var i = 0; i < list.length; i++) {
@@ -2607,8 +2582,8 @@
         return Promise.resolve(contractTradesCache.get(cacheKey));
       }
 
-      var buyerTask = fetchPaginatedContractTradesByRole({ symbol: symClean, buyer: acctClean }, 25, cutoff);
-      var sellerTask = fetchPaginatedContractTradesByRole({ symbol: symClean, seller: acctClean }, 25, cutoff);
+      var buyerTask = fetchPaginatedContractTradesByRole({ symbol: symClean, buyer: acctClean }, 15, cutoff);
+      var sellerTask = fetchPaginatedContractTradesByRole({ symbol: symClean, seller: acctClean }, 15, cutoff);
 
       return Promise.all([buyerTask, sellerTask]).then(function (res) {
         var buys = Array.isArray(res[0]) ? res[0] : [];
@@ -3099,7 +3074,7 @@
       }
 
       if (grossEarnEl) grossEarnEl.textContent = periodGrossEarningsHive.toFixed(6) + ' SWAP.HIVE';
-      if (grossEarnSubEl) grossEarnSubEl.textContent = '≈ $' + (periodGrossEarningsHive * hiveUsd).toFixed(2) + ' USD · ' + soldQtyPeriod.toFixed(prec) + ' ' + symbol + ' sold';
+      if (grossEarnSubEl) grossEarnSubEl.textContent = '≈ $' + (periodGrossEarningsHive * hiveUsd).toFixed(2) + ' USD';
 
       if (periodCostEl) periodCostEl.textContent = periodEarnedCostHive.toFixed(6) + ' SWAP.HIVE';
       if (periodCostUsdEl) {
