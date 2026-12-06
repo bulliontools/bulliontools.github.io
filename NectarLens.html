@@ -2116,7 +2116,6 @@
       if (isIncomingSwapOp(op, isSwap, direction, fromAcct, toAcct, memo)) {
         return true;
       }
-      // User-to-user transfer: treat as purchase unless memo/op clearly marks rewards, dividends, pools, etc.
       if (
         fromAcct &&
         toAcct &&
@@ -2290,6 +2289,22 @@
       return false;
     }
 
+    function getCachedOrFetchTokenHivePrice(sym) {
+      var uSym = String(sym || '').trim().toUpperCase();
+      if (!uSym) return Promise.resolve(0);
+      if (uSym === 'SWAP.HIVE' || uSym === 'HIVE') return Promise.resolve(1);
+      var usd = state.market.hiveUsd || 0.035;
+      if (uSym === 'SWAP.HBD' || uSym === 'HBD') return Promise.resolve(usd > 0 ? (1 / usd) : 0);
+      var cached = marketDataCache.get(uSym);
+      if (cached && cached.market) {
+        var cp = cached.market.lastPrice || cached.market.highestBid || cached.market.lowestAsk || 0;
+        if (cp > 0) return Promise.resolve(cp);
+      }
+      return fetchMarketPrices(uSym).then(function (mkt) {
+        return (mkt && (mkt.lastPrice || mkt.highestBid || mkt.lowestAsk)) || 0;
+      }).catch(function () { return 0; });
+    }
+
     function scanTokenHiveDividends(account, symbol, startMs, endMs, allHeRows, hiveUsdPrice) {
       var acct = stripLeadingAt(account);
       var sym = String(symbol || '').trim().toUpperCase();
@@ -2300,18 +2315,8 @@
       var usd = hiveUsdPrice || state.market.hiveUsd || 0.035;
 
       return fetchHiveAccountTransfers(acct, startMs, endMs).then(function (hiveTransfers) {
-        var entries = [];
+        var candidates = [];
         var seenTx = {};
-        var totalHive = 0;
-
-        function payoutToHiveValue(cur, amt) {
-          var c = String(cur || '').toUpperCase();
-          if (c === 'HIVE' || c === 'SWAP.HIVE') return amt;
-          if (c === 'HBD' || c === 'SWAP.HBD') return usd > 0 ? (amt / usd) : amt;
-          var mkt = marketDataCache.get(c);
-          var p = mkt && mkt.market ? (mkt.market.lastPrice || mkt.market.highestBid || mkt.market.lowestAsk || 0) : 0;
-          return p > 0 ? (amt * p) : 0;
-        }
 
         for (var i = 0; i < hiveTransfers.length; i++) {
           var ht = hiveTransfers[i];
@@ -2319,24 +2324,13 @@
           var key = (ht.trxId || 'no_tx') + '|' + ht.currency + '|' + ht.amount.toFixed(6) + '|' + ht.memo;
           if (seenTx[key]) continue;
           seenTx[key] = true;
-          var valHive = payoutToHiveValue(ht.currency, ht.amount);
-          totalHive += valHive;
-          entries.push({
+          candidates.push({
             tsMs: ht.tsMs || Date.now(),
             hasExplicitTs: Boolean(ht.tsMs && ht.tsMs > 0),
             op: 'dividend (' + ht.currency + ')',
-            direction: 'inflow',
-            isSwap: false,
-            isSaleOrOutgoingSwap: false,
-            earnedReward: true,
-            isDividendPayout: true,
-            hasAccuratePrice: true,
-            hasKnownCost: true,
+            currency: ht.currency,
+            amount: ht.amount,
             counterParty: ht.from || 'hive',
-            qty: 0,
-            hiveValue: valHive,
-            hasExplicitHiveVal: true,
-            unitCostHive: 0,
             memo: ht.memo
           });
         }
@@ -2360,33 +2354,74 @@
           var sKey = String(sr.transactionId || sr.txId || '') + '|' + sSym + '|' + amt.toFixed(6) + '|' + memo;
           if (seenTx[sKey]) continue;
           seenTx[sKey] = true;
-          var sHiveVal = payoutToHiveValue(sSym, amt);
-          totalHive += sHiveVal;
-          entries.push({
+          candidates.push({
             tsMs: tsMs || Date.now(),
             hasExplicitTs: Boolean(tsMs && tsMs > 0),
             op: 'dividend (' + sSym + ')',
-            direction: 'inflow',
-            isSwap: false,
-            isSaleOrOutgoingSwap: false,
-            earnedReward: true,
-            isDividendPayout: true,
-            hasAccuratePrice: true,
-            hasKnownCost: true,
+            currency: sSym,
+            amount: amt,
             counterParty: fromAcct || 'hive-engine',
-            qty: 0,
-            hiveValue: sHiveVal,
-            hasExplicitHiveVal: true,
-            unitCostHive: 0,
             memo: memo
           });
         }
 
-        return {
-          totalHive: totalHive,
-          count: entries.length,
-          entries: entries
-        };
+        var uniqueCurrencies = [];
+        var seenCur = {};
+        for (var cIdx = 0; cIdx < candidates.length; cIdx++) {
+          var curSym = String(candidates[cIdx].currency || '').toUpperCase();
+          if (curSym && !seenCur[curSym]) {
+            seenCur[curSym] = true;
+            uniqueCurrencies.push(curSym);
+          }
+        }
+
+        var priceMap = {};
+        return mapWithConcurrency(uniqueCurrencies, 4, function (uCur) {
+          return getCachedOrFetchTokenHivePrice(uCur).then(function (p) {
+            priceMap[uCur] = p || 0;
+          });
+        }).then(function () {
+          var totalHive = 0;
+          var entries = [];
+          for (var k = 0; k < candidates.length; k++) {
+            var item = candidates[k];
+            var cUp = String(item.currency || '').toUpperCase();
+            var valHive = 0;
+            if (cUp === 'HIVE' || cUp === 'SWAP.HIVE') {
+              valHive = item.amount;
+            } else if (cUp === 'HBD' || cUp === 'SWAP.HBD') {
+              valHive = usd > 0 ? (item.amount / usd) : item.amount;
+            } else {
+              var unitHive = priceMap[cUp] || 0;
+              valHive = unitHive > 0 ? (item.amount * unitHive) : 0;
+            }
+            totalHive += valHive;
+            entries.push({
+              tsMs: item.tsMs,
+              hasExplicitTs: item.hasExplicitTs,
+              op: item.op,
+              direction: 'inflow',
+              isSwap: false,
+              isSaleOrOutgoingSwap: false,
+              earnedReward: true,
+              isDividendPayout: true,
+              hasAccuratePrice: true,
+              hasKnownCost: true,
+              counterParty: item.counterParty,
+              qty: 0,
+              hiveValue: valHive,
+              hasExplicitHiveVal: true,
+              unitCostHive: 0,
+              memo: item.memo
+            });
+          }
+
+          return {
+            totalHive: totalHive,
+            count: entries.length,
+            entries: entries
+          };
+        });
       });
     }
 
@@ -2761,7 +2796,7 @@
           });
         }
 
-        return mapWithConcurrency(targetSymbols, 6, computeSingleTokenRow).then(function (rows) {
+        return mapWithConcurrency(targetSymbols, 5, computeSingleTokenRow).then(function (rows) {
           var validRows = rows.filter(function (r) { return r && !r.error && r.symbol; });
           validRows.sort(function (a, b) { return b.estValueHive - a.estValueHive; });
           state.lastReportRows = validRows;
