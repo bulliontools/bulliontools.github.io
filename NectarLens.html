@@ -735,7 +735,7 @@
           <div class="metric-sub" id="metricPeriodGrossEarningsSub">≈ $0.00 USD · 0.000 sold</div>
         </div>
         <div class="metric-card">
-          <div class="metric-label">Period Earned Cost</div>
+          <div class="metric-label">Period Inflow Cost</div>
           <div class="metric-val" id="metricPeriodEarnedCost">0.000000 SWAP.HIVE</div>
           <div class="metric-sub" id="metricPeriodEarnedCostUsd">≈ $0.00 USD · Period inflows cost</div>
         </div>
@@ -2077,6 +2077,13 @@
       });
     }
 
+    function isDirectPurchaseOp(op, isSwap, direction) {
+      if (direction !== 'inflow') return false;
+      if (isSwap) return true;
+      var lowOp = String(op || '').toLowerCase();
+      return lowOp.indexOf('market_buy') !== -1 || lowOp === 'buy' || lowOp.indexOf('buy') !== -1;
+    }
+
     function normalizeRowsForSymbol(rawRows, allSymbolRows, contractTrades, account, symbol, startMs, endMs, fallbackPrice) {
       var refPrice = fallbackPrice || state.market.lastPrice || 0;
       var kcUser = getConnectedUser();
@@ -2160,6 +2167,7 @@
         seenNormalized[dedupNormKey] = true;
 
         var earnedReward = !isSwap && direction === 'inflow' && isEarnedRewardOp(op, fromAcct, toAcct, acct, memo);
+        var isPurchase = !earnedReward && isDirectPurchaseOp(op, isSwap, direction);
         var counterParty = direction === 'outflow' ? (toAcct || '—') : (fromAcct || toAcct || '—');
         var txId = String(r.transactionId || r.txId || r.trx_id || r._id || '');
         var pairedSwapKey = (txId || 'ts') + '_' + (tsMs || i) + '_' + qty;
@@ -2167,23 +2175,34 @@
 
         var rawHiveVal = parseFloat(r.priceHive || r.volumeHive || r.quantityHive);
         var hasExplicitHiveVal = !earnedReward && isFinite(rawHiveVal) && rawHiveVal >= 0 && (r.priceHive !== undefined || r.volumeHive !== undefined || r.quantityHive !== undefined);
-        var derivedPrice = deriveRecordHivePrice(r, qty, refPrice);
-        var matchedPrice = earnedReward ? 0 : (derivedPrice > 0 ? derivedPrice : getHistoricalTradePriceAt(tsMs, refPrice));
+        var derivedPrice = deriveRecordHivePrice(r, qty, 0);
+        var historicalPrice = getHistoricalTradePriceAt(tsMs, refPrice);
+        var matchedPrice = earnedReward ? 0 : (derivedPrice > 0 ? derivedPrice : historicalPrice);
 
         var hiveValue = 0;
         var unitCostHive = 0;
+        var hasKnownCost = false;
+
         if (earnedReward) {
           hiveValue = 0;
           unitCostHive = 0;
+          hasKnownCost = true;
         } else if (hasExplicitHiveVal) {
           hiveValue = rawHiveVal;
           unitCostHive = qty > 0 ? (rawHiveVal / qty) : matchedPrice;
+          hasKnownCost = rawHiveVal > 0 || !isPurchase;
         } else if (isSwap && typeof pairedSwapHive === 'number' && pairedSwapHive > 0) {
           hiveValue = pairedSwapHive;
           unitCostHive = qty > 0 ? (pairedSwapHive / qty) : matchedPrice;
-        } else {
+          hasKnownCost = true;
+        } else if (isPurchase && matchedPrice > 0) {
           hiveValue = qty * matchedPrice;
           unitCostHive = matchedPrice;
+          hasKnownCost = true;
+        } else {
+          hiveValue = qty * (matchedPrice || 0);
+          unitCostHive = matchedPrice || 0;
+          hasKnownCost = false;
         }
 
         var displayOp = isSwap
@@ -2197,6 +2216,8 @@
           direction: direction,
           isSwap: isSwap,
           earnedReward: earnedReward,
+          isPurchase: isPurchase,
+          hasKnownCost: hasKnownCost,
           counterParty: counterParty,
           qty: qty,
           hiveValue: hiveValue,
@@ -2773,18 +2794,6 @@
       if (!Array.isArray(allHistoryRows) || symbol === 'SWAP.HIVE') return swapMap;
       var acct = stripLeadingAt(account);
 
-      var txOtherTokenCounts = {};
-      for (var c = 0; c < allHistoryRows.length; c++) {
-        var cr = allHistoryRows[c];
-        if (!cr) continue;
-        var cSym = String(cr.symbol || '').toUpperCase();
-        if (!cSym || cSym === 'SWAP.HIVE' || cSym === symbol) continue;
-        var cTx = String(cr.transactionId || cr.txId || cr.trx_id || '').trim();
-        if (cTx) {
-          txOtherTokenCounts[cTx] = (txOtherTokenCounts[cTx] || 0) + 1;
-        }
-      }
-
       var hiveLegs = [];
       for (var i = 0; i < allHistoryRows.length; i++) {
         var r = allHistoryRows[i];
@@ -2818,8 +2827,6 @@
         var expectedHiveDir = sDir === 'outflow' ? 'inflow' : (sDir === 'inflow' ? 'outflow' : 'any');
         var sTs = parseRowTimestampMs(sr);
         var sTx = String(sr.transactionId || sr.txId || sr.trx_id || '').trim();
-        if (sTx && txOtherTokenCounts[sTx] > 0) continue;
-
         var sBlock = String(sr.blockNumber || sr.block_num || '');
         var bestIdx = -1;
         var bestScore = Infinity;
@@ -2890,7 +2897,8 @@
         realizedPnlHive: 0,
         earnedQty: 0,
         purchasedQty: 0,
-        purchasedCostHive: 0
+        purchasedCostHive: 0,
+        otherInflowQty: 0
       };
     }
 
@@ -2911,18 +2919,20 @@
       if (row.direction === 'inflow' && row.qty > 0) {
         var unitHive = row.earnedReward
           ? 0
-          : (row.hasExplicitHiveVal && row.qty > 0
+          : (row.hasKnownCost && row.hasExplicitHiveVal && row.qty > 0
               ? (row.hiveValue / row.qty)
-              : (typeof row.unitCostHive === 'number' && row.unitCostHive >= 0
+              : (typeof row.unitCostHive === 'number' && row.unitCostHive > 0
                   ? row.unitCostHive
-                  : getHistoricalTradePriceAt(row.tsMs, currentPrice)));
+                  : (row.earnedReward ? 0 : getHistoricalTradePriceAt(row.tsMs, currentPrice))));
 
         if (row.earnedReward) {
           acc.earnedQty += row.qty;
           unitHive = 0;
-        } else {
+        } else if (row.isPurchase || row.hasKnownCost) {
           acc.purchasedQty += row.qty;
           acc.purchasedCostHive += row.qty * unitHive;
+        } else {
+          acc.otherInflowQty += row.qty;
         }
 
         acc.lots.push({
@@ -2994,6 +3004,7 @@
       acc.earnedQty = 0;
       acc.purchasedQty = 0;
       acc.purchasedCostHive = 0;
+      acc.otherInflowQty = 0;
 
       var asc = ledgerRows.slice().sort(function (a, b) { return a.tsMs - b.tsMs; });
       for (var i = 0; i < asc.length; i++) {
@@ -3015,7 +3026,8 @@
         earnedQty: acc.earnedQty,
         earnedValueHive: acc.earnedQty * markPrice,
         purchasedQty: acc.purchasedQty,
-        purchasedCostHive: acc.purchasedCostHive
+        purchasedCostHive: acc.purchasedCostHive,
+        otherInflowQty: acc.otherInflowQty
       };
     }
 
@@ -3131,9 +3143,9 @@
           earnedQty += r.qty;
           var rowCostHive = r.earnedReward
             ? 0
-            : (r.hasExplicitHiveVal
-                ? r.hiveValue
-                : (typeof r.unitCostHive === 'number' && r.unitCostHive >= 0 ? (r.qty * r.unitCostHive) : 0));
+            : (r.hasKnownCost
+                ? (r.hasExplicitHiveVal ? r.hiveValue : (r.qty * (r.unitCostHive || 0)))
+                : 0);
           periodEarnedCostHive += rowCostHive;
         } else if (r.direction === 'outflow') {
           outflowQty += r.qty;
@@ -3186,20 +3198,26 @@
       }
 
       if (earnedEl) earnedEl.textContent = '+' + earnedQty.toFixed(prec) + ' ' + symbol;
-      if (earnedSubEl) earnedSubEl.textContent = '≈ ' + earnedHive.toFixed(6) + ' SWAP.HIVE (Earned @ 0 basis: ' + basisInfo.earnedQty.toFixed(prec) + ')';
+      if (earnedSubEl) {
+        earnedSubEl.textContent = '≈ ' + earnedHive.toFixed(6) + ' SWAP.HIVE · Rewards @ 0 basis: ' +
+          basisInfo.earnedQty.toFixed(prec) + ' · Bought/Swapped: ' + basisInfo.purchasedQty.toFixed(prec);
+      }
 
       if (grossEarnEl) grossEarnEl.textContent = periodGrossEarningsHive.toFixed(6) + ' SWAP.HIVE';
       if (grossEarnSubEl) grossEarnSubEl.textContent = '≈ $' + (periodGrossEarningsHive * hiveUsd).toFixed(2) + ' USD · ' + soldQtyPeriod.toFixed(prec) + ' ' + symbol + ' sold';
 
       if (periodCostEl) periodCostEl.textContent = periodEarnedCostHive.toFixed(6) + ' SWAP.HIVE';
-      if (periodCostUsdEl) periodCostUsdEl.textContent = '≈ $' + (periodEarnedCostHive * hiveUsd).toFixed(2) + ' USD · Earned basis: 0.000000';
+      if (periodCostUsdEl) {
+        periodCostUsdEl.textContent = '≈ $' + (periodEarnedCostHive * hiveUsd).toFixed(2) + ' USD · Bought cost: ' +
+          basisInfo.purchasedCostHive.toFixed(6) + ' HIVE · Other inflows: ' + basisInfo.otherInflowQty.toFixed(prec);
+      }
 
       if (pnlEl) {
         pnlEl.textContent = formatSignedHive(pnlHive);
         pnlEl.className = 'metric-val ' + (pnlHive > 0 ? 'pos-text' : (pnlHive < 0 ? 'neg-text' : ''));
       }
       if (pnlUsdEl) {
-        pnlUsdEl.textContent = '≈ ' + formatSignedUsd(pnlUsd) + ' · Gross Earnings - Earned Cost';
+        pnlUsdEl.textContent = '≈ ' + formatSignedUsd(pnlUsd) + ' · Gross Earnings - Period Inflow Cost';
       }
 
       if (realizedEl) {
