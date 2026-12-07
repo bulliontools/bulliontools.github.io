@@ -2188,7 +2188,7 @@
       return 'neutral';
     }
 
-    function isIncomingSwapOp(op, isSwap, direction, fromAcct, toAcct, memo) {
+    function isIncomingSwapOp(op, isSwap, direction, fromAcct, toAcct, memo, hasPairedSwapVal) {
       if (direction !== 'inflow') return false;
       if (isOrderEscrowOrCancelRow(op, fromAcct, toAcct, memo)) return false;
       var lowOp = String(op || '').toLowerCase();
@@ -2202,7 +2202,9 @@
       ) {
         return false;
       }
-      if (isSwap || isPoolOrSwapOperation(op, memo, fromAcct, toAcct)) {
+      // Only treat a pool/DEX inflow as a swap-in if SWAP.HIVE actually left the account in that tx,
+      // or the operation/memo explicitly says swap (never assume a marketpools distribution is a swap-in).
+      if (hasPairedSwapVal || lowOp.indexOf('swap') !== -1 || lowMemo.indexOf('swap') !== -1) {
         return true;
       }
       return false;
@@ -2211,16 +2213,22 @@
     function isDirectPurchaseOp(op, isSwap, direction, fromAcct, toAcct, memo, hasPairedSwapVal, hasExplicitHiveVal) {
       if (direction !== 'inflow') return false;
       if (isOrderEscrowOrCancelRow(op, fromAcct, toAcct, memo)) return false;
-      if (isLiquidityRewardOrPoolDistributionRow(op, fromAcct, toAcct, memo, direction, hasPairedSwapVal)) return false;
       var lowOp = String(op || '').toLowerCase();
+
+      // Explicit market buy always counts as a purchase
       if (lowOp.indexOf('market_buy') !== -1 || lowOp === 'buy' || lowOp.indexOf('buy') !== -1) {
         return true;
       }
-      if (isIncomingSwapOp(op, isSwap, direction, fromAcct, toAcct, memo)) {
-        return true;
-      }
+      // Paired SWAP.HIVE outflow in the same tx or explicit SWAP.HIVE cost counts as a purchase/swap-in
       if (hasPairedSwapVal || hasExplicitHiveVal) {
         return true;
+      }
+      // Pool transfers from marketpools/pools WITHOUT a paired SWAP.HIVE outflow are 0-cost LP distributions
+      if (isLiquidityPoolAccount(fromAcct) || lowOp.indexOf('marketpools') !== -1) {
+        return false;
+      }
+      if (isLiquidityRewardOrPoolDistributionRow(op, fromAcct, toAcct, memo, direction, hasPairedSwapVal)) {
+        return false;
       }
       if (
         fromAcct &&
@@ -2259,6 +2267,11 @@
       var lowMemo = String(memo || '').toLowerCase();
       var f = stripLeadingAt(fromAcct);
 
+      // Any inflow from marketpools or a liquidity pool without a paired SWAP.HIVE outflow is a pool distribution/reward (0 cost)
+      if (isLiquidityPoolAccount(f) || lowOp.indexOf('marketpools') !== -1) {
+        return true;
+      }
+
       var hasRewardKeyword = (
         lowOp.indexOf('reward') !== -1 ||
         lowOp.indexOf('distribution') !== -1 ||
@@ -2290,10 +2303,6 @@
       );
 
       if (hasRewardKeyword) return true;
-
-      if (isPoolOrSwapOperation(op, memo, fromAcct, toAcct)) {
-        return false;
-      }
 
       if (isBotOrRewardDistributorAccount(f) || f === 'contract_distribution') {
         if (lowMemo.indexOf('swap') === -1 && lowMemo.indexOf('buy') === -1 && lowMemo.indexOf('sell') === -1) {
@@ -2431,7 +2440,7 @@
         var hasPairedSwapVal = !isUnstakeTransition && typeof pairedSwapHive === 'number' && isFinite(pairedSwapHive) && pairedSwapHive > 0;
         var isLpOrPoolRewardInflow = !isUnstakeTransition && isLiquidityRewardOrPoolDistributionRow(op, fromAcct, toAcct, memo, direction, hasPairedSwapVal);
         var isSwap = !isUnstakeTransition && !isLpOrPoolRewardInflow && (direction === 'inflow'
-          ? (hasPairedSwapVal || isIncomingSwapOp(op, false, direction, fromAcct, toAcct, memo))
+          ? isIncomingSwapOp(op, false, direction, fromAcct, toAcct, memo, hasPairedSwapVal)
           : (hasPairedSwapVal || isPoolSwapContext(op, fromAcct, toAcct, memo, direction)));
 
         var rowUniqueSuffix = getHistoryRowUniqueKey(r) || (String(r.transactionId || '').trim() + '|' + i);
@@ -2453,7 +2462,7 @@
         var effectiveExplicitHive = isLpOrPoolRewardInflow ? 0 : ((isFinite(rawHiveVal) && rawHiveVal > 0) ? rawHiveVal : memoHiveVal);
 
         var isAirdropInflow = !isUnstakeTransition && direction === 'inflow' && isAirdropRow(op, fromAcct, memo);
-        var isExplicitMarketBuy = !isLpOrPoolRewardInflow && (op.indexOf('market_buy') !== -1 || op === 'buy' || op.indexOf('buy') !== -1 || hasPairedSwapVal || isSwap);
+        var isExplicitMarketBuy = !isLpOrPoolRewardInflow && (op.indexOf('market_buy') !== -1 || op === 'buy' || op.indexOf('buy') !== -1 || hasPairedSwapVal);
         var isPurchase = !isUnstakeTransition && !isLpOrPoolRewardInflow && direction === 'inflow' && (
           isDirectPurchaseOp(op, isSwap, direction, fromAcct, toAcct, memo, hasPairedSwapVal, hasExplicitHiveVal) ||
           (isAirdropInflow && edsAirdropBasis && edsAirdropBasis.totalCostHive > 0)
@@ -2489,13 +2498,13 @@
             hiveValue = earnedReward && rewardPriceRef > 0 ? (qty * rewardPriceRef) : 0;
             unitCostHive = 0;
             hasKnownCost = false;
-          } else if (hasExplicitHiveVal) {
-            hiveValue = effectiveExplicitHive;
-            unitCostHive = qty > 0 ? (effectiveExplicitHive / qty) : 0;
-            hasKnownCost = unitCostHive > 0;
           } else if (hasPairedSwapVal) {
             hiveValue = pairedSwapHive;
             unitCostHive = qty > 0 ? (pairedSwapHive / qty) : 0;
+            hasKnownCost = unitCostHive > 0;
+          } else if (hasExplicitHiveVal) {
+            hiveValue = effectiveExplicitHive;
+            unitCostHive = qty > 0 ? (effectiveExplicitHive / qty) : 0;
             hasKnownCost = unitCostHive > 0;
           } else if (isFinite(derivedPrice) && derivedPrice > 0) {
             hiveValue = qty * derivedPrice;
@@ -2541,7 +2550,7 @@
         var displayOp = isSwap
           ? (direction === 'inflow' ? (op + ' (swap buy)') : (direction === 'outflow' ? (op + ' (swap sell)') : op))
           : (earnedReward
-              ? (op + ' (earned/delegation)')
+              ? (op + (isLpOrPoolRewardInflow ? ' (pool distribution)' : ' (earned/delegation)'))
               : (isPurchase && op.indexOf('buy') === -1
                   ? (op + ' (purchase)')
                   : (direction === 'outflow' && !isSaleOrOutgoingSwap ? (op + ' (transfer out)') : op)));
@@ -2935,8 +2944,7 @@
       if (isOrderEscrowOrCancelRow(op, fromAcct, toAcct, memo)) return false;
       var lowOp = String(op || '').toLowerCase();
       if (lowOp.indexOf('unstake') !== -1 || lowOp.indexOf('stake') !== -1) return false;
-      if (lowOp.indexOf('market_buy') !== -1 || lowOp === 'buy' || lowOp.indexOf('swap') !== -1 || lowOp.indexOf('marketpools') !== -1) return false;
-      if (isPoolOrSwapOperation(op, memo, fromAcct, toAcct)) return false;
+      if (lowOp.indexOf('market_buy') !== -1 || lowOp === 'buy' || lowOp.indexOf('swap') !== -1) return false;
       if (isDelegationOrDividendMemoOrOp(op, memo, fromAcct, toAcct)) return true;
       if (!isMarketOrPoolAccount(fromAcct) && toAcct === account && (!fromAcct || fromAcct === 'null' || fromAcct === 'hive-engine' || fromAcct === 'ssc-mainnet-hive')) {
         return true;
@@ -3209,39 +3217,17 @@
             break;
           }
         }
-        if (!matchedLeg) {
-          for (var tIdx2 = 0; tIdx2 < txCandidates.length; tIdx2++) {
-            if (!txCandidates[tIdx2].used) {
-              matchedLeg = txCandidates[tIdx2];
-              break;
-            }
-          }
-        }
 
         if (!matchedLeg && sBlock && byBlock[sBlock]) {
           var bestScore = Infinity;
           for (var bIdx = 0; bIdx < byBlock[sBlock].length; bIdx++) {
             var cBlk = byBlock[sBlock][bIdx];
             if (cBlk.used) continue;
-            var dirPenalty = (expectedHiveDir !== 'any' && cBlk.dir !== expectedHiveDir && cBlk.dir !== 'neutral') ? 1000000 : 0;
-            var bDiff = dirPenalty + Math.abs((cBlk.tsMs || 0) - (sTs || 0));
-            if (bDiff < bestScore) {
+            if (!(expectedHiveDir === 'any' || cBlk.dir === expectedHiveDir || cBlk.dir === 'neutral')) continue;
+            var bDiff = Math.abs((cBlk.tsMs || 0) - (sTs || 0));
+            if (bDiff <= 60000 && bDiff < bestScore) {
               bestScore = bDiff;
               matchedLeg = cBlk;
-            }
-          }
-        }
-
-        if (!matchedLeg && sTs > 0) {
-          var bestTimeDiff = Infinity;
-          for (var hIdx = 0; hIdx < hiveLegs.length; hIdx++) {
-            var cLeg = hiveLegs[hIdx];
-            if (cLeg.used || !cLeg.tsMs) continue;
-            if (expectedHiveDir !== 'any' && cLeg.dir !== 'any' && cLeg.dir !== expectedHiveDir) continue;
-            var dt = Math.abs(cLeg.tsMs - sTs);
-            if (dt <= 15000 && dt < bestTimeDiff) {
-              bestTimeDiff = dt;
-              matchedLeg = cLeg;
             }
           }
         }
