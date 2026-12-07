@@ -2122,9 +2122,23 @@
       return false;
     }
 
+    function isExplicitOutgoingSwapMemoOrOp(op, memo, fromAcct, toAcct, acct) {
+      var lowOp = String(op || '').toLowerCase();
+      var lowMemo = String(memo || '').toLowerCase();
+      if (lowOp.indexOf('sell') !== -1 || lowOp.indexOf('swap') !== -1) return true;
+      if (lowMemo.indexOf('swap') !== -1 || lowMemo.indexOf('sell') !== -1) {
+        if (lowMemo.indexOf('bought') === -1 && lowMemo.indexOf('buy ') === -1) return true;
+      }
+      if (fromAcct === acct && (isLiquidityPoolAccount(toAcct) || isMarketOrPoolAccount(toAcct))) {
+        return true;
+      }
+      return false;
+    }
+
     function inferRowDirection(r, account) {
       var op = String((r && (r.operation || r.action)) || 'event').toLowerCase();
       var memo = String((r && r.memo) || '');
+      var lowMemo = memo.toLowerCase();
       var fromAcct = stripLeadingAt((r && (r.from || r.sender || r.seller || r.account)) || '');
       var toAcct = stripLeadingAt((r && (r.to || r.receiver || r.buyer)) || '');
       var kcAcct = getConnectedUser();
@@ -2142,11 +2156,33 @@
       }
       if (toAcct === acct && fromAcct !== acct) return 'inflow';
       if (fromAcct === acct && toAcct && toAcct !== acct) return 'outflow';
-      if (fromAcct === acct && !toAcct && (op.indexOf('swap') !== -1 || op.indexOf('burn') !== -1)) {
+      if (fromAcct === acct && (!toAcct || toAcct === acct) && (
+        op.indexOf('swap') !== -1 ||
+        op.indexOf('burn') !== -1 ||
+        isPoolSwapContext(op, fromAcct, toAcct, memo, 'outflow') ||
+        isExplicitOutgoingSwapMemoOrOp(op, memo, fromAcct, toAcct, acct)
+      )) {
         return 'outflow';
       }
-      if (!fromAcct && !toAcct && op.indexOf('swap') !== -1) {
-        return 'inflow';
+      if (!fromAcct && (
+        op.indexOf('swap') !== -1 ||
+        lowMemo.indexOf('swap') !== -1 ||
+        lowMemo.indexOf('sell') !== -1 ||
+        isPoolSwapContext(op, fromAcct, toAcct, memo, 'outflow')
+      )) {
+        if (
+          lowMemo.indexOf('sell') !== -1 ||
+          lowMemo.indexOf('to swap.hive') !== -1 ||
+          lowMemo.indexOf('-> swap.hive') !== -1 ||
+          lowMemo.indexOf('for swap.hive') !== -1 ||
+          (toAcct && toAcct !== acct && isMarketOrPoolAccount(toAcct))
+        ) {
+          return 'outflow';
+        }
+        if (toAcct === acct || lowMemo.indexOf('bought') !== -1 || lowMemo.indexOf('buy ') !== -1 || lowMemo.indexOf('from swap.hive') !== -1) {
+          return 'inflow';
+        }
+        return 'outflow';
       }
       if (!fromAcct && !toAcct && (op.indexOf('transfer') !== -1 || op.indexOf('issue') !== -1 || op.indexOf('mine') !== -1 || op.indexOf('reward') !== -1 || op.indexOf('distribution') !== -1)) {
         return 'inflow';
@@ -2473,6 +2509,9 @@
             hasKnownCost = true;
           }
         } else if (direction === 'outflow') {
+          var impliedSalePrice = (!hasPairedSwapVal && !hasExplicitHiveVal && (!isFinite(derivedPrice) || derivedPrice <= 0) && (!isFinite(historicalPrice) || historicalPrice <= 0) && (!refPrice || refPrice <= 0) && Array.isArray(thList) && thList.length > 0)
+            ? (parseFloat(thList[thList.length - 1].price) || 0)
+            : 0;
           if (!isSaleOrOutgoingSwap) {
             hiveValue = 0;
             unitCostHive = 0;
@@ -2496,6 +2535,10 @@
           } else if (refPrice > 0) {
             hiveValue = qty * refPrice;
             unitCostHive = refPrice;
+            hasKnownCost = true;
+          } else if (impliedSalePrice > 0) {
+            hiveValue = qty * impliedSalePrice;
+            unitCostHive = impliedSalePrice;
             hasKnownCost = true;
           }
         }
@@ -2916,11 +2959,13 @@
         lowOp.indexOf('liquidity') !== -1 ||
         lowOp.indexOf('pool') !== -1 ||
         lowOp.indexOf('diesel') !== -1 ||
+        lowOp.indexOf('convert') !== -1 ||
         lowMemo.indexOf('swap') !== -1 ||
         lowMemo.indexOf('pool') !== -1 ||
         lowMemo.indexOf('diesel') !== -1 ||
         lowMemo.indexOf('beeswap') !== -1 ||
         lowMemo.indexOf('tribaldex') !== -1 ||
+        lowMemo.indexOf('keychain') !== -1 ||
         lowMemo.indexOf('uswap') !== -1 ||
         lowMemo.indexOf('dswap') !== -1 ||
         lowMemo.indexOf('leodex') !== -1 ||
@@ -3114,7 +3159,14 @@
         var txId = String(r.transactionId || r.txId || r.trx_id || '').trim();
         var baseTxId = txId.split('-')[0];
         var blockNum = String(r.blockNumber || r.block_num || '').trim();
+        var hOp = String(r.operation || r.action || '').toLowerCase();
+        var hMemo = String(r.memo || '');
+        var hFrom = stripLeadingAt(r.from || r.sender || r.account || '');
+        var hTo = stripLeadingAt(r.to || r.receiver || '');
         var hDir = acct ? inferRowDirection(r, acct) : 'neutral';
+        if (hDir === 'neutral' && isPoolSwapContext(hOp, hFrom, hTo, hMemo, 'inflow')) {
+          hDir = (hFrom === acct && hTo !== acct) ? 'outflow' : 'inflow';
+        }
         var leg = {
           idx: hiveLegs.length,
           tsMs: tsMs,
@@ -3149,6 +3201,9 @@
         var toAcct = stripLeadingAt(sr.to || sr.receiver || sr.buyer || '');
         if (isOrderEscrowOrCancelRow(op, fromAcct, toAcct, memo)) continue;
         var sDir = acct ? inferRowDirection(sr, acct) : 'neutral';
+        if (sDir === 'neutral' && isPoolSwapContext(op, fromAcct, toAcct, memo, 'outflow')) {
+          sDir = (toAcct === acct && fromAcct !== acct) ? 'inflow' : 'outflow';
+        }
         if (sDir === 'stake' || sDir === 'unstake') continue;
         if (isLiquidityRewardOrPoolDistributionRow(op, fromAcct, toAcct, memo, sDir)) continue;
 
@@ -3183,6 +3238,20 @@
             if (bDiff <= 120000 && bDiff < bestScore) {
               bestScore = bDiff;
               matchedLeg = cBlk;
+            }
+          }
+        }
+
+        if (!matchedLeg && sTs > 0 && isPoolSwapContext(op, fromAcct, toAcct, memo, sDir)) {
+          var bestTimeDiff = Infinity;
+          for (var lIdx = 0; lIdx < hiveLegs.length; lIdx++) {
+            var cLeg = hiveLegs[lIdx];
+            if (cLeg.used || !cLeg.tsMs) continue;
+            if (!(expectedHiveDir === 'any' || cLeg.dir === expectedHiveDir || cLeg.dir === 'neutral')) continue;
+            var tDiff = Math.abs(cLeg.tsMs - sTs);
+            if (tDiff <= 15000 && tDiff < bestTimeDiff) {
+              bestTimeDiff = tDiff;
+              matchedLeg = cLeg;
             }
           }
         }
@@ -3385,6 +3454,7 @@
     }
 
     function runTokenAnalysis() {
+      historyCache.clear();
       var account = getActiveAccount();
       var symbol = getActiveSymbol();
       state.symbol = symbol;
