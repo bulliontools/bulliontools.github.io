@@ -921,7 +921,7 @@
 
     var HISTORY_PAGE_SIZE = 500;
     var RPC_PAGE_SIZE = 1000;
-    var REQUEST_TIMEOUT_MS = 8500;
+    var REQUEST_TIMEOUT_MS = 10000;
 
     var HIVE_RPC_ENDPOINTS = [
       'https://api.hive.blog',
@@ -2011,10 +2011,11 @@
       ) {
         return true;
       }
-      if ((f === 'market' || f === 'ssc-mainnet-hive') && lowOp.indexOf('transferfromcontract') !== -1 && lowOp.indexOf('buy') === -1 && lowOp.indexOf('sell') === -1 && lowOp.indexOf('swap') === -1 && lowOp.indexOf('marketpools') === -1) {
+      // Orderbook escrow lock ("transferToContract" to "market") is not a completed sale; market_sell records the actual fill.
+      if (t === 'market' && lowOp.indexOf('transfertocontract') !== -1) {
         return true;
       }
-      if (t === 'market' && lowOp.indexOf('transfertocontract') !== -1 && lowOp.indexOf('buy') === -1 && lowOp.indexOf('sell') === -1 && lowOp.indexOf('swap') === -1 && lowOp.indexOf('marketpools') === -1) {
+      if ((f === 'market' || f === 'ssc-mainnet-hive') && lowOp.indexOf('transferfromcontract') !== -1 && lowOp.indexOf('buy') === -1 && lowOp.indexOf('sell') === -1 && lowOp.indexOf('swap') === -1 && lowOp.indexOf('marketpools') === -1) {
         return true;
       }
       return false;
@@ -2160,7 +2161,7 @@
       var op = String((r && (r.operation || r.action)) || 'event').toLowerCase();
       var memo = String((r && r.memo) || '');
       var fromAcct = stripLeadingAt((r && (r.from || r.sender || r.seller || r.account)) || '');
-      var toAcct = stripLeadingAt((r && (r.to || r.receiver || r.buyer)) || '');
+      var toAcct = stripLeadingAt((r && (r.to || r.receiver || r.buyer || r.contract)) || '');
       var kcAcct = getConnectedUser();
       var acct = kcAcct || stripLeadingAt(account);
 
@@ -2335,7 +2336,7 @@
         return Promise.resolve(l1SwapCache.get(acct));
       }
 
-      var capOps = typeof maxOps === 'number' && maxOps > 0 ? maxOps : 60000;
+      var capOps = typeof maxOps === 'number' && maxOps > 0 ? maxOps : 80000;
       var parsedByTx = {};
 
       function parseL1HistoryBatch(hist) {
@@ -2354,7 +2355,8 @@
 
           var parsedJson = null;
           try {
-            parsedJson = JSON.parse(body.json || 'null');
+            parsedJson = typeof body.json === 'string' ? JSON.parse(body.json) : body.json;
+            if (typeof parsedJson === 'string') parsedJson = JSON.parse(parsedJson);
           } catch (e) {
             continue;
           }
@@ -2580,7 +2582,6 @@
         groups[groupKey].push({ row: r, order: i, baseTx: baseTx, blockNum: blockNum });
       }
 
-      // Also link any SWAP.HIVE transferFromContract/transferToContract rows within 10s of a target swap
       var keys = Object.keys(groups);
       for (var g = 0; g < keys.length; g++) {
         var entries = groups[keys[g]];
@@ -2650,7 +2651,6 @@
           }
         }
 
-        // If targetOutQty > 0 in this group and hiveInQty is still 0, check nearby timestamped SWAP.HIVE legs
         if (hiveInQty <= 0 && targetOutQty > 0 && groupTsMs > 0 && swapRowsForTimeMerge.length > 0) {
           for (var tm = 0; tm < swapRowsForTimeMerge.length; tm++) {
             var trRow = swapRowsForTimeMerge[tm].row;
@@ -2924,7 +2924,7 @@
         var op = String(r.operation || r.action || 'event').toLowerCase();
         var memo = String(r.memo || '');
         var fromAcct = stripLeadingAt(r.from || r.sender || r.seller || r.account || '');
-        var toAcct = stripLeadingAt(r.to || r.receiver || r.buyer || '');
+        var toAcct = stripLeadingAt(r.to || r.receiver || r.buyer || r.contract || '');
         var rawTxId = String(r.transactionId || r.txId || r.trx_id || '').trim().toLowerCase();
         var baseTxId = normalizeTxHash(rawTxId);
         var blockNum = String(r.blockNumber || r.block_num || '').trim();
@@ -2937,7 +2937,7 @@
           : null;
 
         var direction = isUnstakeTransition ? 'unstake' : inferRowDirection(r, acct);
-        if (direction === 'neutral' && chainInfo) {
+        if (direction === 'neutral' && chainInfo && !isOrderEscrowOrCancelRow(op, fromAcct, toAcct, memo)) {
           direction = chainInfo.kind === 'sell_to_hive' ? 'outflow' : 'inflow';
         }
 
@@ -3003,7 +3003,7 @@
         var counterParty = direction === 'outflow' ? (toAcct || (chainMatchesDir && chainInfo && chainInfo.pathLabel) || 'marketpools') : (fromAcct || toAcct || '—');
 
         var derivedPrice = deriveRecordHivePrice(r, qty, 0);
-        var historicalPrice = getHistoricalTradePriceAt(tsMs, refPrice, thList);
+        var historicalPrice = getHistoricalTradePriceAt(tsMs, null, thList);
 
         var hiveValue = 0;
         var unitCostHive = 0;
@@ -3043,10 +3043,6 @@
             hiveValue = qty * historicalPrice;
             unitCostHive = historicalPrice;
             hasKnownCost = true;
-          } else if (refPrice > 0) {
-            hiveValue = qty * refPrice;
-            unitCostHive = refPrice;
-            hasKnownCost = true;
           }
         } else if (direction === 'outflow') {
           if (!isSaleOrOutgoingSwap || isLpDepositOrWithdraw) {
@@ -3068,10 +3064,6 @@
           } else if (isFinite(historicalPrice) && historicalPrice > 0) {
             hiveValue = qty * historicalPrice;
             unitCostHive = historicalPrice;
-            hasKnownCost = true;
-          } else if (refPrice > 0) {
-            hiveValue = qty * refPrice;
-            unitCostHive = refPrice;
             hasKnownCost = true;
           }
         }
@@ -3182,8 +3174,6 @@
               saleHive = Number(r.hiveValue);
             } else if (Number(r.unitCostHive) > 0) {
               saleHive = qty * Number(r.unitCostHive);
-            } else if (price > 0) {
-              saleHive = qty * price;
             }
             realizedProceedsHive += saleHive;
           }
@@ -3252,7 +3242,7 @@
 
       return Promise.all([
         fetchAllAccountTokenBalances(acct).catch(function () { return []; }),
-        fetchAllAccountHistoryUnfiltered(acct, 250).catch(function () { return { records: [] }; }),
+        fetchAllAccountHistoryUnfiltered(acct, 400).catch(function () { return { records: [] }; }),
         fetchHiveUsdPrice().catch(function () { return state.market.hiveUsd || 0.035; }),
         fetchHiveL1MultiHopSwaps(acct).catch(function () { return {}; })
       ]).then(function (res) {
@@ -3284,7 +3274,7 @@
             var bInfo = balMap[sym] || { liquid: 0, stake: 0, pendingUnstake: 0 };
 
             return Promise.all([
-              fetchPaginatedAccountHistory(acct, sym, 200, 0).catch(function () { return { records: [] }; }),
+              fetchPaginatedAccountHistory(acct, sym, 400, 0).catch(function () { return { records: [] }; }),
               fetchMarketPrices(sym).catch(function () { return { lastPrice: sym === 'SWAP.HIVE' ? 1 : 0 }; })
             ]).then(function (extraRes) {
               var symHistObj = extraRes[0] || {};
@@ -3538,7 +3528,7 @@
       var thList = Array.isArray(tradeHistoryOverride) ? tradeHistoryOverride : state.tradeHistory;
       var base = typeof fallbackPrice === 'number' && isFinite(fallbackPrice) && fallbackPrice > 0
         ? fallbackPrice
-        : (state.market.lastPrice || state.market.highestBid || state.market.lowestAsk || 0);
+        : 0;
       if (thList && thList.length > 0 && tsMs > 0) {
         var matchedAtOrBefore = null;
         var nearestTrade = null;
@@ -3550,7 +3540,7 @@
           }
           if (tr.tsMs) {
             var diff = Math.abs(tr.tsMs - tsMs);
-            if (diff < nearestDiff) {
+            if (diff < nearestDiff && diff <= 3 * 86400000) {
               nearestDiff = diff;
               nearestTrade = tr.price;
             }
@@ -3600,13 +3590,11 @@
 
     function fetchHistoryFromSingleBase(baseUrl, account, symbol, maxPages, stopBeforeMs) {
       var rowsOut = [];
-      var pagesCap = (typeof maxPages === 'number' && isFinite(maxPages) && maxPages > 0) ? maxPages : Infinity;
-      var batchSize = 5;
+      var pagesCap = (typeof maxPages === 'number' && isFinite(maxPages) && maxPages > 0) ? maxPages : 400;
       var pageIndex = 0;
-      var done = false;
       var anySuccess = false;
 
-      function fetchSingleOffset(pIdx) {
+      function fetchPageWithRetry(pIdx, attempt) {
         var offset = pIdx * HISTORY_PAGE_SIZE;
         var url = baseUrl +
           '?account=' + encodeURIComponent(account) +
@@ -3618,53 +3606,43 @@
           .then(function (res) {
             if (!res.ok) throw new Error('HTTP ' + res.status);
             return res.json();
+          })
+          .catch(function (err) {
+            if (attempt < 2) {
+              return new Promise(function (resolve) { setTimeout(resolve, 450 * (attempt + 1)); })
+                .then(function () { return fetchPageWithRetry(pIdx, attempt + 1); });
+            }
+            throw err;
           });
       }
 
-      function nextWave() {
-        if (done || pageIndex >= pagesCap) {
+      function nextPage() {
+        if (pageIndex >= pagesCap) {
           return Promise.resolve({ records: rowsOut, failed: !anySuccess && rowsOut.length === 0 });
         }
-
-        var waveIndices = [];
-        for (var b = 0; b < batchSize && pageIndex < pagesCap; b++) {
-          waveIndices.push(pageIndex++);
-        }
-
-        return Promise.all(waveIndices.map(function (idx) {
-          return fetchSingleOffset(idx).then(
-            function (rows) { return { ok: true, idx: idx, rows: Array.isArray(rows) ? rows : [] }; },
-            function () { return { ok: false, idx: idx, rows: [] }; }
-          );
-        })).then(function (waveRes) {
-          waveRes.sort(function (a, b) { return a.idx - b.idx; });
-          for (var i = 0; i < waveRes.length; i++) {
-            var item = waveRes[i];
-            if (item.ok) {
-              anySuccess = true;
-              for (var j = 0; j < item.rows.length; j++) {
-                rowsOut.push(item.rows[j]);
-              }
-              if (item.rows.length < HISTORY_PAGE_SIZE) {
-                done = true;
-                break;
-              }
-            } else {
-              done = true;
-              break;
-            }
+        var currentIdx = pageIndex++;
+        return fetchPageWithRetry(currentIdx, 0).then(function (rows) {
+          var list = Array.isArray(rows) ? rows : [];
+          anySuccess = true;
+          for (var j = 0; j < list.length; j++) {
+            rowsOut.push(list[j]);
           }
-          return nextWave();
+          if (list.length < HISTORY_PAGE_SIZE) {
+            return { records: rowsOut, failed: false };
+          }
+          return nextPage();
+        }).catch(function () {
+          return { records: rowsOut, failed: !anySuccess && rowsOut.length === 0 };
         });
       }
 
-      return nextWave();
+      return nextPage();
     }
 
     function fetchPaginatedAccountHistory(account, symbol, maxPages, stopBeforeMs) {
       var acctClean = stripLeadingAt(account);
       var symClean = String(symbol || '').trim().toUpperCase();
-      var cap = (typeof maxPages === 'number' && isFinite(maxPages) && maxPages > 0) ? maxPages : Infinity;
+      var cap = (typeof maxPages === 'number' && isFinite(maxPages) && maxPages > 0) ? maxPages : 400;
       var cutoff = typeof stopBeforeMs === 'number' && stopBeforeMs > 0 ? stopBeforeMs : 0;
       var cacheKey = acctClean + '|' + symClean + '|' + (isFinite(cap) ? cap : 'all') + '|' + cutoff;
       if (historyCache.has(cacheKey)) {
@@ -3690,14 +3668,14 @@
     }
 
     function fetchAllAccountHistoryUnfiltered(account, maxPages) {
-      return fetchPaginatedAccountHistory(account, '', maxPages || 250, 0);
+      return fetchPaginatedAccountHistory(account, '', maxPages || 400, 0);
     }
 
     function inferSwapHiveLegDirection(r, account) {
       var op = String((r && (r.operation || r.action)) || '').toLowerCase();
       var memo = String((r && r.memo) || '');
       var fromAcct = stripLeadingAt((r && (r.from || r.sender || r.seller || r.account)) || '');
-      var toAcct = stripLeadingAt((r && (r.to || r.receiver || r.buyer)) || '');
+      var toAcct = stripLeadingAt((r && (r.to || r.receiver || r.buyer || r.contract)) || '');
       var acct = stripLeadingAt(account);
 
       if (op.indexOf('cancel') !== -1 || op.indexOf('expire') !== -1 || memo.toLowerCase().indexOf('cancel') !== -1) {
@@ -3766,7 +3744,7 @@
         var op = String(sr.operation || sr.action || '').toLowerCase();
         var memo = String(sr.memo || '');
         var fromAcct = stripLeadingAt(sr.from || sr.sender || sr.seller || sr.account || '');
-        var toAcct = stripLeadingAt(sr.to || sr.receiver || sr.buyer || '');
+        var toAcct = stripLeadingAt(sr.to || sr.receiver || sr.buyer || sr.contract || '');
         if (isOrderEscrowOrCancelRow(op, fromAcct, toAcct, memo)) continue;
         if (isPoolLiquidityDepositOrWithdraw(op, memo)) continue;
         var sDir = acct ? inferRowDirection(sr, acct) : 'neutral';
@@ -3830,8 +3808,8 @@
       var refPrice = fallbackPrice || state.market.lastPrice || state.market.highestBid || state.market.lowestAsk || 0;
 
       return Promise.all([
-        fetchPaginatedAccountHistory(account, symbol, 200, 0).catch(function () { return { records: [] }; }),
-        fetchAllAccountHistoryUnfiltered(account, 250).catch(function () { return { records: [] }; }),
+        fetchPaginatedAccountHistory(account, symbol, 400, 0).catch(function () { return { records: [] }; }),
+        fetchAllAccountHistoryUnfiltered(account, 400).catch(function () { return { records: [] }; }),
         fetchHiveL1MultiHopSwaps(account).catch(function () { return {}; })
       ]).then(function (combined) {
         var symHistObj = combined[0] || {};
@@ -3848,7 +3826,7 @@
 
         var extraSwapHiveTask = (symbol === 'SWAP.HIVE' || swapHiveRows.length > 0)
           ? Promise.resolve(swapHiveRows)
-          : fetchPaginatedAccountHistory(account, 'SWAP.HIVE', 250, 0)
+          : fetchPaginatedAccountHistory(account, 'SWAP.HIVE', 400, 0)
               .then(function (r) { return Array.isArray(r && r.records) ? r.records : []; })
               .catch(function () { return []; });
 
