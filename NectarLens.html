@@ -2194,8 +2194,6 @@
       ) {
         return false;
       }
-      // Only treat an inflow as a swap-in if SWAP.HIVE actually went out in the same tx,
-      // OR the operation itself is explicitly swapTokens (e.g. swapping another token into this token).
       if (hasPairedSwapVal || lowOp.indexOf('swaptokens') !== -1) {
         return true;
       }
@@ -2208,19 +2206,15 @@
       if (isPoolLiquidityDepositOrWithdraw(op, memo)) return false;
       var lowOp = String(op || '').toLowerCase();
 
-      // 1. Explicit market buy always counts as a purchase
       if (lowOp.indexOf('market_buy') !== -1 || lowOp === 'buy' || lowOp.indexOf('buy') !== -1) {
         return true;
       }
-      // 2. Paired SWAP.HIVE outflow in the same tx or explicit SWAP.HIVE cost counts as a purchase/swap-in
       if (hasPairedSwapVal || hasExplicitHiveVal) {
         return true;
       }
-      // 3. Explicit swapTokens inflow (swapped another token into this token)
       if (lowOp.indexOf('swaptokens') !== -1) {
         return true;
       }
-      // 4. Pool transfers from marketpools/pools WITHOUT a paired SWAP.HIVE outflow or swapTokens are 0-cost LP distributions
       if (isLiquidityPoolAccount(fromAcct) || lowOp.indexOf('marketpools') !== -1) {
         return false;
       }
@@ -2265,12 +2259,10 @@
       var lowMemo = String(memo || '').toLowerCase();
       var f = stripLeadingAt(fromAcct);
 
-      // If it's an explicit swapTokens operation, it's a swap, not a distribution
       if (lowOp.indexOf('swaptokens') !== -1) {
         return false;
       }
 
-      // Any other inflow from marketpools or a liquidity pool without a paired SWAP.HIVE outflow is a pool distribution/reward (0 cost)
       if (isLiquidityPoolAccount(f) || lowOp.indexOf('marketpools') !== -1) {
         return true;
       }
@@ -3126,9 +3118,6 @@
       if (op.indexOf('cancel') !== -1 || op.indexOf('expire') !== -1 || memo.toLowerCase().indexOf('cancel') !== -1) {
         return 'ignore';
       }
-      // On SWAP.HIVE:
-      // - market_buy / transferToContract (to market or marketpools) / from===account => SWAP.HIVE left wallet (outflow -> user spent HIVE)
-      // - market_sell / transferFromContract (from market or marketpools) / to===account => SWAP.HIVE entered wallet (inflow -> user received HIVE)
       if (fromAcct === acct && toAcct !== acct) return 'outflow';
       if (toAcct === acct && fromAcct !== acct) return 'inflow';
       if (op.indexOf('market_buy') !== -1 || op.indexOf('transfertocontract') !== -1) return 'outflow';
@@ -3192,13 +3181,12 @@
         var fromAcct = stripLeadingAt(sr.from || sr.sender || sr.seller || sr.account || '');
         var toAcct = stripLeadingAt(sr.to || sr.receiver || sr.buyer || '');
         if (isOrderEscrowOrCancelRow(op, fromAcct, toAcct, memo)) continue;
+        if (isPoolLiquidityDepositOrWithdraw(op, memo)) continue;
         var sDir = acct ? inferRowDirection(sr, acct) : 'neutral';
         if (sDir === 'stake' || sDir === 'unstake') continue;
 
         var sQty = extractQty(sr);
         if (sQty <= 0) continue;
-        // If token came IN (sDir === 'inflow'), look for SWAP.HIVE going OUT ('outflow')
-        // If token went OUT (sDir === 'outflow'), look for SWAP.HIVE coming IN ('inflow')
         var expectedHiveDir = sDir === 'outflow' ? 'inflow' : (sDir === 'inflow' ? 'outflow' : 'any');
         var sTs = parseRowTimestampMs(sr);
         var sTx = String(sr.transactionId || sr.txId || sr.trx_id || '').trim();
@@ -3206,6 +3194,7 @@
         var sBlock = String(sr.blockNumber || sr.block_num || '').trim();
         var matchedLeg = null;
 
+        // 1. Exact transactionId / baseTxId match
         var txCandidates = [];
         if (sTx && byTx[sTx]) txCandidates = txCandidates.concat(byTx[sTx]);
         if (sBaseTx && sBaseTx !== sTx && byTx[sBaseTx]) txCandidates = txCandidates.concat(byTx[sBaseTx]);
@@ -3227,30 +3216,17 @@
           }
         }
 
-        if (!matchedLeg && sBlock && byBlock[sBlock]) {
+        // 2. Same blockNumber + within 5000ms for market/swap operations
+        if (!matchedLeg && sBlock && byBlock[sBlock] && (op.indexOf('buy') !== -1 || op.indexOf('sell') !== -1 || op.indexOf('swap') !== -1 || op.indexOf('marketpools') !== -1)) {
           var bestScore = Infinity;
           for (var bIdx = 0; bIdx < byBlock[sBlock].length; bIdx++) {
             var cBlk = byBlock[sBlock][bIdx];
             if (cBlk.used) continue;
             if (!(expectedHiveDir === 'any' || cBlk.dir === expectedHiveDir || cBlk.dir === 'neutral')) continue;
             var bDiff = Math.abs((cBlk.tsMs || 0) - (sTs || 0));
-            if (bDiff <= 30000 && bDiff < bestScore) {
+            if (bDiff <= 5000 && bDiff < bestScore) {
               bestScore = bDiff;
               matchedLeg = cBlk;
-            }
-          }
-        }
-
-        if (!matchedLeg && sTs > 0 && (op.indexOf('buy') !== -1 || op.indexOf('sell') !== -1 || op.indexOf('swap') !== -1 || isLiquidityPoolAccount(fromAcct) || isLiquidityPoolAccount(toAcct))) {
-          var bestTimeDiff = Infinity;
-          for (var hIdx = 0; hIdx < hiveLegs.length; hIdx++) {
-            var cLeg = hiveLegs[hIdx];
-            if (cLeg.used || !cLeg.tsMs) continue;
-            if (expectedHiveDir !== 'any' && cLeg.dir !== 'neutral' && cLeg.dir !== expectedHiveDir) continue;
-            var dt = Math.abs(cLeg.tsMs - sTs);
-            if (dt <= 8000 && dt < bestTimeDiff) {
-              bestTimeDiff = dt;
-              matchedLeg = cLeg;
             }
           }
         }
