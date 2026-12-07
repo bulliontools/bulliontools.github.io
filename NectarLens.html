@@ -2536,8 +2536,8 @@
 
     /**
      * Resolves multi-hop pool swaps (e.g., TRIBE -> CENT -> LBI -> SWAP.HIVE,
-     * SWAP.HIVE -> ... -> TRIBE, or TRIBE -> ... -> SWAP.HBD) by linking
-     * all L2 sub-transactions sharing a base tx hash/block and L1 `marketpools.swapTokens` routes.
+     * SWAP.HIVE -> ... -> TRIBE, or TRIBE -> ... -> SWAP.HBD) across `-0`, `-1`, `-2`
+     * sub-transactions sharing a base tx hash, block, or close timestamp.
      */
     function buildMultiHopSwapChainMap(allAccountRows, targetSymbol, account, l1SwapsByTx) {
       var sym = String(targetSymbol || '').trim().toUpperCase();
@@ -2547,18 +2547,40 @@
 
       var rows = Array.isArray(allAccountRows) ? allAccountRows : [];
       var groups = {};
+      var swapRowsForTimeMerge = [];
 
       for (var i = 0; i < rows.length; i++) {
         var r = rows[i];
         if (!r) continue;
-        var baseTx = normalizeTxHash(r.transactionId || r.txId || r.trx_id || '');
-        var blockNum = String(r.blockNumber || r.block_num || '').trim();
-        var groupKey = baseTx ? ('tx:' + baseTx) : (blockNum ? ('blk:' + blockNum) : '');
+        var baseTx = normalizeTxHash(r.transactionId || r.txId || r.trx_id || r.executedTransactionId || r.refTxId || '');
+        var blockNum = String(r.blockNumber || r.block_num || r.refHiveBlockNumber || r.hiveBlockNumber || '').trim();
+        var op = String(r.operation || r.action || r.contractAction || '').toLowerCase();
+        var memo = String(r.memo || '');
+        var isSwapLikeRow = (
+          isExplicitSwapOp(op, memo) ||
+          isLiquidityPoolAccount(r.from) ||
+          isLiquidityPoolAccount(r.to) ||
+          op.indexOf('transfertocontract') !== -1 ||
+          op.indexOf('transferfromcontract') !== -1
+        );
+
+        var groupKey = '';
+        if (baseTx) {
+          groupKey = 'tx:' + baseTx;
+        } else if (blockNum) {
+          groupKey = 'blk:' + blockNum;
+        } else if (isSwapLikeRow) {
+          var tsMs = parseRowTimestampMs(r);
+          var bucket = tsMs > 0 ? Math.floor(tsMs / 10000) : 0;
+          groupKey = 'ts:' + bucket;
+          swapRowsForTimeMerge.push({ row: r, order: i, tsMs: tsMs });
+        }
         if (!groupKey) continue;
         if (!groups[groupKey]) groups[groupKey] = [];
         groups[groupKey].push({ row: r, order: i, baseTx: baseTx, blockNum: blockNum });
       }
 
+      // Also link any SWAP.HIVE transferFromContract/transferToContract rows within 10s of a target swap
       var keys = Object.keys(groups);
       for (var g = 0; g < keys.length; g++) {
         var entries = groups[keys[g]];
@@ -2580,17 +2602,20 @@
         var orderedHopSyms = [];
         var groupBaseTx = '';
         var groupBlockNum = '';
+        var groupTsMs = 0;
 
         for (var j = 0; j < entries.length; j++) {
           var r = entries[j].row;
           if (!groupBaseTx && entries[j].baseTx) groupBaseTx = entries[j].baseTx;
           if (!groupBlockNum && entries[j].blockNum) groupBlockNum = entries[j].blockNum;
+          var rTs = parseRowTimestampMs(r);
+          if (!groupTsMs && rTs > 0) groupTsMs = rTs;
 
           var rSym = String(r.symbol || '').toUpperCase().trim();
           var qty = extractQty(r);
           if (qty <= 0) continue;
 
-          var op = String(r.operation || r.action || '').toLowerCase();
+          var op = String(r.operation || r.action || r.contractAction || '').toLowerCase();
           var memo = String(r.memo || '');
           if (isOrderEscrowOrCancelRow(op, r.from, r.to, memo) || isPoolLiquidityDepositOrWithdraw(op, memo)) {
             continue;
@@ -2625,6 +2650,22 @@
           }
         }
 
+        // If targetOutQty > 0 in this group and hiveInQty is still 0, check nearby timestamped SWAP.HIVE legs
+        if (hiveInQty <= 0 && targetOutQty > 0 && groupTsMs > 0 && swapRowsForTimeMerge.length > 0) {
+          for (var tm = 0; tm < swapRowsForTimeMerge.length; tm++) {
+            var trRow = swapRowsForTimeMerge[tm].row;
+            var trTs = swapRowsForTimeMerge[tm].tsMs;
+            if (!trTs || Math.abs(trTs - groupTsMs) > 10000) continue;
+            if (String(trRow.symbol || '').toUpperCase().trim() === 'SWAP.HIVE') {
+              var trQty = extractQty(trRow);
+              if (trQty > 0 && inferSwapHiveLegDirection(trRow, acct) === 'inflow') {
+                hiveInQty += trQty;
+                hasSwapSignal = true;
+              }
+            }
+          }
+        }
+
         var l1Info = (l1SwapsByTx && groupBaseTx && l1SwapsByTx[groupBaseTx]) ||
                      (l1SwapsByTx && groupBlockNum && l1SwapsByTx['blk:' + groupBlockNum]) ||
                      null;
@@ -2648,7 +2689,6 @@
           }
         }
 
-        // Value intermediate/final non-SWAP.HIVE swap output in SWAP.HIVE when needed
         if (hiveInQty <= 0 && targetOutQty > 0) {
           var inSyms = Object.keys(otherInBySym);
           for (var oi = 0; oi < inSyms.length; oi++) {
@@ -2711,7 +2751,6 @@
         }
       }
 
-      // Attach L1 multi-hop swaps even if L2 history didn't include the tx yet
       if (l1SwapsByTx) {
         var l1Keys = Object.keys(l1SwapsByTx);
         for (var m = 0; m < l1Keys.length; m++) {
