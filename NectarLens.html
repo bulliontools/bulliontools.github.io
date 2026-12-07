@@ -2414,13 +2414,13 @@
             hiveValue = 0;
             unitCostHive = 0;
             hasKnownCost = false;
-          } else if (hasExplicitHiveVal) {
-            hiveValue = effectiveExplicitHive;
-            unitCostHive = qty > 0 ? (effectiveExplicitHive / qty) : 0;
-            hasKnownCost = unitCostHive > 0;
           } else if (hasPairedSwapVal) {
             hiveValue = pairedSwapHive;
             unitCostHive = qty > 0 ? (pairedSwapHive / qty) : 0;
+            hasKnownCost = unitCostHive > 0;
+          } else if (hasExplicitHiveVal) {
+            hiveValue = effectiveExplicitHive;
+            unitCostHive = qty > 0 ? (effectiveExplicitHive / qty) : 0;
             hasKnownCost = unitCostHive > 0;
           } else if (isFinite(derivedPrice) && derivedPrice > 0) {
             hiveValue = qty * derivedPrice;
@@ -2524,7 +2524,7 @@
           }
         } else if (r.direction === 'outflow') {
           outflowQty += qty;
-          if (r.isSaleOrOutgoingSwap || r.isSwap) {
+          if (r.isSaleOrOutgoingSwap || r.isSwap || Number(r.hiveValue) > 0) {
             soldOrSwappedOutQty += qty;
             var saleHive = 0;
             if (Number(r.hiveValue) > 0) {
@@ -2609,7 +2609,7 @@
 
       return Promise.all([
         fetchAllAccountTokenBalances(acct).catch(function () { return []; }),
-        fetchPaginatedAccountHistory(acct, 'SWAP.HIVE', 30, 0).catch(function () { return { records: [] }; }),
+        fetchPaginatedAccountHistory(acct, 'SWAP.HIVE', 60, 0).catch(function () { return { records: [] }; }),
         fetchHiveUsdPrice().catch(function () { return state.market.hiveUsd || 0.035; })
       ]).then(function (res) {
         var allBals = Array.isArray(res[0]) ? res[0] : [];
@@ -2634,10 +2634,10 @@
           var bInfo = balMap[sym] || { liquid: 0, stake: 0, pendingUnstake: 0 };
 
           return Promise.all([
-            fetchPaginatedAccountHistory(acct, sym, 60, 0).catch(function () { return { records: [] }; }),
+            fetchPaginatedAccountHistory(acct, sym, 100, 0).catch(function () { return { records: [] }; }),
             fetchMarketPrices(sym).catch(function () { return { lastPrice: sym === 'SWAP.HIVE' ? 1 : 0 }; }),
             sym === 'EDSI'
-              ? fetchPaginatedAccountHistory(acct, 'EDS', 60, 0).catch(function () { return { records: [] }; })
+              ? fetchPaginatedAccountHistory(acct, 'EDS', 100, 0).catch(function () { return { records: [] }; })
               : Promise.resolve({ records: [] })
           ]).then(function (extraRes) {
             var symHistObj = extraRes[0] || {};
@@ -3046,7 +3046,6 @@
     }
 
     function buildSwapHiveLegMap(symbolRows, swapHiveRows, symbol, account, refPrice, tradeHistoryOverride) {
-      var thList = Array.isArray(tradeHistoryOverride) ? tradeHistoryOverride : state.tradeHistory;
       var swapMap = {};
       if (!Array.isArray(symbolRows) || !Array.isArray(swapHiveRows) || symbol === 'SWAP.HIVE') return swapMap;
       var acct = stripLeadingAt(account);
@@ -3099,13 +3098,10 @@
         var toAcct = stripLeadingAt(sr.to || sr.receiver || sr.buyer || '');
         if (isOrderEscrowOrCancelRow(op, fromAcct, toAcct, memo)) continue;
         var sDir = acct ? inferRowDirection(sr, acct) : 'neutral';
-        var isSwapOrMarket = isPoolSwapContext(op, fromAcct, toAcct, memo, sDir) ||
-          op.indexOf('buy') !== -1 ||
-          op.indexOf('sell') !== -1 ||
-          op.indexOf('transfer') !== -1;
-        if (!isSwapOrMarket) continue;
+        if (sDir === 'stake' || sDir === 'unstake') continue;
 
         var sQty = extractQty(sr);
+        if (sQty <= 0) continue;
         var expectedHiveDir = sDir === 'outflow' ? 'inflow' : (sDir === 'inflow' ? 'outflow' : 'any');
         var sTs = parseRowTimestampMs(sr);
         var sTx = String(sr.transactionId || sr.txId || sr.trx_id || '').trim();
@@ -3113,25 +3109,13 @@
         var sBlock = String(sr.blockNumber || sr.block_num || '').trim();
         var matchedLeg = null;
 
-        var rowRefPrice = getHistoricalTradePriceAt(sTs, refPrice, thList) || refPrice || 0;
-        function isReasonableLeg(legObj) {
-          if (!legObj || !sQty || sQty <= 0 || !(legObj.qty > 0)) return false;
-          if (rowRefPrice > 0) {
-            var impliedUnit = legObj.qty / sQty;
-            if (impliedUnit < rowRefPrice * 0.02 || impliedUnit > rowRefPrice * 50) {
-              return false;
-            }
-          }
-          return true;
-        }
-
         var txCandidates = [];
         if (sTx && byTx[sTx]) txCandidates = txCandidates.concat(byTx[sTx]);
         if (sBaseTx && sBaseTx !== sTx && byTx[sBaseTx]) txCandidates = txCandidates.concat(byTx[sBaseTx]);
 
         for (var tIdx = 0; tIdx < txCandidates.length; tIdx++) {
           var cTx = txCandidates[tIdx];
-          if (!cTx.used && (expectedHiveDir === 'any' || cTx.dir === expectedHiveDir || cTx.dir === 'neutral') && isReasonableLeg(cTx)) {
+          if (!cTx.used && (expectedHiveDir === 'any' || cTx.dir === expectedHiveDir || cTx.dir === 'neutral')) {
             matchedLeg = cTx;
             break;
           }
@@ -3141,10 +3125,10 @@
           var bestScore = Infinity;
           for (var bIdx = 0; bIdx < byBlock[sBlock].length; bIdx++) {
             var cBlk = byBlock[sBlock][bIdx];
-            if (cBlk.used || !isReasonableLeg(cBlk)) continue;
+            if (cBlk.used) continue;
             if (!(expectedHiveDir === 'any' || cBlk.dir === expectedHiveDir || cBlk.dir === 'neutral')) continue;
             var bDiff = Math.abs((cBlk.tsMs || 0) - (sTs || 0));
-            if (bDiff <= 30000 && bDiff < bestScore) {
+            if (bDiff <= 120000 && bDiff < bestScore) {
               bestScore = bDiff;
               matchedLeg = cBlk;
             }
