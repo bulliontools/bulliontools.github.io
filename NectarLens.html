@@ -943,6 +943,7 @@
     var historyCache = new Map();
     var marketDataCache = new Map();
     var l1SwapCache = new Map();
+    var l1TransferCache = new Map();
     var tokenPriceCache = new Map();
 
     var state = {
@@ -2465,6 +2466,164 @@
       return fetchPageAtStart(-1, 0, 0);
     }
 
+    
+    /**
+     * Fetches Layer-1 `transfer` operations for `account` (outgoing HIVE transfers
+     * used to buy/swap/tip tokens, and incoming HIVE transfers) so token purchases
+     * paid with Layer-1 HIVE are accurately costed.
+     */
+    function fetchHiveL1Transfers(account, maxOps) {
+      var acct = stripLeadingAt(account);
+      if (!acct) return Promise.resolve({ outgoingHive: [], incomingHive: [] });
+      if (l1TransferCache.has(acct)) {
+        return Promise.resolve(l1TransferCache.get(acct));
+      }
+
+      var capOps = typeof maxOps === 'number' && maxOps > 0 ? maxOps : 80000;
+      var outgoingHive = [];
+      var incomingHive = [];
+      var seenTx = {};
+
+      function parseTransferBatch(hist) {
+        var minSeqSeen = Infinity;
+        for (var i = 0; i < hist.length; i++) {
+          var item = hist[i];
+          if (!Array.isArray(item) || item.length < 2) continue;
+          var seqNum = Number(item[0]);
+          if (isFinite(seqNum) && seqNum < minSeqSeen) minSeqSeen = seqNum;
+
+          var entry = item[1] || {};
+          var op = Array.isArray(entry.op) ? entry.op : [];
+          if (op[0] !== 'transfer') continue;
+          var body = op[1] || {};
+          var amtStr = String(body.amount || '').trim();
+          var parts = amtStr.split(/\s+/);
+          var numAmt = parseFloat(parts[0]) || 0;
+          var cur = String(parts[1] || '').toUpperCase();
+          if (numAmt <= 0 || cur !== 'HIVE') continue;
+
+          var fromAcct = stripLeadingAt(body.from || '');
+          var toAcct = stripLeadingAt(body.to || '');
+          var memo = String(body.memo || '');
+          var tsMs = parseRowTimestampMs({ timestamp: entry.timestamp });
+          var trxId = normalizeTxHash(entry.trx_id || '');
+          var key = (trxId || ('seq:' + seqNum)) + '|' + fromAcct + '|' + toAcct + '|' + numAmt.toFixed(3);
+          if (seenTx[key]) continue;
+          seenTx[key] = true;
+
+          var rec = {
+            tsMs: tsMs,
+            from: fromAcct,
+            to: toAcct,
+            amountHive: numAmt,
+            memo: memo,
+            trxId: trxId,
+            used: false
+          };
+
+          if (fromAcct === acct && toAcct !== acct) {
+            outgoingHive.push(rec);
+          } else if (toAcct === acct && fromAcct !== acct) {
+            incomingHive.push(rec);
+          }
+        }
+        return minSeqSeen;
+      }
+
+      function fetchPageAtStart(startIdx, fetchedCount, nodeIdx) {
+        if (fetchedCount >= capOps || nodeIdx >= HIVE_RPC_ENDPOINTS.length) {
+          outgoingHive.sort(function (a, b) { return a.tsMs - b.tsMs; });
+          incomingHive.sort(function (a, b) { return a.tsMs - b.tsMs; });
+          var out = { outgoingHive: outgoingHive, incomingHive: incomingHive };
+          l1TransferCache.set(acct, out);
+          return Promise.resolve(out);
+        }
+        var batchLimit = startIdx >= 0 ? Math.min(1000, startIdx + 1) : 1000;
+        if (batchLimit <= 0) {
+          outgoingHive.sort(function (a, b) { return a.tsMs - b.tsMs; });
+          incomingHive.sort(function (a, b) { return a.tsMs - b.tsMs; });
+          var out0 = { outgoingHive: outgoingHive, incomingHive: incomingHive };
+          l1TransferCache.set(acct, out0);
+          return Promise.resolve(out0);
+        }
+
+        var url = HIVE_RPC_ENDPOINTS[nodeIdx];
+        return fetchWithTimeout(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'condenser_api.get_account_history',
+            params: [acct, startIdx, batchLimit],
+            id: 78
+          })
+        }, REQUEST_TIMEOUT_MS).then(function (res) {
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          return res.json();
+        }).then(function (data) {
+          var hist = Array.isArray(data && data.result) ? data.result : [];
+          if (!hist.length) {
+            outgoingHive.sort(function (a, b) { return a.tsMs - b.tsMs; });
+            incomingHive.sort(function (a, b) { return a.tsMs - b.tsMs; });
+            var out1 = { outgoingHive: outgoingHive, incomingHive: incomingHive };
+            l1TransferCache.set(acct, out1);
+            return out1;
+          }
+          var minSeqSeen = parseTransferBatch(hist);
+          var nextFetched = fetchedCount + hist.length;
+          if (hist.length < batchLimit || !isFinite(minSeqSeen) || minSeqSeen <= 0) {
+            outgoingHive.sort(function (a, b) { return a.tsMs - b.tsMs; });
+            incomingHive.sort(function (a, b) { return a.tsMs - b.tsMs; });
+            var out2 = { outgoingHive: outgoingHive, incomingHive: incomingHive };
+            l1TransferCache.set(acct, out2);
+            return out2;
+          }
+          return fetchPageAtStart(minSeqSeen - 1, nextFetched, nodeIdx);
+        }).catch(function () {
+          return fetchPageAtStart(startIdx, fetchedCount, nodeIdx + 1);
+        });
+      }
+
+      return fetchPageAtStart(-1, 0, 0);
+    }
+
+    function matchLayer1HiveCostForInflow(l1TransfersObj, tsMs, fromAcct, memo, symbol) {
+      if (!l1TransfersObj || !Array.isArray(l1TransfersObj.outgoingHive) || !l1TransfersObj.outgoingHive.length) {
+        return 0;
+      }
+      var list = l1TransfersObj.outgoingHive;
+      var symLow = String(symbol || '').toLowerCase();
+      var fAcct = stripLeadingAt(fromAcct);
+      var mLow = String(memo || '').toLowerCase();
+      var bestIdx = -1;
+      var bestScore = Infinity;
+
+      for (var i = 0; i < list.length; i++) {
+        var tr = list[i];
+        if (!tr || tr.used || !(tr.amountHive > 0)) continue;
+        var timeDiff = (tsMs > 0 && tr.tsMs > 0) ? (tsMs - tr.tsMs) : 0;
+        // Outgoing L1 HIVE transfer typically happens shortly before (or within a few minutes of) token receipt
+        if (tsMs > 0 && tr.tsMs > 0 && (timeDiff < -120000 || timeDiff > 600000)) continue;
+
+        var absDiff = Math.abs(timeDiff);
+        var score = absDiff;
+        if (fAcct && tr.to === fAcct) score -= 300000;
+        if (symLow && tr.memo && tr.memo.toLowerCase().indexOf(symLow) !== -1) score -= 250000;
+        if (mLow && tr.memo && mLow.indexOf(tr.memo.toLowerCase().slice(0, 12)) !== -1) score -= 100000;
+
+        if (score < bestScore) {
+          bestScore = score;
+          bestIdx = i;
+        }
+      }
+
+      if (bestIdx >= 0) {
+        list[bestIdx].used = true;
+        return list[bestIdx].amountHive;
+      }
+      return 0;
+    }
+
     function getQuickTokenHivePrice(symbol) {
       var symUpper = String(symbol || '').trim().toUpperCase();
       if (!symUpper) return Promise.resolve(0);
@@ -2848,6 +3007,7 @@
       var acct = stripLeadingAt(kcUser || account);
       var isMarkedDividendToken = isDividendTokenMarked(acct, symbol);
       var l1SwapsByTx = options.l1SwapsByTx || {};
+      var l1Transfers = options.l1Transfers || null;
       var rows = [];
       var seenKeys = {};
 
@@ -3004,6 +3164,9 @@
 
         var derivedPrice = deriveRecordHivePrice(r, qty, 0);
         var historicalPrice = getHistoricalTradePriceAt(tsMs, null, thList);
+        var matchedL1HiveCost = (!isLpOrPoolRewardInflow && !isLpDepositOrWithdraw && direction === 'inflow' && !earnedReward && !hasPairedSwapVal && !hasExplicitHiveVal && !(isFinite(derivedPrice) && derivedPrice > 0))
+          ? matchLayer1HiveCostForInflow(l1Transfers, tsMs, fromAcct, memo, symbol)
+          : 0;
 
         var hiveValue = 0;
         var unitCostHive = 0;
@@ -3035,6 +3198,11 @@
             hiveValue = effectiveExplicitHive;
             unitCostHive = qty > 0 ? (effectiveExplicitHive / qty) : 0;
             hasKnownCost = unitCostHive > 0;
+          } else if (matchedL1HiveCost > 0) {
+            hiveValue = matchedL1HiveCost;
+            unitCostHive = qty > 0 ? (matchedL1HiveCost / qty) : 0;
+            hasKnownCost = unitCostHive > 0;
+            hasExplicitHiveVal = true;
           } else if (isFinite(derivedPrice) && derivedPrice > 0) {
             hiveValue = qty * derivedPrice;
             unitCostHive = derivedPrice;
@@ -3244,12 +3412,14 @@
         fetchAllAccountTokenBalances(acct).catch(function () { return []; }),
         fetchAllAccountHistoryUnfiltered(acct, 400).catch(function () { return { records: [] }; }),
         fetchHiveUsdPrice().catch(function () { return state.market.hiveUsd || 0.035; }),
-        fetchHiveL1MultiHopSwaps(acct).catch(function () { return {}; })
+        fetchHiveL1MultiHopSwaps(acct).catch(function () { return {}; }),
+        fetchHiveL1Transfers(acct).catch(function () { return { outgoingHive: [], incomingHive: [] }; })
       ]).then(function (res) {
         var allBals = Array.isArray(res[0]) ? res[0] : [];
         var allAccountRows = (res[1] && Array.isArray(res[1].records)) ? res[1].records : [];
         var hiveUsd = res[2] || state.market.hiveUsd || 0.035;
         var l1SwapsByTx = res[3] || {};
+        var l1Transfers = res[4] || { outgoingHive: [], incomingHive: [] };
         state.market.hiveUsd = hiveUsd;
 
         var swapHiveRows = allAccountRows.filter(function (ar) {
@@ -3293,7 +3463,7 @@
                 Date.now(),
                 price,
                 symTrades,
-                { allAccountRows: allAccountRows, l1SwapsByTx: l1SwapsByTx }
+                { allAccountRows: allAccountRows, l1SwapsByTx: l1SwapsByTx, l1Transfers: l1Transfers }
               );
               var allSymRows = (split.prior || []).concat(split.period || []);
               var summary = computeSummaryMetricsFromLedger(allSymRows, mkt, hiveUsd);
@@ -3810,13 +3980,15 @@
       return Promise.all([
         fetchPaginatedAccountHistory(account, symbol, 400, 0).catch(function () { return { records: [] }; }),
         fetchAllAccountHistoryUnfiltered(account, 400).catch(function () { return { records: [] }; }),
-        fetchHiveL1MultiHopSwaps(account).catch(function () { return {}; })
+        fetchHiveL1MultiHopSwaps(account).catch(function () { return {}; }),
+        fetchHiveL1Transfers(account).catch(function () { return { outgoingHive: [], incomingHive: [] }; })
       ]).then(function (combined) {
         var symHistObj = combined[0] || {};
         var directSymHist = Array.isArray(symHistObj.records) ? symHistObj.records : [];
         var allHistObj = combined[1] || {};
         var allAccountRows = Array.isArray(allHistObj.records) ? allHistObj.records : [];
         var l1SwapsByTx = combined[2] || {};
+        var l1Transfers = combined[3] || { outgoingHive: [], incomingHive: [] };
 
         var swapHiveRows = symbol === 'SWAP.HIVE'
           ? []
@@ -3844,7 +4016,7 @@
             endMs,
             refPrice,
             null,
-            { allAccountRows: allAccountRows, l1SwapsByTx: l1SwapsByTx }
+            { allAccountRows: allAccountRows, l1SwapsByTx: l1SwapsByTx, l1Transfers: l1Transfers }
           );
           state.priorLedger = split.prior;
           return split.period || [];
@@ -4221,6 +4393,7 @@
             setStatus('Success: ' + titleLabel + '. Refreshing balances...', false);
             historyCache.clear();
             l1SwapCache.clear();
+            l1TransferCache.clear();
             tokenPriceCache.clear();
             setTimeout(function () {
               runTokenAnalysis();
@@ -4250,6 +4423,7 @@
         accInput.addEventListener('change', function () {
           historyCache.clear();
           l1SwapCache.clear();
+            l1TransferCache.clear();
           tokenPriceCache.clear();
           state.availableTokens = [];
           state.selectedReportSymbols = {};
