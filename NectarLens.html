@@ -2122,37 +2122,28 @@
       return false;
     }
 
-    function isPoolOrSwapOperation(op, memo, fromAcct, toAcct) {
+    function isPoolLiquidityDepositOrWithdraw(op, memo) {
       var lowOp = String(op || '').toLowerCase();
       var lowMemo = String(memo || '').toLowerCase();
-      var f = stripLeadingAt(fromAcct);
-      var t = stripLeadingAt(toAcct);
-
-      if (
-        lowOp.indexOf('swap') !== -1 ||
-        lowOp.indexOf('marketpools') !== -1 ||
+      return (
+        lowOp.indexOf('addliquidity') !== -1 ||
         lowOp.indexOf('add_liquidity') !== -1 ||
-        lowOp.indexOf('remove_liquidity') !== -1
-      ) {
-        return true;
-      }
-      if (
-        lowMemo.indexOf('swap') !== -1 ||
-        lowMemo.indexOf('marketpools') !== -1 ||
-        lowMemo.indexOf('beeswap') !== -1 ||
-        lowMemo.indexOf('tribaldex') !== -1 ||
-        lowMemo.indexOf('diesel') !== -1 ||
-        lowMemo.indexOf('uswap') !== -1 ||
-        lowMemo.indexOf('dswap') !== -1 ||
-        lowMemo.indexOf('leodex') !== -1 ||
-        lowMemo.indexOf('liquidity') !== -1
-      ) {
-        return true;
-      }
-      if (isLiquidityPoolAccount(f) || isLiquidityPoolAccount(t)) {
-        return true;
-      }
-      return false;
+        lowOp.indexOf('removeliquidity') !== -1 ||
+        lowOp.indexOf('remove_liquidity') !== -1 ||
+        lowMemo.indexOf('add liquidity') !== -1 ||
+        lowMemo.indexOf('remove liquidity') !== -1
+      );
+    }
+
+    function isExplicitSwapOp(op, memo) {
+      if (isPoolLiquidityDepositOrWithdraw(op, memo)) return false;
+      var lowOp = String(op || '').toLowerCase();
+      var lowMemo = String(memo || '').toLowerCase();
+      return (
+        lowOp.indexOf('swaptokens') !== -1 ||
+        lowOp.indexOf('swap') !== -1 ||
+        lowMemo.indexOf('swap') !== -1
+      );
     }
 
     function inferRowDirection(r, account) {
@@ -2188,9 +2179,10 @@
       return 'neutral';
     }
 
-    function isIncomingSwapOp(op, isSwap, direction, fromAcct, toAcct, memo, hasPairedSwapVal) {
+    function isIncomingSwapOp(op, direction, fromAcct, toAcct, memo, hasPairedSwapVal) {
       if (direction !== 'inflow') return false;
       if (isOrderEscrowOrCancelRow(op, fromAcct, toAcct, memo)) return false;
+      if (isPoolLiquidityDepositOrWithdraw(op, memo)) return false;
       var lowOp = String(op || '').toLowerCase();
       var lowMemo = String(memo || '').toLowerCase();
       if (
@@ -2202,9 +2194,9 @@
       ) {
         return false;
       }
-      // Only treat a pool/DEX inflow as a swap-in if SWAP.HIVE actually left the account in that tx,
-      // or the operation/memo explicitly says swap (never assume a marketpools distribution is a swap-in).
-      if (hasPairedSwapVal || lowOp.indexOf('swap') !== -1 || lowMemo.indexOf('swap') !== -1) {
+      // Only treat an inflow as a swap-in if SWAP.HIVE actually went out in the same tx,
+      // OR the operation itself is explicitly swapTokens (e.g. swapping another token into this token).
+      if (hasPairedSwapVal || lowOp.indexOf('swaptokens') !== -1) {
         return true;
       }
       return false;
@@ -2213,17 +2205,22 @@
     function isDirectPurchaseOp(op, isSwap, direction, fromAcct, toAcct, memo, hasPairedSwapVal, hasExplicitHiveVal) {
       if (direction !== 'inflow') return false;
       if (isOrderEscrowOrCancelRow(op, fromAcct, toAcct, memo)) return false;
+      if (isPoolLiquidityDepositOrWithdraw(op, memo)) return false;
       var lowOp = String(op || '').toLowerCase();
 
-      // Explicit market buy always counts as a purchase
+      // 1. Explicit market buy always counts as a purchase
       if (lowOp.indexOf('market_buy') !== -1 || lowOp === 'buy' || lowOp.indexOf('buy') !== -1) {
         return true;
       }
-      // Paired SWAP.HIVE outflow in the same tx or explicit SWAP.HIVE cost counts as a purchase/swap-in
+      // 2. Paired SWAP.HIVE outflow in the same tx or explicit SWAP.HIVE cost counts as a purchase/swap-in
       if (hasPairedSwapVal || hasExplicitHiveVal) {
         return true;
       }
-      // Pool transfers from marketpools/pools WITHOUT a paired SWAP.HIVE outflow are 0-cost LP distributions
+      // 3. Explicit swapTokens inflow (swapped another token into this token)
+      if (lowOp.indexOf('swaptokens') !== -1) {
+        return true;
+      }
+      // 4. Pool transfers from marketpools/pools WITHOUT a paired SWAP.HIVE outflow or swapTokens are 0-cost LP distributions
       if (isLiquidityPoolAccount(fromAcct) || lowOp.indexOf('marketpools') !== -1) {
         return false;
       }
@@ -2262,12 +2259,18 @@
     function isLiquidityRewardOrPoolDistributionRow(op, fromAcct, toAcct, memo, direction, hasPairedSwapVal) {
       if (direction !== 'inflow') return false;
       if (hasPairedSwapVal) return false;
+      if (isPoolLiquidityDepositOrWithdraw(op, memo)) return false;
 
       var lowOp = String(op || '').toLowerCase();
       var lowMemo = String(memo || '').toLowerCase();
       var f = stripLeadingAt(fromAcct);
 
-      // Any inflow from marketpools or a liquidity pool without a paired SWAP.HIVE outflow is a pool distribution/reward (0 cost)
+      // If it's an explicit swapTokens operation, it's a swap, not a distribution
+      if (lowOp.indexOf('swaptokens') !== -1) {
+        return false;
+      }
+
+      // Any other inflow from marketpools or a liquidity pool without a paired SWAP.HIVE outflow is a pool distribution/reward (0 cost)
       if (isLiquidityPoolAccount(f) || lowOp.indexOf('marketpools') !== -1) {
         return true;
       }
@@ -2432,16 +2435,17 @@
         if (qty <= 0) continue;
 
         var isUnstakeTransition = op.indexOf('unstake') !== -1;
+        var isLpDepositOrWithdraw = isPoolLiquidityDepositOrWithdraw(op, memo);
         var txId = String(r.transactionId || r.txId || r.trx_id || r._id || '').trim();
         var baseTxId = txId.split('-')[0];
-        var pairedSwapHive = !isUnstakeTransition
+        var pairedSwapHive = (!isUnstakeTransition && !isLpDepositOrWithdraw)
           ? (swapHiveMap[txId] !== undefined ? swapHiveMap[txId] : swapHiveMap[baseTxId])
           : 0;
-        var hasPairedSwapVal = !isUnstakeTransition && typeof pairedSwapHive === 'number' && isFinite(pairedSwapHive) && pairedSwapHive > 0;
-        var isLpOrPoolRewardInflow = !isUnstakeTransition && isLiquidityRewardOrPoolDistributionRow(op, fromAcct, toAcct, memo, direction, hasPairedSwapVal);
-        var isSwap = !isUnstakeTransition && !isLpOrPoolRewardInflow && (direction === 'inflow'
-          ? isIncomingSwapOp(op, false, direction, fromAcct, toAcct, memo, hasPairedSwapVal)
-          : (hasPairedSwapVal || isPoolSwapContext(op, fromAcct, toAcct, memo, direction)));
+        var hasPairedSwapVal = !isUnstakeTransition && !isLpDepositOrWithdraw && typeof pairedSwapHive === 'number' && isFinite(pairedSwapHive) && pairedSwapHive > 0;
+        var isLpOrPoolRewardInflow = !isUnstakeTransition && !isLpDepositOrWithdraw && isLiquidityRewardOrPoolDistributionRow(op, fromAcct, toAcct, memo, direction, hasPairedSwapVal);
+        var isSwap = !isUnstakeTransition && !isLpDepositOrWithdraw && !isLpOrPoolRewardInflow && (direction === 'inflow'
+          ? isIncomingSwapOp(op, direction, fromAcct, toAcct, memo, hasPairedSwapVal)
+          : (hasPairedSwapVal || isExplicitSwapOp(op, memo)));
 
         var rowUniqueSuffix = getHistoryRowUniqueKey(r) || (String(r.transactionId || '').trim() + '|' + i);
         var dedupNormKey = direction + '|' + qty.toFixed(6) + '|' + Math.round((tsMs || 0) / 1000) + '|' + rowUniqueSuffix;
@@ -2450,7 +2454,7 @@
 
         var rawHiveVal = parseFloat(r.priceHive || r.totalHive || r.hive || r.volumeHive || r.quantityHive || r.amountHive || r.hiveAmount);
         var memoHiveVal = parseMemoHiveCost(memo, qty);
-        var hasExplicitHiveVal = !isLpOrPoolRewardInflow && ((isFinite(rawHiveVal) && rawHiveVal > 0 && (
+        var hasExplicitHiveVal = !isLpOrPoolRewardInflow && !isLpDepositOrWithdraw && ((isFinite(rawHiveVal) && rawHiveVal > 0 && (
           r.priceHive !== undefined ||
           r.totalHive !== undefined ||
           r.hive !== undefined ||
@@ -2459,22 +2463,22 @@
           r.amountHive !== undefined ||
           r.hiveAmount !== undefined
         )) || memoHiveVal > 0);
-        var effectiveExplicitHive = isLpOrPoolRewardInflow ? 0 : ((isFinite(rawHiveVal) && rawHiveVal > 0) ? rawHiveVal : memoHiveVal);
+        var effectiveExplicitHive = (isLpOrPoolRewardInflow || isLpDepositOrWithdraw) ? 0 : ((isFinite(rawHiveVal) && rawHiveVal > 0) ? rawHiveVal : memoHiveVal);
 
         var isAirdropInflow = !isUnstakeTransition && direction === 'inflow' && isAirdropRow(op, fromAcct, memo);
-        var isExplicitMarketBuy = !isLpOrPoolRewardInflow && (op.indexOf('market_buy') !== -1 || op === 'buy' || op.indexOf('buy') !== -1 || hasPairedSwapVal);
-        var isPurchase = !isUnstakeTransition && !isLpOrPoolRewardInflow && direction === 'inflow' && (
+        var isExplicitMarketBuy = !isLpOrPoolRewardInflow && !isLpDepositOrWithdraw && (op.indexOf('market_buy') !== -1 || op === 'buy' || op.indexOf('buy') !== -1 || hasPairedSwapVal || isSwap);
+        var isPurchase = !isUnstakeTransition && !isLpOrPoolRewardInflow && !isLpDepositOrWithdraw && direction === 'inflow' && (
           isDirectPurchaseOp(op, isSwap, direction, fromAcct, toAcct, memo, hasPairedSwapVal, hasExplicitHiveVal) ||
           (isAirdropInflow && edsAirdropBasis && edsAirdropBasis.totalCostHive > 0)
         );
-        var earnedReward = !isUnstakeTransition && direction === 'inflow' && (isLpOrPoolRewardInflow || !isPurchase || (isMarkedDividendToken && !isExplicitMarketBuy && !isAirdropInflow));
+        var earnedReward = !isUnstakeTransition && !isLpDepositOrWithdraw && direction === 'inflow' && (isLpOrPoolRewardInflow || !isPurchase || (isMarkedDividendToken && !isExplicitMarketBuy && !isAirdropInflow));
         if (earnedReward) {
           isPurchase = false;
           isSwap = false;
         }
 
-        var isCostEligibleInflow = !isUnstakeTransition && direction === 'inflow' && isPurchase;
-        var isSaleOrOutgoingSwap = !isUnstakeTransition && direction === 'outflow' && isRealizedSaleOrSwapOp(op, isSwap, direction, toAcct, memo, hasPairedSwapVal, hasExplicitHiveVal);
+        var isCostEligibleInflow = !isUnstakeTransition && !isLpDepositOrWithdraw && direction === 'inflow' && isPurchase;
+        var isSaleOrOutgoingSwap = !isUnstakeTransition && !isLpDepositOrWithdraw && direction === 'outflow' && isRealizedSaleOrSwapOp(op, isSwap, direction, toAcct, memo, hasPairedSwapVal, hasExplicitHiveVal);
         var counterParty = direction === 'outflow' ? (toAcct || '—') : (fromAcct || toAcct || '—');
 
         var derivedPrice = deriveRecordHivePrice(r, qty, 0);
@@ -2485,7 +2489,11 @@
         var hasKnownCost = false;
 
         if (direction === 'inflow') {
-          if (isAirdropInflow && edsAirdropBasis && edsAirdropBasis.totalCostHive > 0) {
+          if (isLpDepositOrWithdraw) {
+            hiveValue = 0;
+            unitCostHive = 0;
+            hasKnownCost = false;
+          } else if (isAirdropInflow && edsAirdropBasis && edsAirdropBasis.totalCostHive > 0) {
             var allocatedAirdropHive = totalAirdropQty > 0
               ? ((qty / totalAirdropQty) * edsAirdropBasis.totalCostHive)
               : (qty * edsAirdropBasis.avgUnitCostHive);
@@ -2520,7 +2528,7 @@
             hasKnownCost = true;
           }
         } else if (direction === 'outflow') {
-          if (!isSaleOrOutgoingSwap) {
+          if (!isSaleOrOutgoingSwap || isLpDepositOrWithdraw) {
             hiveValue = 0;
             unitCostHive = 0;
             hasKnownCost = false;
@@ -2547,13 +2555,15 @@
           }
         }
 
-        var displayOp = isSwap
-          ? (direction === 'inflow' ? (op + ' (swap buy)') : (direction === 'outflow' ? (op + ' (swap sell)') : op))
-          : (earnedReward
-              ? (op + (isLpOrPoolRewardInflow ? ' (pool distribution)' : ' (earned/delegation)'))
-              : (isPurchase && op.indexOf('buy') === -1
-                  ? (op + ' (purchase)')
-                  : (direction === 'outflow' && !isSaleOrOutgoingSwap ? (op + ' (transfer out)') : op)));
+        var displayOp = isLpDepositOrWithdraw
+          ? (op + ' (liquidity pool)')
+          : (isSwap
+              ? (direction === 'inflow' ? (op + ' (swap buy)') : (direction === 'outflow' ? (op + ' (swap sell)') : op))
+              : (earnedReward
+                  ? (op + (isLpOrPoolRewardInflow ? ' (pool distribution)' : ' (earned/delegation)'))
+                  : (isPurchase && op.indexOf('buy') === -1
+                      ? (op + ' (purchase)')
+                      : (direction === 'outflow' && !isSaleOrOutgoingSwap ? (op + ' (transfer out)') : op))));
 
         var normalizedRow = {
           tsMs: tsMs || Date.now(),
@@ -2617,7 +2627,7 @@
           if (r.earnedReward) {
             rewardQty += qty;
             rewardHiveVal += (price > 0 ? qty * price : 0);
-          } else {
+          } else if (r.isPurchase || r.isSwap) {
             purchasedQty += qty;
             var hasCost = Boolean(r.hasKnownCost) && isFinite(r.unitCostHive) && r.unitCostHive > 0;
             var rowCostHive = 0;
@@ -2626,13 +2636,13 @@
                 ? Number(r.hiveValue)
                 : (qty * Number(r.unitCostHive));
             }
-            if (rowCostHive > 0 && (r.isPurchase || r.isSwap)) {
+            if (rowCostHive > 0) {
               periodEarnedCostHive += rowCostHive;
             }
           }
         } else if (r.direction === 'outflow') {
           outflowQty += qty;
-          if (r.isSaleOrOutgoingSwap || r.isSwap || Number(r.hiveValue) > 0) {
+          if (r.isSaleOrOutgoingSwap || r.isSwap) {
             soldOrSwappedOutQty += qty;
             var saleHive = 0;
             if (Number(r.hiveValue) > 0) {
@@ -2647,7 +2657,7 @@
         }
       }
 
-      var hasCashedOutActivity = realizedProceedsHive > 0 || soldOrSwappedOutQty > 0;
+      var hasCashedOutActivity = realizedProceedsHive > 0 || soldOrSwappedOutQty > 0 || periodEarnedCostHive > 0;
       var realizedPnlHive = hasCashedOutActivity ? (realizedProceedsHive - periodEarnedCostHive) : 0;
       var realizedPnlUsd = realizedPnlHive * usd;
       var earnedHive = earnedQty * price;
@@ -2707,7 +2717,7 @@
 
       return Promise.all([
         fetchAllAccountTokenBalances(acct).catch(function () { return []; }),
-        fetchPaginatedAccountHistory(acct, 'SWAP.HIVE', 200, 0).catch(function () { return { records: [] }; }),
+        fetchPaginatedAccountHistory(acct, 'SWAP.HIVE', 500, 0).catch(function () { return { records: [] }; }),
         fetchHiveUsdPrice().catch(function () { return state.market.hiveUsd || 0.035; })
       ]).then(function (res) {
         var allBals = Array.isArray(res[0]) ? res[0] : [];
@@ -2732,10 +2742,10 @@
           var bInfo = balMap[sym] || { liquid: 0, stake: 0, pendingUnstake: 0 };
 
           return Promise.all([
-            fetchPaginatedAccountHistory(acct, sym, 100, 0).catch(function () { return { records: [] }; }),
+            fetchPaginatedAccountHistory(acct, sym, 150, 0).catch(function () { return { records: [] }; }),
             fetchMarketPrices(sym).catch(function () { return { lastPrice: sym === 'SWAP.HIVE' ? 1 : 0 }; }),
             sym === 'EDSI'
-              ? fetchPaginatedAccountHistory(acct, 'EDS', 100, 0).catch(function () { return { records: [] }; })
+              ? fetchPaginatedAccountHistory(acct, 'EDS', 150, 0).catch(function () { return { records: [] }; })
               : Promise.resolve({ records: [] })
           ]).then(function (extraRes) {
             var symHistObj = extraRes[0] || {};
@@ -2952,58 +2962,22 @@
       return false;
     }
 
-    function isPoolSwapContext(op, fromAcct, toAcct, memo, direction) {
-      if (isOrderEscrowOrCancelRow(op, fromAcct, toAcct, memo)) return false;
-      if (isPoolOrSwapOperation(op, memo, fromAcct, toAcct)) return true;
-      var lowOp = String(op || '').toLowerCase();
-      var lowMemo = String(memo || '').toLowerCase();
-      var cp = (fromAcct || '') + ' ' + (toAcct || '');
-      if (
-        lowOp.indexOf('liquidity') !== -1 ||
-        lowOp.indexOf('pool') !== -1 ||
-        lowOp.indexOf('diesel') !== -1 ||
-        lowMemo.indexOf('pool') !== -1 ||
-        lowMemo.indexOf('diesel') !== -1 ||
-        lowMemo.indexOf('beeswap') !== -1 ||
-        lowMemo.indexOf('tribaldex') !== -1 ||
-        lowMemo.indexOf('uswap') !== -1 ||
-        lowMemo.indexOf('dswap') !== -1 ||
-        lowMemo.indexOf('leodex') !== -1 ||
-        cp.indexOf('pool') !== -1 ||
-        cp.indexOf('swap') !== -1 ||
-        cp.indexOf('marketpools') !== -1 ||
-        cp.indexOf('diesel') !== -1 ||
-        cp.indexOf('beeswap') !== -1 ||
-        cp.indexOf('tribaldex') !== -1 ||
-        cp.indexOf('honey') !== -1 ||
-        cp.indexOf('liquidity') !== -1 ||
-        cp.indexOf('uswap') !== -1 ||
-        cp.indexOf('leodex') !== -1 ||
-        cp.indexOf('dswap') !== -1 ||
-        cp.indexOf('dex') !== -1
-      ) {
-        return true;
-      }
-      return false;
-    }
-
     function isRealizedSaleOrSwapOp(op, isSwap, direction, toAcct, memo, hasPairedSwapVal, hasExplicitHiveVal) {
       if (direction !== 'outflow') return false;
-      if (isSwap || hasPairedSwapVal || hasExplicitHiveVal) return true;
+      if (isPoolLiquidityDepositOrWithdraw(op, memo)) return false;
+      if (hasPairedSwapVal || hasExplicitHiveVal) return true;
       var lowOp = String(op || '').toLowerCase();
       var lowMemo = String(memo || '').toLowerCase();
       if (
         lowOp.indexOf('market_sell') !== -1 ||
         lowOp === 'sell' ||
         lowOp.indexOf('sell') !== -1 ||
-        lowOp.indexOf('swap') !== -1 ||
-        lowOp.indexOf('marketpools') !== -1 ||
-        lowMemo.indexOf('sell') !== -1 ||
-        lowMemo.indexOf('swap') !== -1
+        lowOp.indexOf('swaptokens') !== -1 ||
+        lowMemo.indexOf('sell') !== -1
       ) {
         return true;
       }
-      if (toAcct && (isLiquidityPoolAccount(toAcct) || isMarketOrPoolAccount(toAcct))) {
+      if (isSwap && (lowOp.indexOf('swap') !== -1 || lowMemo.indexOf('swap') !== -1)) {
         return true;
       }
       return false;
@@ -3142,6 +3116,28 @@
       return tryBase(0);
     }
 
+    function inferSwapHiveLegDirection(r, account) {
+      var op = String((r && (r.operation || r.action)) || '').toLowerCase();
+      var memo = String((r && r.memo) || '');
+      var fromAcct = stripLeadingAt((r && (r.from || r.sender || r.seller || r.account)) || '');
+      var toAcct = stripLeadingAt((r && (r.to || r.receiver || r.buyer)) || '');
+      var acct = stripLeadingAt(account);
+
+      if (op.indexOf('cancel') !== -1 || op.indexOf('expire') !== -1 || memo.toLowerCase().indexOf('cancel') !== -1) {
+        return 'ignore';
+      }
+      // On SWAP.HIVE:
+      // - market_buy / transferToContract (to market or marketpools) / from===account => SWAP.HIVE left wallet (outflow -> user spent HIVE)
+      // - market_sell / transferFromContract (from market or marketpools) / to===account => SWAP.HIVE entered wallet (inflow -> user received HIVE)
+      if (fromAcct === acct && toAcct !== acct) return 'outflow';
+      if (toAcct === acct && fromAcct !== acct) return 'inflow';
+      if (op.indexOf('market_buy') !== -1 || op.indexOf('transfertocontract') !== -1) return 'outflow';
+      if (op.indexOf('market_sell') !== -1 || op.indexOf('transferfromcontract') !== -1) return 'inflow';
+      if (fromAcct === acct) return 'outflow';
+      if (toAcct === acct) return 'inflow';
+      return 'neutral';
+    }
+
     function buildSwapHiveLegMap(symbolRows, swapHiveRows, symbol, account, refPrice, tradeHistoryOverride) {
       var swapMap = {};
       if (!Array.isArray(symbolRows) || !Array.isArray(swapHiveRows) || symbol === 'SWAP.HIVE') return swapMap;
@@ -3156,11 +3152,13 @@
         if (!r || String(r.symbol || '').toUpperCase() !== 'SWAP.HIVE') continue;
         var qty = extractQty(r);
         if (qty <= 0) continue;
+        var hDir = inferSwapHiveLegDirection(r, acct);
+        if (hDir === 'ignore') continue;
+
         var tsMs = parseRowTimestampMs(r);
         var txId = String(r.transactionId || r.txId || r.trx_id || '').trim();
         var baseTxId = txId.split('-')[0];
         var blockNum = String(r.blockNumber || r.block_num || '').trim();
-        var hDir = acct ? inferRowDirection(r, acct) : 'neutral';
         var leg = {
           idx: hiveLegs.length,
           tsMs: tsMs,
@@ -3199,6 +3197,8 @@
 
         var sQty = extractQty(sr);
         if (sQty <= 0) continue;
+        // If token came IN (sDir === 'inflow'), look for SWAP.HIVE going OUT ('outflow')
+        // If token went OUT (sDir === 'outflow'), look for SWAP.HIVE coming IN ('inflow')
         var expectedHiveDir = sDir === 'outflow' ? 'inflow' : (sDir === 'inflow' ? 'outflow' : 'any');
         var sTs = parseRowTimestampMs(sr);
         var sTx = String(sr.transactionId || sr.txId || sr.trx_id || '').trim();
@@ -3212,9 +3212,18 @@
 
         for (var tIdx = 0; tIdx < txCandidates.length; tIdx++) {
           var cTx = txCandidates[tIdx];
-          if (!cTx.used && (expectedHiveDir === 'any' || cTx.dir === expectedHiveDir || cTx.dir === 'neutral')) {
+          if (!cTx.used && (expectedHiveDir === 'any' || cTx.dir === expectedHiveDir)) {
             matchedLeg = cTx;
             break;
+          }
+        }
+        if (!matchedLeg) {
+          for (var tIdx2 = 0; tIdx2 < txCandidates.length; tIdx2++) {
+            var cTx2 = txCandidates[tIdx2];
+            if (!cTx2.used && cTx2.dir === 'neutral') {
+              matchedLeg = cTx2;
+              break;
+            }
           }
         }
 
@@ -3225,9 +3234,23 @@
             if (cBlk.used) continue;
             if (!(expectedHiveDir === 'any' || cBlk.dir === expectedHiveDir || cBlk.dir === 'neutral')) continue;
             var bDiff = Math.abs((cBlk.tsMs || 0) - (sTs || 0));
-            if (bDiff <= 60000 && bDiff < bestScore) {
+            if (bDiff <= 30000 && bDiff < bestScore) {
               bestScore = bDiff;
               matchedLeg = cBlk;
+            }
+          }
+        }
+
+        if (!matchedLeg && sTs > 0 && (op.indexOf('buy') !== -1 || op.indexOf('sell') !== -1 || op.indexOf('swap') !== -1 || isLiquidityPoolAccount(fromAcct) || isLiquidityPoolAccount(toAcct))) {
+          var bestTimeDiff = Infinity;
+          for (var hIdx = 0; hIdx < hiveLegs.length; hIdx++) {
+            var cLeg = hiveLegs[hIdx];
+            if (cLeg.used || !cLeg.tsMs) continue;
+            if (expectedHiveDir !== 'any' && cLeg.dir !== 'neutral' && cLeg.dir !== expectedHiveDir) continue;
+            var dt = Math.abs(cLeg.tsMs - sTs);
+            if (dt <= 8000 && dt < bestTimeDiff) {
+              bestTimeDiff = dt;
+              matchedLeg = cLeg;
             }
           }
         }
@@ -3246,12 +3269,12 @@
       var refPrice = fallbackPrice || state.market.lastPrice || state.market.highestBid || state.market.lowestAsk || 0;
 
       return Promise.all([
-        fetchPaginatedAccountHistory(account, symbol, 100, 0).catch(function () { return { records: [] }; }),
+        fetchPaginatedAccountHistory(account, symbol, 150, 0).catch(function () { return { records: [] }; }),
         symbol === 'SWAP.HIVE'
           ? Promise.resolve({ records: [] })
-          : fetchPaginatedAccountHistory(account, 'SWAP.HIVE', 200, 0).catch(function () { return { records: [] }; }),
+          : fetchPaginatedAccountHistory(account, 'SWAP.HIVE', 500, 0).catch(function () { return { records: [] }; }),
         symbol === 'EDSI'
-          ? fetchPaginatedAccountHistory(account, 'EDS', 100, 0).catch(function () { return { records: [] }; })
+          ? fetchPaginatedAccountHistory(account, 'EDS', 150, 0).catch(function () { return { records: [] }; })
           : Promise.resolve({ records: [] })
       ]).then(function (combined) {
         var symHistObj = combined[0] || {};
