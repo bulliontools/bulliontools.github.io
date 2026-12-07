@@ -704,7 +704,7 @@
         <input type="checkbox" id="hiveDividendCheckbox" onchange="onDividendCheckboxChange()" />
         <span id="hiveDividendLabelText">Dividend Token</span>
       </label>
-      <span style="font-size:12px; color:var(--text-muted);" id="dividendScanStatusText">Mark non-purchase/non-swap inflows of this token as 0 cost basis dividends/rewards (market buys and swaps still count as cost).</span>
+      <span style="font-size:12px; color:var(--text-muted);" id="dividendScanStatusText">Mark delegation/dividend/reward inflows of this token as 0 cost basis (market buys, swaps, and purchase transfers still count as cost).</span>
     </div>
   </div>
 
@@ -738,7 +738,7 @@
         <div class="metric-card">
           <div class="metric-label">Tokens Received</div>
           <div class="metric-val pos-text" id="metricEarned">0.000</div>
-          <div class="metric-sub" id="metricEarnedVal">≈ 0.000000 SWAP.HIVE</div>
+          <div class="metric-sub" id="metricEarnedVal">Bought: 0.000 · Earned/Delegation: 0.000 (0 cost)</div>
         </div>
         <div class="metric-card">
           <div class="metric-label">Money From Sales &amp; Swaps</div>
@@ -781,7 +781,7 @@
         <span class="report-status-pill" id="elixirPerkBadge">50+ ELIXIR Staked: 1 Free Report / Week</span>
       </div>
       <p style="margin:0 0 12px 0; font-size:13px; color:var(--text-muted);">
-        Checks your <strong>full account history</strong> across any tokens you pick—factoring earned rewards/distributions of each token itself at <strong>0 cost basis</strong> and computing <strong>Cashed-Out Profit / Loss</strong> (Money In minus Money Spent).
+        Checks your <strong>full account history</strong> across any tokens you pick—factoring earned delegation rewards/dividends of each token itself at <strong>0 cost basis</strong> and computing <strong>Cashed-Out Profit / Loss</strong> (Money In minus Money Spent).
       </p>
 
       <div class="report-banner-box">
@@ -941,7 +941,7 @@
     ];
 
     var historyCache = new Map();
-    var contractTradesCache = new Map();
+    var hiveL1HistoryCache = new Map();
     var marketDataCache = new Map();
 
     var state = {
@@ -1157,8 +1157,8 @@
       if (lbl) lbl.textContent = sym ? ('Dividend Token (' + sym + ')') : 'Dividend Token';
       if (desc) {
         desc.textContent = checked && sym
-          ? ('Marked as dividend token: non-purchase/non-swap inflows of ' + sym + ' count at 0 cost basis; buys & swaps still count as cost.')
-          : 'Mark non-purchase/non-swap inflows of this token as 0 cost basis dividends/rewards (market buys and swaps still count as cost).';
+          ? ('Marked as dividend token: delegation/dividend/reward inflows of ' + sym + ' count at 0 cost basis; buys & swaps still count as cost.')
+          : 'Mark delegation/dividend/reward inflows of this token as 0 cost basis (market buys, swaps, and purchase transfers still count as cost).';
       }
     }
 
@@ -1468,6 +1468,99 @@
           return p > 0 ? p : 0.035;
         })
         .catch(function () { return 0.035; });
+    }
+
+    function fetchHiveL1TransfersForToken(account, symbol) {
+      var acctClean = stripLeadingAt(account);
+      var symClean = String(symbol || '').trim().toUpperCase();
+      if (!acctClean) return Promise.resolve([]);
+      var cacheKey = acctClean + '|' + symClean;
+      if (hiveL1HistoryCache.has(cacheKey)) {
+        return Promise.resolve(hiveL1HistoryCache.get(cacheKey));
+      }
+
+      var symRoot = symClean.split('.')[0].toLowerCase();
+      var isEdslOrTokenProject = symRoot === 'edsi' || symRoot === 'elixir' || symRoot === 'pimp';
+
+      function fetchBatch(startIdx, limit, accList) {
+        return postJsonWithFallback(HIVE_RPC_ENDPOINTS, {
+          jsonrpc: '2.0',
+          method: 'condenser_api.get_account_history',
+          params: [acctClean, startIdx, limit],
+          id: 77
+        }).then(function (hist) {
+          if (!Array.isArray(hist) || hist.length === 0) return accList;
+          var earliestSeq = hist[0][0];
+          for (var i = 0; i < hist.length; i++) {
+            var item = hist[i];
+            if (!Array.isArray(item) || item.length < 2) continue;
+            var entry = item[1] || {};
+            var op = Array.isArray(entry.op) ? entry.op : [];
+            if (op[0] !== 'transfer') continue;
+            var body = op[1] || {};
+            var fromA = stripLeadingAt(body.from || '');
+            var toA = stripLeadingAt(body.to || '');
+            var memo = String(body.memo || '');
+            var amtParts = String(body.amount || '').split(' ');
+            var amtNum = parseFloat(amtParts[0]) || 0;
+            var amtCur = String(amtParts[1] || '').toUpperCase();
+            if (amtNum <= 0) continue;
+
+            var matchesSymbol =
+              memo.toUpperCase().indexOf(symClean) !== -1 ||
+              (symRoot && fromA.indexOf(symRoot) !== -1) ||
+              (symRoot && toA.indexOf(symRoot) !== -1) ||
+              (isEdslOrTokenProject && (fromA === 'edsi' || fromA === 'edsi-vote' || toA === 'edsi' || toA === 'edsi-vote'));
+
+            if (!matchesSymbol) continue;
+
+            var tsMs = entry.timestamp ? (Date.parse(entry.timestamp.endsWith('Z') ? entry.timestamp : entry.timestamp + 'Z') || 0) : 0;
+            var isOut = fromA === acctClean;
+            var isIn = toA === acctClean;
+
+            if (isOut && amtCur === 'HIVE') {
+              accList.push({
+                _id: 'l1_out_' + item[0],
+                transactionId: entry.trx_id || '',
+                timestamp: entry.timestamp,
+                tsMs: tsMs,
+                operation: 'l1_transfer_buy',
+                symbol: symClean,
+                from: fromA,
+                to: toA,
+                quantity: 0,
+                priceHive: amtNum,
+                memo: '[Hive L1 ' + amtNum.toFixed(3) + ' HIVE] ' + memo
+              });
+            } else if (isIn && amtCur === 'HIVE') {
+              accList.push({
+                _id: 'l1_in_' + item[0],
+                transactionId: entry.trx_id || '',
+                timestamp: entry.timestamp,
+                tsMs: tsMs,
+                operation: 'l1_transfer_sale',
+                symbol: symClean,
+                from: fromA,
+                to: toA,
+                quantity: 0,
+                priceHive: amtNum,
+                memo: '[Hive L1 +' + amtNum.toFixed(3) + ' HIVE] ' + memo
+              });
+            }
+          }
+          if (earliestSeq <= 0 || hist.length < limit) {
+            return accList;
+          }
+          return fetchBatch(earliestSeq - 1, limit, accList);
+        }).catch(function () {
+          return accList;
+        });
+      }
+
+      return fetchBatch(-1, 500, []).then(function (out) {
+        hiveL1HistoryCache.set(cacheKey, out);
+        return out;
+      });
     }
 
     function fetchTokenBalanceAndPrecision(account, symbol) {
@@ -2022,10 +2115,13 @@
       );
     }
 
-    function isNonPurchaseDistributionMemoOrOp(op, memo, fromAcct, toAcct) {
+    function isDelegationOrDividendMemoOrOp(op, memo, fromAcct, toAcct) {
       var lowOp = String(op || '').toLowerCase();
       var lowMemo = String(memo || '').toLowerCase();
       if (
+        lowMemo.indexOf('delegat') !== -1 ||
+        lowMemo.indexOf('hp ') !== -1 ||
+        lowMemo.indexOf('hive power') !== -1 ||
         lowMemo.indexOf('dividend') !== -1 ||
         /\bdiv\b/.test(lowMemo) ||
         lowMemo.indexOf('payout') !== -1 ||
@@ -2049,9 +2145,6 @@
       ) {
         return true;
       }
-      if (isLiquidityPoolAccount(fromAcct) || isLiquidityPoolAccount(toAcct)) {
-        return false;
-      }
       return false;
     }
 
@@ -2062,6 +2155,9 @@
       var toAcct = stripLeadingAt((r && (r.to || r.receiver || r.buyer)) || '');
       var kcAcct = getConnectedUser();
       var acct = kcAcct || stripLeadingAt(account);
+
+      if (op === 'l1_transfer_buy') return 'cost_only_in';
+      if (op === 'l1_transfer_sale') return 'proceeds_only_out';
 
       if (isOrderEscrowOrCancelRow(op, fromAcct, toAcct, memo)) return 'neutral';
       if (op.indexOf('unstake') !== -1) return 'unstake';
@@ -2094,7 +2190,7 @@
       var lowOp = String(op || '').toLowerCase();
       var lowMemo = String(memo || '').toLowerCase();
       if (isSwap || lowOp.indexOf('swap') !== -1 || lowMemo.indexOf('swap') !== -1) return true;
-      if (isLiquidityPoolAccount(fromAcct) && !isNonPurchaseDistributionMemoOrOp(op, memo, fromAcct, toAcct)) {
+      if (isLiquidityPoolAccount(fromAcct) && !isDelegationOrDividendMemoOrOp(op, memo, fromAcct, toAcct)) {
         return true;
       }
       return false;
@@ -2113,7 +2209,7 @@
       if (
         fromAcct &&
         fromAcct !== toAcct &&
-        !isNonPurchaseDistributionMemoOrOp(op, memo, fromAcct, toAcct) &&
+        !isDelegationOrDividendMemoOrOp(op, memo, fromAcct, toAcct) &&
         (fromAcct !== 'null' || lowOp.indexOf('swap') !== -1)
       ) {
         return true;
@@ -2149,16 +2245,47 @@
         var r = rows[i];
         if (!r) continue;
         var tsMs = parseRowTimestampMs(r);
-        var qty = extractQty(r);
-        if (qty <= 0) continue;
-
         var op = String(r.operation || r.action || 'event').toLowerCase();
         var memo = String(r.memo || '');
         var fromAcct = stripLeadingAt(r.from || r.sender || r.seller || r.account || '');
         var toAcct = stripLeadingAt(r.to || r.receiver || r.buyer || '');
+        var direction = op.indexOf('unstake') !== -1 ? 'unstake' : inferRowDirection(r, acct);
+
+        if (direction === 'cost_only_in' || direction === 'proceeds_only_out') {
+          var l1Hive = parseFloat(r.priceHive || r.quantityHive || r.amountHive || 0) || 0;
+          if (l1Hive <= 0) continue;
+          var l1Key = 'l1|' + direction + '|' + l1Hive.toFixed(6) + '|' + String(r._id || i);
+          if (seenNormalized[l1Key]) continue;
+          seenNormalized[l1Key] = true;
+          var l1Row = {
+            tsMs: tsMs || Date.now(),
+            hasExplicitTs: Boolean(tsMs && tsMs > 0),
+            op: direction === 'cost_only_in' ? 'hive_transfer (buy/deposit)' : 'hive_transfer (payout/sale)',
+            direction: direction,
+            isSwap: false,
+            isSaleOrOutgoingSwap: direction === 'proceeds_only_out',
+            earnedReward: false,
+            isPurchase: direction === 'cost_only_in',
+            hasKnownCost: true,
+            counterParty: direction === 'cost_only_in' ? (toAcct || '—') : (fromAcct || '—'),
+            qty: 0,
+            hiveValue: l1Hive,
+            hasExplicitHiveVal: true,
+            unitCostHive: 0,
+            memo: memo
+          };
+          if (!l1Row.hasExplicitTs || state.presetDays === 'all' || (tsMs >= startMs && tsMs <= endMs)) {
+            periodFiltered.push(l1Row);
+          } else if (tsMs < startMs) {
+            priorFiltered.push(l1Row);
+          }
+          continue;
+        }
+
+        var qty = extractQty(r);
+        if (qty <= 0) continue;
 
         var isUnstakeTransition = op.indexOf('unstake') !== -1;
-        var direction = isUnstakeTransition ? 'unstake' : inferRowDirection(r, acct);
         var txId = String(r.transactionId || r.txId || r.trx_id || r._id || '').trim();
         var baseTxId = txId.split('-')[0];
         var pairedSwapHive = swapHiveMap[txId] !== undefined ? swapHiveMap[txId] : swapHiveMap[baseTxId];
@@ -2173,9 +2300,10 @@
         seenNormalized[dedupNormKey] = true;
 
         var isExplicitMarketBuy = op.indexOf('market_buy') !== -1 || op === 'buy' || op.indexOf('buy') !== -1 || hasPairedSwapVal || isSwap;
-        var isGiftedCurationTipOrDist = !isSwap && isEarnedRewardOp(op, fromAcct, toAcct, acct, memo);
+        var isDelegationOrReward = !isSwap && isDelegationOrDividendMemoOrOp(op, memo, fromAcct, toAcct);
+        var isGiftedCurationTipOrDist = !isSwap && (isEarnedRewardOp(op, fromAcct, toAcct, acct, memo) || isDelegationOrReward);
         var earnedReward = !isUnstakeTransition && direction === 'inflow' && (
-          isGiftedCurationTipOrDist || (isMarkedDividendToken && !isExplicitMarketBuy && toAcct === acct && fromAcct !== acct)
+          isGiftedCurationTipOrDist || (isMarkedDividendToken && !isExplicitMarketBuy && !isDirectPurchaseOp(op, isSwap, direction, fromAcct, toAcct, memo))
         );
         var isPurchase = !isUnstakeTransition && !earnedReward && direction === 'inflow' && (isSwap || isDirectPurchaseOp(op, isSwap, direction, fromAcct, toAcct, memo));
         var isCostEligibleInflow = !isUnstakeTransition && direction === 'inflow' && isPurchase;
@@ -2258,7 +2386,7 @@
 
         var displayOp = isSwap
           ? (direction === 'inflow' ? (op + ' (swap buy)') : (direction === 'outflow' ? (op + ' (swap sell)') : op))
-          : (earnedReward ? (op + ' (dividend/reward)') : (isPurchase && op.indexOf('buy') === -1 ? (op + ' (purchase)') : op));
+          : (earnedReward ? (op + ' (earned/delegation)') : (isPurchase && op.indexOf('buy') === -1 ? (op + ' (purchase)') : op));
 
         var normalizedRow = {
           tsMs: tsMs || Date.now(),
@@ -2299,6 +2427,8 @@
       var realizedProceedsHive = 0;
       var periodEarnedCostHive = 0;
       var earnedQty = 0;
+      var rewardQty = 0;
+      var purchasedQty = 0;
       var outflowQty = 0;
       var rewardHiveVal = 0;
 
@@ -2311,14 +2441,28 @@
           continue;
         }
 
+        if (r.direction === 'cost_only_in') {
+          var l1Cost = Number(r.hiveValue) || 0;
+          if (l1Cost > 0) periodEarnedCostHive += l1Cost;
+          continue;
+        }
+
+        if (r.direction === 'proceeds_only_out') {
+          var l1Proc = Number(r.hiveValue) || 0;
+          if (l1Proc > 0) realizedProceedsHive += l1Proc;
+          continue;
+        }
+
         var qty = Number(r.qty) || 0;
         if (qty <= 0) continue;
 
         if (r.direction === 'inflow') {
           earnedQty += qty;
           if (r.earnedReward) {
+            rewardQty += qty;
             rewardHiveVal += (price > 0 ? qty * price : 0);
           } else {
+            purchasedQty += qty;
             var hasCost = Boolean(r.hasKnownCost) && isFinite(r.unitCostHive) && r.unitCostHive > 0;
             var rowCostHive = 0;
             if (hasCost) {
@@ -2357,6 +2501,8 @@
       return {
         price: price,
         earnedQty: earnedQty,
+        rewardQty: rewardQty,
+        purchasedQty: purchasedQty,
         earnedHive: earnedHive,
         tokenRewardHive: rewardHiveVal,
         outflowQty: outflowQty,
@@ -2432,16 +2578,19 @@
 
           return Promise.all([
             fetchPaginatedAccountHistory(acct, sym, Infinity, 0).catch(function () { return { records: [] }; }),
-            fetchMarketPrices(sym).catch(function () { return { lastPrice: sym === 'SWAP.HIVE' ? 1 : 0 }; })
+            fetchMarketPrices(sym).catch(function () { return { lastPrice: sym === 'SWAP.HIVE' ? 1 : 0 }; }),
+            fetchHiveL1TransfersForToken(acct, sym).catch(function () { return []; })
           ]).then(function (extraRes) {
             var symHistObj = extraRes[0] || {};
             var directSymRows = Array.isArray(symHistObj.records) ? symHistObj.records : [];
             var mkt = extraRes[1] || {};
+            var l1Rows = Array.isArray(extraRes[2]) ? extraRes[2] : [];
+            var mergedSymRows = directSymRows.concat(l1Rows);
             var cachedMkt = marketDataCache.get(sym);
             var symTrades = cachedMkt && Array.isArray(cachedMkt.tradeHistory) ? cachedMkt.tradeHistory : [];
             var price = (mkt && (mkt.lastPrice || mkt.highestBid || mkt.lowestAsk)) || (sym === 'SWAP.HIVE' ? 1 : 0);
 
-            var split = normalizeRowsForSymbol(directSymRows, swapHiveRows, acct, sym, 0, Date.now(), price, symTrades);
+            var split = normalizeRowsForSymbol(mergedSymRows, swapHiveRows, acct, sym, 0, Date.now(), price, symTrades);
             var allSymRows = (split.prior || []).concat(split.period || []);
             var summary = computeSummaryMetricsFromLedger(allSymRows, mkt, hiveUsd);
 
@@ -2651,6 +2800,7 @@
         lowOp.indexOf('claim') !== -1 ||
         lowOp.indexOf('issue') !== -1 ||
         lowOp.indexOf('interest') !== -1 ||
+        lowMemo.indexOf('delegat') !== -1 ||
         lowMemo.indexOf('dividend') !== -1 ||
         /\bdiv\b/.test(lowMemo) ||
         lowMemo.indexOf('payout') !== -1 ||
@@ -2784,7 +2934,7 @@
       var sym = String(r.symbol || '').toUpperCase().trim();
       var qty = extractQty(r).toFixed(6);
       var tsSec = Math.round(parseRowTimestampMs(r) / 1000);
-      if (r._id !== undefined && r._id !== null && String(r._id).indexOf('trade_') !== 0) {
+      if (r._id !== undefined && r._id !== null && String(r._id).indexOf('trade_') !== 0 && String(r._id).indexOf('l1_') !== 0) {
         return 'id:' + String(r._id);
       }
       if (r._id !== undefined && r._id !== null) {
@@ -2994,14 +3144,17 @@
         fetchPaginatedAccountHistory(account, symbol, Infinity, 0).catch(function () { return { records: [] }; }),
         symbol === 'SWAP.HIVE'
           ? Promise.resolve({ records: [] })
-          : fetchPaginatedAccountHistory(account, 'SWAP.HIVE', Infinity, 0).catch(function () { return { records: [] }; })
+          : fetchPaginatedAccountHistory(account, 'SWAP.HIVE', Infinity, 0).catch(function () { return { records: [] }; }),
+        fetchHiveL1TransfersForToken(account, symbol).catch(function () { return []; })
       ]).then(function (combined) {
         var symHistObj = combined[0] || {};
         var directSymHist = Array.isArray(symHistObj.records) ? symHistObj.records : [];
         var swapHistObj = combined[1] || {};
         var swapHiveRows = Array.isArray(swapHistObj.records) ? swapHistObj.records : [];
+        var l1Rows = Array.isArray(combined[2]) ? combined[2] : [];
+        var mergedSymRows = directSymHist.concat(l1Rows);
 
-        var split = normalizeRowsForSymbol(directSymHist, swapHiveRows, account, symbol, startMs, endMs, refPrice);
+        var split = normalizeRowsForSymbol(mergedSymRows, swapHiveRows, account, symbol, startMs, endMs, refPrice);
         state.priorLedger = split.prior;
         return split.period || [];
       });
@@ -3040,10 +3193,11 @@
 
       var price = summary.price;
       var earnedQty = summary.earnedQty;
+      var rewardQty = summary.rewardQty;
+      var purchasedQty = summary.purchasedQty;
       var outflowQty = summary.outflowQty;
       var periodGrossEarningsHive = summary.periodGrossEarningsHive;
       var periodEarnedCostHive = summary.periodEarnedCostHive;
-      var earnedHive = summary.earnedHive;
       var pnlHive = summary.pnlHive;
       var pnlUsd = summary.pnlUsd;
 
@@ -3071,7 +3225,7 @@
 
       if (earnedEl) earnedEl.textContent = '+' + earnedQty.toFixed(prec) + (symbol ? (' ' + symbol) : '');
       if (earnedSubEl) {
-        earnedSubEl.textContent = '≈ ' + earnedHive.toFixed(6) + ' SWAP.HIVE (rewards at 0 cost basis)';
+        earnedSubEl.textContent = 'Bought: ' + purchasedQty.toFixed(prec) + ' · Earned/Delegation: ' + rewardQty.toFixed(prec) + ' (0 cost)';
       }
 
       if (grossEarnEl) grossEarnEl.textContent = periodGrossEarningsHive.toFixed(6) + ' SWAP.HIVE';
@@ -3153,8 +3307,10 @@
       var html = '';
       for (var i = 0; i < ledgerRows.length; i++) {
         var r = ledgerRows[i];
-        var amtCls = r.direction === 'inflow' ? 'pos-text' : (r.direction === 'outflow' ? 'neg-text' : '');
-        var amtLabel = (r.direction === 'inflow' ? '+' : (r.direction === 'outflow' ? '-' : '')) + r.qty.toFixed(prec) + (symbol ? (' ' + escapeHtml(symbol)) : '');
+        var amtCls = (r.direction === 'inflow' || r.direction === 'cost_only_in') ? 'pos-text' : ((r.direction === 'outflow' || r.direction === 'proceeds_only_out') ? 'neg-text' : '');
+        var amtLabel = r.qty > 0
+          ? ((r.direction === 'inflow' ? '+' : (r.direction === 'outflow' ? '-' : '')) + r.qty.toFixed(prec) + (symbol ? (' ' + escapeHtml(symbol)) : ''))
+          : 'HIVE Leg';
         var dateText = r.hasExplicitTs ? formatDateInputValue(r.tsMs) : 'Older History';
         html += '<tr>' +
           '<td>' + escapeHtml(dateText) + '</td>' +
@@ -3368,7 +3524,7 @@
           if (res && res.success) {
             setStatus('Success: ' + titleLabel + '. Refreshing balances...', false);
             historyCache.clear();
-            contractTradesCache.clear();
+            hiveL1HistoryCache.clear();
             setTimeout(function () {
               runTokenAnalysis();
             }, 2500);
@@ -3396,7 +3552,7 @@
       if (accInput) {
         accInput.addEventListener('change', function () {
           historyCache.clear();
-          contractTradesCache.clear();
+          hiveL1HistoryCache.clear();
           state.availableTokens = [];
           state.selectedReportSymbols = {};
           renderTokenSelectionGrid();
