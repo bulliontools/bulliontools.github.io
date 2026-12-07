@@ -1010,7 +1010,7 @@
       if (!record) return 0;
       var op = String(record.operation || record.action || '').toLowerCase();
       var isMarket = op.indexOf('sell') !== -1 || op.indexOf('buy') !== -1;
-      var keys = isMarket ? ['quantityTokens', 'quantity', 'amount'] : ['quantity', 'quantityTokens', 'amount'];
+      var keys = isMarket ? ['quantityTokens', 'quantity', 'amount', 'tokens'] : ['quantity', 'quantityTokens', 'amount', 'tokens'];
       for (var i = 0; i < keys.length; i++) {
         var key = keys[i];
         var raw = record[key];
@@ -1038,6 +1038,8 @@
       var hasExplicitBuyOrSwapWord = (
         low.indexOf('buy') !== -1 ||
         low.indexOf('bought') !== -1 ||
+        low.indexOf('sell') !== -1 ||
+        low.indexOf('sold') !== -1 ||
         low.indexOf('swap') !== -1 ||
         low.indexOf('purchas') !== -1 ||
         low.indexOf('cost') !== -1 ||
@@ -1069,7 +1071,7 @@
         var p = parseFloat(record.price);
         if (!isNaN(p) && p > 0) return p;
       }
-      var hiveFields = ['quantityHive', 'priceHive', 'volumeHive', 'amountHive', 'hiveAmount'];
+      var hiveFields = ['quantityHive', 'totalHive', 'hive', 'priceHive', 'volumeHive', 'amountHive', 'hiveAmount'];
       for (var i = 0; i < hiveFields.length; i++) {
         var f = hiveFields[i];
         if (record && record[f] !== undefined && record[f] !== null && record[f] !== '' && qty > 0) {
@@ -2339,10 +2341,12 @@
         if (seenNormalized[dedupNormKey]) continue;
         seenNormalized[dedupNormKey] = true;
 
-        var rawHiveVal = parseFloat(r.priceHive || r.volumeHive || r.quantityHive || r.amountHive || r.hiveAmount);
+        var rawHiveVal = parseFloat(r.priceHive || r.totalHive || r.hive || r.volumeHive || r.quantityHive || r.amountHive || r.hiveAmount);
         var memoHiveVal = parseMemoHiveCost(memo, qty);
         var hasExplicitHiveVal = (isFinite(rawHiveVal) && rawHiveVal > 0 && (
           r.priceHive !== undefined ||
+          r.totalHive !== undefined ||
+          r.hive !== undefined ||
           r.volumeHive !== undefined ||
           r.quantityHive !== undefined ||
           r.amountHive !== undefined ||
@@ -2520,7 +2524,7 @@
           }
         } else if (r.direction === 'outflow') {
           outflowQty += qty;
-          if (r.isSaleOrOutgoingSwap) {
+          if (r.isSaleOrOutgoingSwap || r.isSwap) {
             soldOrSwappedOutQty += qty;
             var saleHive = 0;
             if (Number(r.hiveValue) > 0) {
@@ -2535,14 +2539,14 @@
         }
       }
 
-      // Deduct only the prorated cost basis of the tokens actually sold/swapped out—never
-      // un-cashed buy spend on remaining/staked holdings, and 0 when nothing was sold/swapped.
       var hasActualSaleOrSwapOut = realizedProceedsHive > 0 || soldOrSwappedOutQty > 0;
-      var avgCostPerUnit = (periodEarnedCostHive > 0 && costEligibleQty > 0)
-        ? (periodEarnedCostHive / costEligibleQty)
+      var basisQty = costEligibleQty > 0 ? costEligibleQty : earnedQty;
+      var effectiveSoldQty = earnedQty > 0 ? Math.min(soldOrSwappedOutQty, earnedQty) : soldOrSwappedOutQty;
+      var avgCostPerUnit = (periodEarnedCostHive > 0 && basisQty > 0)
+        ? (periodEarnedCostHive / basisQty)
         : 0;
       var realizedCostBasisHive = hasActualSaleOrSwapOut
-        ? Math.min(periodEarnedCostHive, soldOrSwappedOutQty * avgCostPerUnit)
+        ? Math.min(periodEarnedCostHive, effectiveSoldQty * avgCostPerUnit)
         : 0;
       var realizedPnlHive = hasActualSaleOrSwapOut
         ? (realizedProceedsHive - realizedCostBasisHive)
@@ -2605,7 +2609,7 @@
 
       return Promise.all([
         fetchAllAccountTokenBalances(acct).catch(function () { return []; }),
-        fetchPaginatedAccountHistory(acct, 'SWAP.HIVE', 6, 0).catch(function () { return { records: [] }; }),
+        fetchPaginatedAccountHistory(acct, 'SWAP.HIVE', 30, 0).catch(function () { return { records: [] }; }),
         fetchHiveUsdPrice().catch(function () { return state.market.hiveUsd || 0.035; })
       ]).then(function (res) {
         var allBals = Array.isArray(res[0]) ? res[0] : [];
@@ -2630,10 +2634,10 @@
           var bInfo = balMap[sym] || { liquid: 0, stake: 0, pendingUnstake: 0 };
 
           return Promise.all([
-            fetchPaginatedAccountHistory(acct, sym, 12, 0).catch(function () { return { records: [] }; }),
+            fetchPaginatedAccountHistory(acct, sym, 60, 0).catch(function () { return { records: [] }; }),
             fetchMarketPrices(sym).catch(function () { return { lastPrice: sym === 'SWAP.HIVE' ? 1 : 0 }; }),
             sym === 'EDSI'
-              ? fetchPaginatedAccountHistory(acct, 'EDS', 15, 0).catch(function () { return { records: [] }; })
+              ? fetchPaginatedAccountHistory(acct, 'EDS', 60, 0).catch(function () { return { records: [] }; })
               : Promise.resolve({ records: [] })
           ]).then(function (extraRes) {
             var symHistObj = extraRes[0] || {};
@@ -2902,7 +2906,7 @@
       ) {
         return true;
       }
-      if (toAcct && isLiquidityPoolAccount(toAcct)) {
+      if (toAcct && (isLiquidityPoolAccount(toAcct) || isMarketOrPoolAccount(toAcct))) {
         return true;
       }
       return false;
@@ -3114,7 +3118,7 @@
           if (!legObj || !sQty || sQty <= 0 || !(legObj.qty > 0)) return false;
           if (rowRefPrice > 0) {
             var impliedUnit = legObj.qty / sQty;
-            if (impliedUnit < rowRefPrice * 0.05 || impliedUnit > rowRefPrice * 20) {
+            if (impliedUnit < rowRefPrice * 0.02 || impliedUnit > rowRefPrice * 50) {
               return false;
             }
           }
@@ -3161,12 +3165,12 @@
       var refPrice = fallbackPrice || state.market.lastPrice || state.market.highestBid || state.market.lowestAsk || 0;
 
       return Promise.all([
-        fetchPaginatedAccountHistory(account, symbol, 15, 0).catch(function () { return { records: [] }; }),
+        fetchPaginatedAccountHistory(account, symbol, 100, 0).catch(function () { return { records: [] }; }),
         symbol === 'SWAP.HIVE'
           ? Promise.resolve({ records: [] })
-          : fetchPaginatedAccountHistory(account, 'SWAP.HIVE', 8, 0).catch(function () { return { records: [] }; }),
+          : fetchPaginatedAccountHistory(account, 'SWAP.HIVE', 60, 0).catch(function () { return { records: [] }; }),
         symbol === 'EDSI'
-          ? fetchPaginatedAccountHistory(account, 'EDS', 15, 0).catch(function () { return { records: [] }; })
+          ? fetchPaginatedAccountHistory(account, 'EDS', 100, 0).catch(function () { return { records: [] }; })
           : Promise.resolve({ records: [] })
       ]).then(function (combined) {
         var symHistObj = combined[0] || {};
