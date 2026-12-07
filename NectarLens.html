@@ -2309,7 +2309,116 @@
       return false;
     }
 
-    function buildEdsPreAirdropBasis(edsRawRows, swapHiveRows, account, airdropCutoffMs, fallbackPrice, tradeHistoryOverride) {
+    /**
+     * Resolves multi-hop pool swaps (e.g., TRIBE -> CENT -> LBI -> SWAP.HIVE
+     * or SWAP.HIVE -> ... -> TARGET_TOKEN) that share a transactionId or blockNumber.
+     */
+    function buildMultiHopSwapChainMap(allAccountRows, targetSymbol, account) {
+      var sym = String(targetSymbol || '').trim().toUpperCase();
+      var acct = stripLeadingAt(account);
+      var chainMap = {};
+      if (!Array.isArray(allAccountRows) || !sym || sym === 'SWAP.HIVE') return chainMap;
+
+      var groups = {};
+      for (var i = 0; i < allAccountRows.length; i++) {
+        var r = allAccountRows[i];
+        if (!r) continue;
+        var txId = String(r.transactionId || r.txId || r.trx_id || '').trim();
+        var blockNum = String(r.blockNumber || r.block_num || '').trim();
+        var groupKey = txId ? ('tx:' + txId.split('-')[0]) : (blockNum ? ('blk:' + blockNum) : '');
+        if (!groupKey) continue;
+        if (!groups[groupKey]) groups[groupKey] = [];
+        groups[groupKey].push({ row: r, order: i });
+      }
+
+      var keys = Object.keys(groups);
+      for (var g = 0; g < keys.length; g++) {
+        var entries = groups[keys[g]];
+        if (entries.length < 2) continue;
+
+        entries.sort(function (a, b) {
+          var idA = Number(a.row._id);
+          var idB = Number(b.row._id);
+          if (isFinite(idA) && isFinite(idB) && idA !== idB) return idA - idB;
+          return a.order - b.order;
+        });
+
+        var targetOutQty = 0;
+        var targetInQty = 0;
+        var hiveInQty = 0;
+        var hiveOutQty = 0;
+        var hasSwapSignal = false;
+        var symbolsInGroup = {};
+
+        for (var j = 0; j < entries.length; j++) {
+          var r = entries[j].row;
+          var rSym = String(r.symbol || '').toUpperCase();
+          var qty = extractQty(r);
+          if (qty <= 0) continue;
+
+          var op = String(r.operation || r.action || '').toLowerCase();
+          var memo = String(r.memo || '');
+          if (isOrderEscrowOrCancelRow(op, r.from, r.to, memo) || isPoolLiquidityDepositOrWithdraw(op, memo)) {
+            continue;
+          }
+          if (
+            isExplicitSwapOp(op, memo) ||
+            isLiquidityPoolAccount(r.from) ||
+            isLiquidityPoolAccount(r.to) ||
+            op.indexOf('transfertocontract') !== -1 ||
+            op.indexOf('transferfromcontract') !== -1
+          ) {
+            hasSwapSignal = true;
+          }
+          if (rSym) symbolsInGroup[rSym] = true;
+
+          var dir = inferRowDirection(r, acct);
+          if (rSym === sym) {
+            if (dir === 'outflow') targetOutQty += qty;
+            else if (dir === 'inflow') targetInQty += qty;
+          } else if (rSym === 'SWAP.HIVE') {
+            var hDir = inferSwapHiveLegDirection(r, acct);
+            if (hDir === 'inflow') hiveInQty += qty;
+            else if (hDir === 'outflow') hiveOutQty += qty;
+          }
+        }
+
+        var distinctSymCount = Object.keys(symbolsInGroup).length;
+        if (!hasSwapSignal && distinctSymCount < 2) continue;
+
+        var resolution = null;
+        if (targetOutQty > 0 && hiveInQty > 0) {
+          resolution = {
+            kind: 'sell_to_hive',
+            qty: targetOutQty,
+            hiveValue: hiveInQty,
+            unitPriceHive: hiveInQty / targetOutQty,
+            hopCount: Math.max(1, distinctSymCount - 1)
+          };
+        } else if (targetInQty > 0 && hiveOutQty > 0) {
+          resolution = {
+            kind: 'buy_from_hive',
+            qty: targetInQty,
+            hiveValue: hiveOutQty,
+            unitPriceHive: hiveOutQty / targetInQty,
+            hopCount: Math.max(1, distinctSymCount - 1)
+          };
+        }
+
+        if (resolution) {
+          for (var k = 0; k < entries.length; k++) {
+            var rawTx = String(entries[k].row.transactionId || entries[k].row.txId || entries[k].row.trx_id || '').trim();
+            var baseTx = rawTx.split('-')[0];
+            if (rawTx) chainMap[rawTx] = resolution;
+            if (baseTx) chainMap[baseTx] = resolution;
+          }
+        }
+      }
+
+      return chainMap;
+    }
+
+    function buildEdsPreAirdropBasis(edsRawRows, swapHiveRows, account, airdropCutoffMs, fallbackPrice, tradeHistoryOverride, allAccountRows) {
       var cutoff = typeof airdropCutoffMs === 'number' && airdropCutoffMs > 0 ? airdropCutoffMs : Infinity;
       var preEdsRows = (Array.isArray(edsRawRows) ? edsRawRows : []).filter(function (r) {
         if (!r || String(r.symbol || '').toUpperCase() !== 'EDS') return false;
@@ -2330,7 +2439,7 @@
         cutoff,
         fallbackPrice || 0,
         tradeHistoryOverride || [],
-        { skipEdsCrossCheck: true }
+        { skipEdsCrossCheck: true, allAccountRows: allAccountRows || [] }
       );
 
       var allPreRows = (splitEds.prior || []).concat(splitEds.period || []);
@@ -2368,9 +2477,11 @@
       var rows = [];
       var seenKeys = {};
 
-      var rawList = Array.isArray(rawRows) ? rawRows : [];
-      for (var s = 0; s < rawList.length; s++) {
-        var r0 = rawList[s];
+      var allAcctRows = Array.isArray(options.allAccountRows) ? options.allAccountRows : [];
+      var combinedCandidates = (Array.isArray(rawRows) ? rawRows : []).concat(allAcctRows);
+
+      for (var s = 0; s < combinedCandidates.length; s++) {
+        var r0 = combinedCandidates[s];
         if (!r0 || String(r0.symbol || '').toUpperCase() !== symbol) continue;
         var sk = getHistoryRowUniqueKey(r0);
         if (sk && seenKeys[sk]) continue;
@@ -2378,38 +2489,58 @@
         rows.push(r0);
       }
 
-      var swapHiveMap = buildSwapHiveLegMap(rows, swapHiveRows || [], symbol, acct, refPrice, thList);
+      var effectiveSwapHiveRows = (Array.isArray(swapHiveRows) ? swapHiveRows : []).concat(
+        allAcctRows.filter(function (ar) {
+          return ar && String(ar.symbol || '').toUpperCase() === 'SWAP.HIVE';
+        })
+      );
+
+      var swapHiveMap = buildSwapHiveLegMap(rows, effectiveSwapHiveRows, symbol, acct, refPrice, thList);
+      var multiHopMap = buildMultiHopSwapChainMap(
+        allAcctRows.length ? allAcctRows : rows.concat(effectiveSwapHiveRows),
+        symbol,
+        acct
+      );
+
       var edsAirdropBasis = null;
       var totalAirdropQty = 0;
-      if (symbol === 'EDSI' && !options.skipEdsCrossCheck && Array.isArray(options.edsRawRows) && options.edsRawRows.length > 0) {
-        var earliestAirdropTs = 0;
-        for (var aIdx = 0; aIdx < rows.length; aIdx++) {
-          var ar = rows[aIdx];
-          if (!ar) continue;
-          var aOp = String(ar.operation || ar.action || '').toLowerCase();
-          var aMemo = String(ar.memo || '');
-          var aFrom = stripLeadingAt(ar.from || ar.sender || ar.seller || ar.account || '');
-          var aDir = aOp.indexOf('unstake') !== -1 ? 'unstake' : inferRowDirection(ar, acct);
-          var aQty = extractQty(ar);
-          if (aDir === 'inflow' && aQty > 0 && isAirdropRow(aOp, aFrom, aMemo)) {
-            totalAirdropQty += aQty;
-            var aTs = parseRowTimestampMs(ar);
-            if (aTs > 0 && (!earliestAirdropTs || aTs < earliestAirdropTs)) {
-              earliestAirdropTs = aTs;
+      if (symbol === 'EDSI' && !options.skipEdsCrossCheck) {
+        var edsSourceRows = (Array.isArray(options.edsRawRows) && options.edsRawRows.length > 0)
+          ? options.edsRawRows
+          : allAcctRows.filter(function (ar) { return ar && String(ar.symbol || '').toUpperCase() === 'EDS'; });
+
+        if (edsSourceRows.length > 0) {
+          var earliestAirdropTs = 0;
+          for (var aIdx = 0; aIdx < rows.length; aIdx++) {
+            var ar = rows[aIdx];
+            if (!ar) continue;
+            var aOp = String(ar.operation || ar.action || '').toLowerCase();
+            var aMemo = String(ar.memo || '');
+            var aFrom = stripLeadingAt(ar.from || ar.sender || ar.seller || ar.account || '');
+            var aDir = aOp.indexOf('unstake') !== -1 ? 'unstake' : inferRowDirection(ar, acct);
+            var aQty = extractQty(ar);
+            if (aDir === 'inflow' && aQty > 0 && isAirdropRow(aOp, aFrom, aMemo)) {
+              totalAirdropQty += aQty;
+              var aTs = parseRowTimestampMs(ar);
+              if (aTs > 0 && (!earliestAirdropTs || aTs < earliestAirdropTs)) {
+                earliestAirdropTs = aTs;
+              }
             }
           }
-        }
-        if (earliestAirdropTs > 0 || totalAirdropQty > 0) {
-          edsAirdropBasis = buildEdsPreAirdropBasis(
-            options.edsRawRows,
-            swapHiveRows || [],
-            acct,
-            earliestAirdropTs || Date.now(),
-            refPrice,
-            thList
-          );
+          if (earliestAirdropTs > 0 || totalAirdropQty > 0) {
+            edsAirdropBasis = buildEdsPreAirdropBasis(
+              edsSourceRows,
+              effectiveSwapHiveRows,
+              acct,
+              earliestAirdropTs || Date.now(),
+              refPrice,
+              thList,
+              allAcctRows
+            );
+          }
         }
       }
+
       var periodFiltered = [];
       var priorFiltered = [];
       var seenNormalized = {};
@@ -2431,14 +2562,29 @@
         var isLpDepositOrWithdraw = isPoolLiquidityDepositOrWithdraw(op, memo);
         var txId = String(r.transactionId || r.txId || r.trx_id || r._id || '').trim();
         var baseTxId = txId.split('-')[0];
+
+        var chainInfo = (!isUnstakeTransition && !isLpDepositOrWithdraw)
+          ? (multiHopMap[txId] || multiHopMap[baseTxId] || null)
+          : null;
+        var chainMatchesDir = Boolean(
+          chainInfo &&
+          ((chainInfo.kind === 'sell_to_hive' && direction === 'outflow') ||
+           (chainInfo.kind === 'buy_from_hive' && direction === 'inflow'))
+        );
+
         var pairedSwapHive = (!isUnstakeTransition && !isLpDepositOrWithdraw)
-          ? (swapHiveMap[txId] !== undefined ? swapHiveMap[txId] : swapHiveMap[baseTxId])
+          ? (chainMatchesDir
+              ? (chainInfo.qty > 0 ? (chainInfo.hiveValue * (qty / chainInfo.qty)) : chainInfo.hiveValue)
+              : (swapHiveMap[txId] !== undefined ? swapHiveMap[txId] : swapHiveMap[baseTxId]))
           : 0;
         var hasPairedSwapVal = !isUnstakeTransition && !isLpDepositOrWithdraw && typeof pairedSwapHive === 'number' && isFinite(pairedSwapHive) && pairedSwapHive > 0;
-        var isLpOrPoolRewardInflow = !isUnstakeTransition && !isLpDepositOrWithdraw && isLiquidityRewardOrPoolDistributionRow(op, fromAcct, toAcct, memo, direction, hasPairedSwapVal);
-        var isSwap = !isUnstakeTransition && !isLpDepositOrWithdraw && !isLpOrPoolRewardInflow && (direction === 'inflow'
-          ? isIncomingSwapOp(op, direction, fromAcct, toAcct, memo, hasPairedSwapVal)
-          : (hasPairedSwapVal || isExplicitSwapOp(op, memo)));
+        var isLpOrPoolRewardInflow = !isUnstakeTransition && !isLpDepositOrWithdraw && !chainMatchesDir && isLiquidityRewardOrPoolDistributionRow(op, fromAcct, toAcct, memo, direction, hasPairedSwapVal);
+        var isSwap = !isUnstakeTransition && !isLpDepositOrWithdraw && !isLpOrPoolRewardInflow && (
+          chainMatchesDir ||
+          (direction === 'inflow'
+            ? isIncomingSwapOp(op, direction, fromAcct, toAcct, memo, hasPairedSwapVal)
+            : (hasPairedSwapVal || isExplicitSwapOp(op, memo)))
+        );
 
         var rowUniqueSuffix = getHistoryRowUniqueKey(r) || (String(r.transactionId || '').trim() + '|' + i);
         var dedupNormKey = direction + '|' + qty.toFixed(6) + '|' + Math.round((tsMs || 0) / 1000) + '|' + rowUniqueSuffix;
@@ -2459,19 +2605,23 @@
         var effectiveExplicitHive = (isLpOrPoolRewardInflow || isLpDepositOrWithdraw) ? 0 : ((isFinite(rawHiveVal) && rawHiveVal > 0) ? rawHiveVal : memoHiveVal);
 
         var isAirdropInflow = !isUnstakeTransition && direction === 'inflow' && isAirdropRow(op, fromAcct, memo);
-        var isExplicitMarketBuy = !isLpOrPoolRewardInflow && !isLpDepositOrWithdraw && (op.indexOf('market_buy') !== -1 || op === 'buy' || op.indexOf('buy') !== -1 || hasPairedSwapVal || isSwap);
+        var isExplicitMarketBuy = !isLpOrPoolRewardInflow && !isLpDepositOrWithdraw && (op.indexOf('market_buy') !== -1 || op === 'buy' || op.indexOf('buy') !== -1 || hasPairedSwapVal || isSwap || chainMatchesDir);
         var isPurchase = !isUnstakeTransition && !isLpOrPoolRewardInflow && !isLpDepositOrWithdraw && direction === 'inflow' && (
+          chainMatchesDir ||
           isDirectPurchaseOp(op, isSwap, direction, fromAcct, toAcct, memo, hasPairedSwapVal, hasExplicitHiveVal) ||
           (isAirdropInflow && edsAirdropBasis && edsAirdropBasis.totalCostHive > 0)
         );
-        var earnedReward = !isUnstakeTransition && !isLpDepositOrWithdraw && direction === 'inflow' && (isLpOrPoolRewardInflow || !isPurchase || (isMarkedDividendToken && !isExplicitMarketBuy && !isAirdropInflow));
+        var earnedReward = !isUnstakeTransition && !isLpDepositOrWithdraw && !chainMatchesDir && direction === 'inflow' && (isLpOrPoolRewardInflow || !isPurchase || (isMarkedDividendToken && !isExplicitMarketBuy && !isAirdropInflow));
         if (earnedReward) {
           isPurchase = false;
           isSwap = false;
         }
 
         var isCostEligibleInflow = !isUnstakeTransition && !isLpDepositOrWithdraw && direction === 'inflow' && isPurchase;
-        var isSaleOrOutgoingSwap = !isUnstakeTransition && !isLpDepositOrWithdraw && direction === 'outflow' && isRealizedSaleOrSwapOp(op, isSwap, direction, toAcct, memo, hasPairedSwapVal, hasExplicitHiveVal);
+        var isSaleOrOutgoingSwap = !isUnstakeTransition && !isLpDepositOrWithdraw && direction === 'outflow' && (
+          chainMatchesDir ||
+          isRealizedSaleOrSwapOp(op, isSwap, direction, toAcct, memo, hasPairedSwapVal, hasExplicitHiveVal)
+        );
         var counterParty = direction === 'outflow' ? (toAcct || '—') : (fromAcct || toAcct || '—');
 
         var derivedPrice = deriveRecordHivePrice(r, qty, 0);
@@ -2548,10 +2698,13 @@
           }
         }
 
+        var hopSuffix = (chainMatchesDir && chainInfo && chainInfo.hopCount > 1)
+          ? (' [' + chainInfo.hopCount + '-hop swap]')
+          : '';
         var displayOp = isLpDepositOrWithdraw
           ? (op + ' (liquidity pool)')
           : (isSwap
-              ? (direction === 'inflow' ? (op + ' (swap buy)') : (direction === 'outflow' ? (op + ' (swap sell)') : op))
+              ? (direction === 'inflow' ? (op + ' (swap buy' + hopSuffix + ')') : (direction === 'outflow' ? (op + ' (swap sell' + hopSuffix + ')') : op))
               : (earnedReward
                   ? (op + (isLpOrPoolRewardInflow ? ' (pool distribution)' : ' (earned/delegation)'))
                   : (isPurchase && op.indexOf('buy') === -1
@@ -2712,16 +2865,18 @@
         return Promise.reject(new Error('No tokens selected for the report.'));
       }
 
-      setStatus('Scanning history for @' + acct + ' across ' + targetSymbols.length + ' selected token(s)...', false);
+      setStatus('Scanning full account & multi-hop swap history for @' + acct + ' across ' + targetSymbols.length + ' selected token(s)...', false);
 
       return Promise.all([
         fetchAllAccountTokenBalances(acct).catch(function () { return []; }),
         fetchPaginatedAccountHistory(acct, 'SWAP.HIVE', 500, 0).catch(function () { return { records: [] }; }),
+        fetchAllAccountHistoryUnfiltered(acct, 200).catch(function () { return { records: [] }; }),
         fetchHiveUsdPrice().catch(function () { return state.market.hiveUsd || 0.035; })
       ]).then(function (res) {
         var allBals = Array.isArray(res[0]) ? res[0] : [];
         var swapHiveRows = (res[1] && Array.isArray(res[1].records)) ? res[1].records : [];
-        var hiveUsd = res[2] || state.market.hiveUsd || 0.035;
+        var allAccountRows = (res[2] && Array.isArray(res[2].records)) ? res[2].records : [];
+        var hiveUsd = res[3] || state.market.hiveUsd || 0.035;
         state.market.hiveUsd = hiveUsd;
 
         var balMap = {};
@@ -2742,21 +2897,26 @@
 
           return Promise.all([
             fetchPaginatedAccountHistory(acct, sym, 150, 0).catch(function () { return { records: [] }; }),
-            fetchMarketPrices(sym).catch(function () { return { lastPrice: sym === 'SWAP.HIVE' ? 1 : 0 }; }),
-            sym === 'EDSI'
-              ? fetchPaginatedAccountHistory(acct, 'EDS', 150, 0).catch(function () { return { records: [] }; })
-              : Promise.resolve({ records: [] })
+            fetchMarketPrices(sym).catch(function () { return { lastPrice: sym === 'SWAP.HIVE' ? 1 : 0 }; })
           ]).then(function (extraRes) {
             var symHistObj = extraRes[0] || {};
             var directSymRows = Array.isArray(symHistObj.records) ? symHistObj.records : [];
             var mkt = extraRes[1] || {};
-            var edsHistObj = extraRes[2] || {};
-            var edsRawRows = Array.isArray(edsHistObj.records) ? edsHistObj.records : [];
             var cachedMkt = marketDataCache.get(sym);
             var symTrades = cachedMkt && Array.isArray(cachedMkt.tradeHistory) ? cachedMkt.tradeHistory : [];
             var price = (mkt && (mkt.lastPrice || mkt.highestBid || mkt.lowestAsk)) || (sym === 'SWAP.HIVE' ? 1 : 0);
 
-            var split = normalizeRowsForSymbol(directSymRows, swapHiveRows, acct, sym, 0, Date.now(), price, symTrades, { edsRawRows: edsRawRows });
+            var split = normalizeRowsForSymbol(
+              directSymRows,
+              swapHiveRows,
+              acct,
+              sym,
+              0,
+              Date.now(),
+              price,
+              symTrades,
+              { allAccountRows: allAccountRows }
+            );
             var allSymRows = (split.prior || []).concat(split.period || []);
             var summary = computeSummaryMetricsFromLedger(allSymRows, mkt, hiveUsd);
 
@@ -3117,6 +3277,10 @@
       return tryBase(0);
     }
 
+    function fetchAllAccountHistoryUnfiltered(account, maxPages) {
+      return fetchPaginatedAccountHistory(account, '', maxPages || 200, 0);
+    }
+
     function inferSwapHiveLegDirection(r, account) {
       var op = String((r && (r.operation || r.action)) || '').toLowerCase();
       var memo = String((r && r.memo) || '');
@@ -3203,7 +3367,6 @@
         var sBlock = String(sr.blockNumber || sr.block_num || '').trim();
         var matchedLeg = null;
 
-        // 1. Exact transactionId / baseTxId match
         var txCandidates = [];
         if (sTx && byTx[sTx]) txCandidates = txCandidates.concat(byTx[sTx]);
         if (sBaseTx && sBaseTx !== sTx && byTx[sBaseTx]) txCandidates = txCandidates.concat(byTx[sBaseTx]);
@@ -3225,7 +3388,6 @@
           }
         }
 
-        // 2. Same blockNumber + within 1500ms for market/swap operations
         if (!matchedLeg && sBlock && byBlock[sBlock] && (op.indexOf('buy') !== -1 || op.indexOf('sell') !== -1 || op.indexOf('swap') !== -1 || op.indexOf('marketpools') !== -1)) {
           var bestScore = Infinity;
           for (var bIdx = 0; bIdx < byBlock[sBlock].length; bIdx++) {
@@ -3258,18 +3420,26 @@
         symbol === 'SWAP.HIVE'
           ? Promise.resolve({ records: [] })
           : fetchPaginatedAccountHistory(account, 'SWAP.HIVE', 500, 0).catch(function () { return { records: [] }; }),
-        symbol === 'EDSI'
-          ? fetchPaginatedAccountHistory(account, 'EDS', 150, 0).catch(function () { return { records: [] }; })
-          : Promise.resolve({ records: [] })
+        fetchAllAccountHistoryUnfiltered(account, 200).catch(function () { return { records: [] }; })
       ]).then(function (combined) {
         var symHistObj = combined[0] || {};
         var directSymHist = Array.isArray(symHistObj.records) ? symHistObj.records : [];
         var swapHistObj = combined[1] || {};
         var swapHiveRows = Array.isArray(swapHistObj.records) ? swapHistObj.records : [];
-        var edsHistObj = combined[2] || {};
-        var edsRawRows = Array.isArray(edsHistObj.records) ? edsHistObj.records : [];
+        var allHistObj = combined[2] || {};
+        var allAccountRows = Array.isArray(allHistObj.records) ? allHistObj.records : [];
 
-        var split = normalizeRowsForSymbol(directSymHist, swapHiveRows, account, symbol, startMs, endMs, refPrice, null, { edsRawRows: edsRawRows });
+        var split = normalizeRowsForSymbol(
+          directSymHist,
+          swapHiveRows,
+          account,
+          symbol,
+          startMs,
+          endMs,
+          refPrice,
+          null,
+          { allAccountRows: allAccountRows }
+        );
         state.priorLedger = split.prior;
         return split.period || [];
       });
@@ -3456,7 +3626,7 @@
 
       var btn = document.getElementById('analyzeBtn');
       if (btn) btn.disabled = true;
-      setStatus('Checking balances, swaps & P&L for ' + symbol + ' (@' + account + ')...', false);
+      setStatus('Checking balances, multi-hop swaps & P&L for ' + symbol + ' (@' + account + ')...', false);
 
       var elixirTask = symbol === 'ELIXIR'
         ? Promise.resolve(null)
