@@ -655,9 +655,16 @@
 
   <div id="singleTokenSections">
     <div class="panel" id="analysisPanel">
-      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:12px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
         <h3 style="margin:0; font-size:17px;" id="analysisHeading">Staked Holdings, Earnings &amp; Profit / Loss Summary</h3>
         <span style="font-size:12px; color:var(--text-muted);" id="analysisWindowBadge">No period analyzed yet</span>
+      </div>
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:12px; padding:8px 12px; background:var(--surface-2); border:1px solid var(--border); border-radius:8px; font-size:12px;">
+        <label style="display:flex; align-items:center; gap:8px; cursor:pointer; margin:0; color:var(--text-main);">
+          <input type="checkbox" id="zeroCostLpToggle" onchange="onZeroCostLpToggleChange(this.checked)" style="accent-color:var(--hive-red); cursor:pointer;" />
+          <span><strong>$0 LP Reward Basis</strong> (treat inflows as LP rewards with 0 purchase cost basis)</span>
+        </label>
+        <span style="color:var(--text-muted);" id="zeroCostLpStatus">Default: off</span>
       </div>
 
       <div class="metrics-grid">
@@ -865,6 +872,71 @@
     var THEME_KEY = 'nectar_lens_theme';
     var WEEKLY_REPORT_USAGE_KEY = 'nectar_lens_weekly_elixir_reports_v2';
     var PAID_REPORT_RECEIPTS_KEY = 'nectar_lens_paid_report_txs_v1';
+    var ZERO_COST_LP_KEY = 'nectar_lens_zero_cost_lp_v1';
+
+    var DEFAULT_ZERO_COST_LP_OVERRIDES = {
+      'bulliontools|TRIBE': true
+    };
+
+    function getZeroCostLpKey(account, symbol) {
+      var acct = stripLeadingAt(account);
+      var sym = String(symbol || '').trim().toUpperCase();
+      if (!acct || !sym) return '';
+      return acct + '|' + sym;
+    }
+
+    function isZeroCostLpEnabled(account, symbol) {
+      var key = getZeroCostLpKey(account, symbol);
+      if (!key) return false;
+      var savedMap = readJsonStorage(ZERO_COST_LP_KEY, {});
+      if (Object.prototype.hasOwnProperty.call(savedMap, key)) {
+        return Boolean(savedMap[key]);
+      }
+      return Boolean(DEFAULT_ZERO_COST_LP_OVERRIDES[key]);
+    }
+
+    function setZeroCostLpEnabled(account, symbol, enabled) {
+      var key = getZeroCostLpKey(account, symbol);
+      if (!key) return;
+      var savedMap = readJsonStorage(ZERO_COST_LP_KEY, {});
+      savedMap[key] = Boolean(enabled);
+      writeJsonStorage(ZERO_COST_LP_KEY, savedMap);
+    }
+
+    function syncZeroCostLpToggleUI() {
+      var acct = getActiveAccount();
+      var sym = getActiveSymbol();
+      var cb = document.getElementById('zeroCostLpToggle');
+      var statusEl = document.getElementById('zeroCostLpStatus');
+      var active = isZeroCostLpEnabled(acct, sym);
+      if (cb) cb.checked = active;
+      if (statusEl) {
+        var key = getZeroCostLpKey(acct, sym);
+        var savedMap = readJsonStorage(ZERO_COST_LP_KEY, {});
+        var isDefault = key && !Object.prototype.hasOwnProperty.call(savedMap, key) && Boolean(DEFAULT_ZERO_COST_LP_OVERRIDES[key]);
+        if (!key) {
+          statusEl.textContent = 'Select account & token';
+        } else if (active) {
+          statusEl.textContent = isDefault ? 'Active (default for ' + key + ')' : 'Active for ' + key;
+        } else {
+          statusEl.textContent = 'Off for ' + key;
+        }
+      }
+    }
+
+    function onZeroCostLpToggleChange(checked) {
+      var acct = getActiveAccount();
+      var sym = getActiveSymbol();
+      if (!acct || !sym) {
+        syncZeroCostLpToggleUI();
+        return;
+      }
+      setZeroCostLpEnabled(acct, sym, Boolean(checked));
+      syncZeroCostLpToggleUI();
+      if (Array.isArray(state.ledger)) {
+        renderAnalysisSummary(acct, sym, state.ledger);
+      }
+    }
 
     var REPORT_RECIPIENT = 'nectarbytes';
     var REPORT_FEE_HIVE = 1.0;
@@ -1949,9 +2021,10 @@
         if (seenNormalized[dedupNormKey]) continue;
         seenNormalized[dedupNormKey] = true;
 
-        var isPurchase = direction === 'inflow' && isDirectPurchaseOp(op, isSwap, direction, fromAcct, toAcct, memo);
-        var isBuyOrSwapInflow = direction === 'inflow' && (isPurchase || isSwap);
-        var earnedReward = !isBuyOrSwapInflow && direction === 'inflow' && isEarnedRewardOp(op, fromAcct, toAcct, acct, memo);
+        var zeroCostLp = direction === 'inflow' && isZeroCostLpEnabled(acct, symbol);
+        var isPurchase = !zeroCostLp && direction === 'inflow' && isDirectPurchaseOp(op, isSwap, direction, fromAcct, toAcct, memo);
+        var isBuyOrSwapInflow = !zeroCostLp && direction === 'inflow' && (isPurchase || isSwap);
+        var earnedReward = zeroCostLp || (!isBuyOrSwapInflow && direction === 'inflow' && isEarnedRewardOp(op, fromAcct, toAcct, acct, memo));
         var isSaleOrOutgoingSwap = direction === 'outflow' && isRealizedSaleOrSwapOp(op, isSwap, direction, toAcct, memo);
         var counterParty = direction === 'outflow' ? (toAcct || '—') : (fromAcct || toAcct || '—');
 
@@ -1963,8 +2036,8 @@
           r.amountHive !== undefined ||
           r.hiveAmount !== undefined
         );
-        var derivedPrice = deriveRecordHivePrice(r, qty, 0);
-        var historicalPrice = getHistoricalTradePriceAt(tsMs, refPrice);
+        var derivedPrice = earnedReward ? 0 : deriveRecordHivePrice(r, qty, 0);
+        var historicalPrice = earnedReward ? 0 : getHistoricalTradePriceAt(tsMs, refPrice);
 
         var hasAccuratePrice = !earnedReward && (
           hasExplicitHiveVal ||
@@ -1978,7 +2051,7 @@
         var hasKnownCost = false;
 
         if (direction === 'inflow') {
-          if (!isBuyOrSwapInflow) {
+          if (earnedReward || !isBuyOrSwapInflow) {
             hiveValue = 0;
             unitCostHive = 0;
             hasKnownCost = true;
@@ -2797,7 +2870,8 @@
       var shouldRecordRealized = trackRealized !== false;
 
       if (row.direction === 'inflow' && row.qty > 0) {
-        var unitHive = row.earnedReward
+        var isZeroLpRow = Boolean(row.earnedReward) || isZeroCostLpEnabled(getActiveAccount(), getActiveSymbol());
+        var unitHive = isZeroLpRow
           ? 0
           : (row.hasKnownCost && row.hasExplicitHiveVal && row.qty > 0
               ? (row.hiveValue / row.qty)
@@ -2805,7 +2879,7 @@
                   ? row.unitCostHive
                   : (row.earnedReward ? 0 : getHistoricalTradePriceAt(row.tsMs, currentPrice))));
 
-        if (row.earnedReward) {
+        if (isZeroLpRow) {
           acc.earnedQty += row.qty;
           unitHive = 0;
         } else if (row.isPurchase || row.isSwap || row.hasKnownCost) {
@@ -2931,6 +3005,7 @@
     }
 
     function renderAnalysisSummary(account, symbol, ledgerRows) {
+      syncZeroCostLpToggleUI();
       var headingEl = document.getElementById('analysisHeading');
       var badgeEl = document.getElementById('analysisWindowBadge');
       if (headingEl) headingEl.textContent = symbol + ' Staked Holdings, Earnings & P&L (@' + account + ')';
@@ -2962,6 +3037,8 @@
         if (r.direction === 'inflow') {
           earnedQty += r.qty;
           if (
+            !r.earnedReward &&
+            !isZeroCostLpEnabled(account, symbol) &&
             (r.isPurchase || r.isSwap) &&
             isFinite(r.qty) && r.qty > 0 &&
             r.hasAccuratePrice &&
@@ -3373,10 +3450,19 @@
 
       var symInput = document.getElementById('symbolInput');
       if (symInput) {
+        symInput.addEventListener('input', function () {
+          syncZeroCostLpToggleUI();
+        });
         symInput.addEventListener('keydown', function (ev) {
           if (ev.key === 'Enter') runTokenAnalysis();
         });
       }
+      if (accInput) {
+        accInput.addEventListener('input', function () {
+          syncZeroCostLpToggleUI();
+        });
+      }
+      syncZeroCostLpToggleUI();
 
       if (getActiveAccount()) {
         refreshElixirPerkStatus();
