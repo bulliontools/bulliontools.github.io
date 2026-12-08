@@ -1,3 +1,4 @@
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -684,7 +685,8 @@
     <div class="controls" id="singleTokenControls">
       <input type="text" id="accountInput" placeholder="Hive username (auto-filled on Keychain login)" autocapitalize="none" autocorrect="off" />
       <input type="text" id="symbolInput" value="" placeholder="Token symbol (e.g. TRIBE, PIZZA, DAB)" autocapitalize="characters" autocorrect="off" style="max-width:210px;" />
-      <button type="button" class="primary-btn" id="analyzeBtn" onclick="runTokenAnalysis()">Analyze Earnings</button>
+      <button type="button" class="primary-btn" id="analyzeBtn" onclick="runTokenAnalysis(false)">Analyze Earnings</button>
+      <button type="button" class="kc-btn" id="forceRescanBtn" onclick="runTokenAnalysis(true)" title="Clear saved transaction cache and re-scan from chain">↻ Force Re-Scan</button>
     </div>
 
     <div class="date-range-row" id="customDatesRow">
@@ -924,6 +926,8 @@
     var WEEKLY_REPORT_USAGE_KEY = 'nectar_lens_weekly_elixir_reports_v2';
     var PAID_REPORT_RECEIPTS_KEY = 'nectar_lens_paid_report_txs_v1';
     var DIVIDEND_TOKENS_KEY = 'nectar_lens_dividend_tokens_v1';
+    var TX_CACHE_DB_NAME = 'NectarLensTxCacheDB';
+    var TX_CACHE_DB_VERSION = 1;
 
     var REPORT_RECIPIENT = 'nectarbytes';
     var REPORT_FEE_HIVE = 1.0;
@@ -933,7 +937,6 @@
     var HISTORY_PAGE_SIZE = 500;
     var RPC_PAGE_SIZE = 1000;
     var REQUEST_TIMEOUT_MS = 6500;
-    var MAX_SEARCH_BUDGET_MS = 240000; // Strictly < 5 minutes (4m00s cap)
 
     var HIVE_RPC_ENDPOINTS = [
       'https://api.hive.blog',
@@ -954,9 +957,11 @@
 
     var historyCache = new Map();
     var marketDataCache = new Map();
+    var l1ScanPromiseCache = new Map();
     var l1SwapCache = new Map();
     var l1TransferCache = new Map();
     var tokenPriceCache = new Map();
+    var indexedDbPromise = null;
 
     var state = {
       kcUser: '',
@@ -982,33 +987,126 @@
       availableTokens: [],
       selectedReportSymbols: {},
       lastReportRows: [],
-      lastReportAccount: '',
-      searchDeadlineMs: 0
+      lastReportAccount: ''
     };
 
-    function beginSearchBudget(budgetMs) {
-      var cap = typeof budgetMs === 'number' && budgetMs > 0 ? budgetMs : MAX_SEARCH_BUDGET_MS;
-      state.searchDeadlineMs = Date.now() + cap;
-      return state.searchDeadlineMs;
+    function openTxCacheDb() {
+      if (indexedDbPromise) return indexedDbPromise;
+      if (typeof indexedDB === 'undefined') {
+        indexedDbPromise = Promise.resolve(null);
+        return indexedDbPromise;
+      }
+      indexedDbPromise = new Promise(function (resolve) {
+        try {
+          var req = indexedDB.open(TX_CACHE_DB_NAME, TX_CACHE_DB_VERSION);
+          req.onupgradeneeded = function (ev) {
+            var db = ev.target.result;
+            if (!db.objectStoreNames.contains('l1_accounts')) {
+              db.createObjectStore('l1_accounts', { keyPath: 'account' });
+            }
+            if (!db.objectStoreNames.contains('l2_histories')) {
+              db.createObjectStore('l2_histories', { keyPath: 'key' });
+            }
+          };
+          req.onsuccess = function () { resolve(req.result); };
+          req.onerror = function () { resolve(null); };
+        } catch (e) {
+          resolve(null);
+        }
+      });
+      return indexedDbPromise;
     }
 
-    function isSearchBudgetExhausted() {
-      return Boolean(state.searchDeadlineMs && Date.now() >= state.searchDeadlineMs);
+    function idbGet(storeName, key) {
+      return openTxCacheDb().then(function (db) {
+        if (!db) return null;
+        return new Promise(function (resolve) {
+          try {
+            var tx = db.transaction(storeName, 'readonly');
+            var store = tx.objectStore(storeName);
+            var req = store.get(key);
+            req.onsuccess = function () { resolve(req.result || null); };
+            req.onerror = function () { resolve(null); };
+          } catch (e) {
+            resolve(null);
+          }
+        });
+      });
     }
 
-    function remainingSearchBudgetMs() {
-      if (!state.searchDeadlineMs) return MAX_SEARCH_BUDGET_MS;
-      return Math.max(0, state.searchDeadlineMs - Date.now());
+    function idbPut(storeName, value) {
+      return openTxCacheDb().then(function (db) {
+        if (!db) return false;
+        return new Promise(function (resolve) {
+          try {
+            var tx = db.transaction(storeName, 'readwrite');
+            var store = tx.objectStore(storeName);
+            var req = store.put(value);
+            req.onsuccess = function () { resolve(true); };
+            req.onerror = function () { resolve(false); };
+          } catch (e) {
+            resolve(false);
+          }
+        });
+      });
+    }
+
+    function idbDelete(storeName, key) {
+      return openTxCacheDb().then(function (db) {
+        if (!db) return false;
+        return new Promise(function (resolve) {
+          try {
+            var tx = db.transaction(storeName, 'readwrite');
+            var store = tx.objectStore(storeName);
+            var req = store.delete(key);
+            req.onsuccess = function () { resolve(true); };
+            req.onerror = function () { resolve(false); };
+          } catch (e) {
+            resolve(false);
+          }
+        });
+      });
+    }
+
+    function clearPersistentAccountCaches(account) {
+      var acct = stripLeadingAt(account);
+      historyCache.clear();
+      l1ScanPromiseCache.clear();
+      l1SwapCache.clear();
+      l1TransferCache.clear();
+      tokenPriceCache.clear();
+      if (!acct) return Promise.resolve();
+      return Promise.all([
+        idbDelete('l1_accounts', acct),
+        openTxCacheDb().then(function (db) {
+          if (!db) return;
+          return new Promise(function (resolve) {
+            try {
+              var tx = db.transaction('l2_histories', 'readwrite');
+              var store = tx.objectStore('l2_histories');
+              var req = store.openCursor();
+              req.onsuccess = function (ev) {
+                var cursor = ev.target.result;
+                if (cursor) {
+                  if (String(cursor.key || '').indexOf(acct + '|') === 0) {
+                    cursor.delete();
+                  }
+                  cursor.continue();
+                } else {
+                  resolve();
+                }
+              };
+              req.onerror = function () { resolve(); };
+            } catch (e) {
+              resolve();
+            }
+          });
+        })
+      ]).then(function () {});
     }
 
     function fetchWithTimeout(url, options, timeoutMs) {
-      var rem = remainingSearchBudgetMs();
-      if (state.searchDeadlineMs && rem <= 0) {
-        return Promise.reject(new Error('Search budget reached (<5 min cap)'));
-      }
-      var requested = timeoutMs || REQUEST_TIMEOUT_MS;
-      var ms = state.searchDeadlineMs ? Math.max(400, Math.min(requested, rem)) : requested;
-
+      var ms = timeoutMs || REQUEST_TIMEOUT_MS;
       if (typeof AbortController === 'undefined') {
         return fetch(url, options);
       }
@@ -1029,7 +1127,7 @@
       var runners = [];
 
       function runOne() {
-        if (cursor >= items.length || isSearchBudgetExhausted()) return Promise.resolve();
+        if (cursor >= items.length) return Promise.resolve();
         var index = cursor++;
         return Promise.resolve()
           .then(function () { return worker(items[index], index); })
@@ -1243,7 +1341,7 @@
       syncDividendUIForToken(acct, sym);
       renderTokenSelectionGrid();
       if (acct && state.ledger.length > 0) {
-        runTokenAnalysis();
+        runTokenAnalysis(false);
       }
     }
 
@@ -1410,7 +1508,7 @@
           refreshElixirPerkStatus();
           loadSelectableTokensForAccount();
           if (sym) {
-            runTokenAnalysis();
+            runTokenAnalysis(false);
           }
         } else {
           setStatus('Hive Keychain signature was cancelled or failed.', true);
@@ -1505,8 +1603,8 @@
       var idx = 0;
       var body = JSON.stringify(payloadObj);
       function next() {
-        if (idx >= endpoints.length || isSearchBudgetExhausted()) {
-          return Promise.reject(new Error('All endpoints failed or search budget reached'));
+        if (idx >= endpoints.length) {
+          return Promise.reject(new Error('All endpoints failed'));
         }
         var url = endpoints[idx++];
         return fetchWithTimeout(url, {
@@ -1582,7 +1680,6 @@
       var offset = 0;
 
       function nextBatch() {
-        if (isSearchBudgetExhausted()) return Promise.resolve(allRows);
         return postJsonWithFallback(HIVE_ENGINE_CONTRACTS_ENDPOINTS, {
           jsonrpc: '2.0',
           method: 'find',
@@ -1614,10 +1711,10 @@
 
       return Promise.all([
         fetchPaginatedAccountHistory(acct, '', 600, 0).catch(function () { return { records: [] }; }),
-        fetchHiveL1MultiHopSwaps(acct).catch(function () { return {}; })
+        fetchHiveLayer1Data(acct).catch(function () { return { swapsByTx: {}, transfers: { outgoingHive: [], incomingHive: [] } }; })
       ]).then(function (res) {
         var histRows = (res[0] && Array.isArray(res[0].records)) ? res[0].records : [];
-        var l1Swaps = res[1] || {};
+        var l1Swaps = (res[1] && res[1].swapsByTx) || {};
         var discovered = {};
 
         for (var i = 0; i < histRows.length; i++) {
@@ -2530,239 +2627,284 @@
       return swapLegs;
     }
 
-    function fetchHiveL1MultiHopSwaps(account, maxOps) {
-      var acct = stripLeadingAt(account);
-      if (!acct) return Promise.resolve({});
-      if (l1SwapCache.has(acct)) {
-        return Promise.resolve(l1SwapCache.get(acct));
+    function getL1OpUniqueKey(seqNum, entry, opName, body) {
+      var tx = normalizeTxHash(entry && entry.trx_id ? entry.trx_id : '');
+      var blk = entry && entry.block ? String(entry.block) : '';
+      if (tx && opName === 'custom_json') {
+        return 'l1tx:' + tx + ':' + String((body && body.id) || '');
       }
-
-      var capOps = typeof maxOps === 'number' && maxOps > 0 ? maxOps : 150000;
-      var parsedByTx = {};
-      var startWallMs = Date.now();
-      var pagesFetched = 0;
-
-      function parseL1HistoryBatch(hist) {
-        var minSeqSeen = Infinity;
-        for (var i = 0; i < hist.length; i++) {
-          var item = hist[i];
-          if (!Array.isArray(item) || item.length < 2) continue;
-          var seqNum = Number(item[0]);
-          if (isFinite(seqNum) && seqNum < minSeqSeen) minSeqSeen = seqNum;
-
-          var entry = item[1] || {};
-          var op = Array.isArray(entry.op) ? entry.op : [];
-          if (op[0] !== 'custom_json') continue;
-          var body = op[1] || {};
-          if (String(body.id || '') !== 'ssc-mainnet-hive') continue;
-
-          var parsedJson = null;
-          try {
-            parsedJson = typeof body.json === 'string' ? JSON.parse(body.json) : body.json;
-            if (typeof parsedJson === 'string') parsedJson = JSON.parse(parsedJson);
-          } catch (e) {
-            continue;
-          }
-          var swapLegs = parseSwapActionsFromPayload(parsedJson);
-
-          if (swapLegs.length > 0) {
-            var baseTx = normalizeTxHash(entry.trx_id || '');
-            var tsMs = parseRowTimestampMs({ timestamp: entry.timestamp });
-            var l1BlockNum = String(entry.block || '');
-            var firstLeg = swapLegs[0];
-            var lastLeg = swapLegs[swapLegs.length - 1];
-            var pathSymbols = [firstLeg.inSym];
-            var poolPairs = [];
-            for (var s = 0; s < swapLegs.length; s++) {
-              if (swapLegs[s].outSym) pathSymbols.push(swapLegs[s].outSym);
-              if (swapLegs[s].pair) poolPairs.push(swapLegs[s].pair);
-            }
-
-            var chainRecord = {
-              txHash: baseTx,
-              blockNum: l1BlockNum,
-              tsMs: tsMs,
-              legs: swapLegs,
-              poolPairs: poolPairs,
-              hopCount: swapLegs.length,
-              pathLabel: pathSymbols.join(' → '),
-              firstInSym: firstLeg.inSym,
-              firstInAmt: firstLeg.inAmt,
-              finalOutSym: lastLeg.outSym,
-              finalMinOut: lastLeg.minOut
-            };
-
-            if (baseTx && !parsedByTx[baseTx]) parsedByTx[baseTx] = chainRecord;
-            if (l1BlockNum && !parsedByTx['l1blk:' + l1BlockNum]) parsedByTx['l1blk:' + l1BlockNum] = chainRecord;
-          }
-        }
-        return minSeqSeen;
+      if (tx && opName === 'transfer') {
+        return 'l1tr:' + tx + ':' + stripLeadingAt((body && body.from) || '') + ':' + stripLeadingAt((body && body.to) || '') + ':' + String((body && body.amount) || '');
       }
-
-      function fetchPageAtStart(startIdx, fetchedCount, nodeIdx) {
-        if (fetchedCount >= capOps || nodeIdx >= HIVE_RPC_ENDPOINTS.length || isSearchBudgetExhausted()) {
-          l1SwapCache.set(acct, parsedByTx);
-          return Promise.resolve(parsedByTx);
-        }
-        var batchLimit = startIdx >= 0 ? Math.min(1000, startIdx + 1) : 1000;
-        if (batchLimit <= 0) {
-          l1SwapCache.set(acct, parsedByTx);
-          return Promise.resolve(parsedByTx);
-        }
-
-        pagesFetched++;
-        if (pagesFetched % 15 === 0) {
-          var sec = ((Date.now() - startWallMs) / 1000).toFixed(1);
-          setStatus('Scanning L1 swap/contract history for @' + acct + ' (' + fetchedCount + ' ops · ' + sec + 's)...', false);
-        }
-
-        var url = HIVE_RPC_ENDPOINTS[nodeIdx];
-        return fetchWithTimeout(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            jsonrpc: '2.0',
-            method: 'condenser_api.get_account_history',
-            params: [acct, startIdx, batchLimit],
-            id: 77
-          })
-        }, REQUEST_TIMEOUT_MS).then(function (res) {
-          if (!res.ok) throw new Error('HTTP ' + res.status);
-          return res.json();
-        }).then(function (data) {
-          var hist = Array.isArray(data && data.result) ? data.result : [];
-          if (!hist.length) {
-            l1SwapCache.set(acct, parsedByTx);
-            return parsedByTx;
-          }
-          var minSeqSeen = parseL1HistoryBatch(hist);
-          var nextFetched = fetchedCount + hist.length;
-          if (hist.length < batchLimit || !isFinite(minSeqSeen) || minSeqSeen <= 0) {
-            l1SwapCache.set(acct, parsedByTx);
-            return parsedByTx;
-          }
-          return fetchPageAtStart(minSeqSeen - 1, nextFetched, nodeIdx);
-        }).catch(function () {
-          return fetchPageAtStart(startIdx, fetchedCount, nodeIdx + 1);
-        });
+      if (isFinite(Number(seqNum)) && Number(seqNum) >= 0) {
+        return 'l1seq:' + String(Number(seqNum));
       }
-
-      return fetchPageAtStart(-1, 0, 0);
+      return 'l1blk:' + blk + ':' + opName + ':' + JSON.stringify(body || {}).slice(0, 80);
     }
 
-    function fetchHiveL1Transfers(account, maxOps) {
+    function buildL1DerivedMaps(acct, seenOpKeys, cachedSwapsByTx, cachedOutgoingHive, cachedIncomingHive) {
+      var parsedByTx = Object.assign({}, cachedSwapsByTx || {});
+      var outgoingHive = Array.isArray(cachedOutgoingHive) ? cachedOutgoingHive.slice() : [];
+      var incomingHive = Array.isArray(cachedIncomingHive) ? cachedIncomingHive.slice() : [];
+
+      var outSeen = {};
+      var cleanOut = [];
+      for (var i = 0; i < outgoingHive.length; i++) {
+        var o = outgoingHive[i];
+        if (!o) continue;
+        var ok = (o.trxId || ('ts:' + o.tsMs)) + '|' + o.from + '|' + o.to + '|' + Number(o.amountHive || 0).toFixed(3);
+        if (outSeen[ok]) continue;
+        outSeen[ok] = true;
+        cleanOut.push(Object.assign({}, o, { used: false }));
+      }
+
+      var inSeen = {};
+      var cleanIn = [];
+      for (var j = 0; j < incomingHive.length; j++) {
+        var n = incomingHive[j];
+        if (!n) continue;
+        var ik = (n.trxId || ('ts:' + n.tsMs)) + '|' + n.from + '|' + n.to + '|' + Number(n.amountHive || 0).toFixed(3);
+        if (inSeen[ik]) continue;
+        inSeen[ik] = true;
+        cleanIn.push(Object.assign({}, n, { used: false }));
+      }
+
+      cleanOut.sort(function (a, b) { return (a.tsMs || 0) - (b.tsMs || 0); });
+      cleanIn.sort(function (a, b) { return (a.tsMs || 0) - (b.tsMs || 0); });
+
+      return {
+        account: acct,
+        seenOpKeys: seenOpKeys,
+        swapsByTx: parsedByTx,
+        transfers: {
+          outgoingHive: cleanOut,
+          incomingHive: cleanIn
+        }
+      };
+    }
+
+    // Unified L1 scan: fetches swaps and HIVE transfers in one pass and caches known ops in IndexedDB
+    function fetchHiveLayer1Data(account) {
       var acct = stripLeadingAt(account);
-      if (!acct) return Promise.resolve({ outgoingHive: [], incomingHive: [] });
-      if (l1TransferCache.has(acct)) {
-        return Promise.resolve(l1TransferCache.get(acct));
+      if (!acct) {
+        return Promise.resolve({ swapsByTx: {}, transfers: { outgoingHive: [], incomingHive: [] } });
+      }
+      if (l1ScanPromiseCache.has(acct)) {
+        return l1ScanPromiseCache.get(acct);
       }
 
-      var capOps = typeof maxOps === 'number' && maxOps > 0 ? maxOps : 150000;
-      var outgoingHive = [];
-      var incomingHive = [];
-      var seenTx = {};
+      var promise = idbGet('l1_accounts', acct).then(function (persisted) {
+        var seenOpKeys = {};
+        var savedKeys = (persisted && Array.isArray(persisted.seenOpKeys)) ? persisted.seenOpKeys : [];
+        for (var k = 0; k < savedKeys.length; k++) {
+          seenOpKeys[savedKeys[k]] = true;
+        }
+        var cachedSwaps = (persisted && persisted.swapsByTx && typeof persisted.swapsByTx === 'object') ? persisted.swapsByTx : {};
+        var cachedOut = (persisted && Array.isArray(persisted.outgoingHive)) ? persisted.outgoingHive : [];
+        var cachedIn = (persisted && Array.isArray(persisted.incomingHive)) ? persisted.incomingHive : [];
+        var maxSeqSeen = (persisted && typeof persisted.maxSeqSeen === 'number') ? persisted.maxSeqSeen : -1;
 
-      function parseTransferBatch(hist) {
-        var minSeqSeen = Infinity;
-        for (var i = 0; i < hist.length; i++) {
-          var item = hist[i];
-          if (!Array.isArray(item) || item.length < 2) continue;
-          var seqNum = Number(item[0]);
-          if (isFinite(seqNum) && seqNum < minSeqSeen) minSeqSeen = seqNum;
+        var newSwapsByTx = Object.assign({}, cachedSwaps);
+        var newOut = cachedOut.slice();
+        var newIn = cachedIn.slice();
+        var newKeysAdded = false;
+        var highestSeqInRun = maxSeqSeen;
+        var startWallMs = Date.now();
+        var pagesFetched = 0;
 
-          var entry = item[1] || {};
-          var op = Array.isArray(entry.op) ? entry.op : [];
-          if (op[0] !== 'transfer') continue;
-          var body = op[1] || {};
-          var amtStr = String(body.amount || '').trim();
-          var parts = amtStr.split(/\s+/);
-          var numAmt = parseFloat(parts[0]) || 0;
-          var cur = String(parts[1] || '').toUpperCase();
-          if (numAmt <= 0 || cur !== 'HIVE') continue;
+        function ingestBatch(hist) {
+          var minSeqSeen = Infinity;
+          var hitKnownPageStreak = 0;
 
-          var fromAcct = stripLeadingAt(body.from || '');
-          var toAcct = stripLeadingAt(body.to || '');
-          var memo = String(body.memo || '');
-          var tsMs = parseRowTimestampMs({ timestamp: entry.timestamp });
-          var trxId = normalizeTxHash(entry.trx_id || '');
-          var key = (trxId || ('seq:' + seqNum)) + '|' + fromAcct + '|' + toAcct + '|' + numAmt.toFixed(3);
-          if (seenTx[key]) continue;
-          seenTx[key] = true;
+          for (var i = 0; i < hist.length; i++) {
+            var item = hist[i];
+            if (!Array.isArray(item) || item.length < 2) continue;
+            var seqNum = Number(item[0]);
+            if (isFinite(seqNum)) {
+              if (seqNum < minSeqSeen) minSeqSeen = seqNum;
+              if (seqNum > highestSeqInRun) highestSeqInRun = seqNum;
+            }
 
-          var rec = {
-            tsMs: tsMs,
-            from: fromAcct,
-            to: toAcct,
-            amountHive: numAmt,
-            memo: memo,
-            trxId: trxId,
-            used: false
+            var entry = item[1] || {};
+            var opArr = Array.isArray(entry.op) ? entry.op : [];
+            var opName = String(opArr[0] || '');
+            var body = opArr[1] || {};
+            var opKey = getL1OpUniqueKey(seqNum, entry, opName, body);
+
+            if (seenOpKeys[opKey]) {
+              hitKnownPageStreak++;
+              continue;
+            }
+            seenOpKeys[opKey] = true;
+            newKeysAdded = true;
+
+            if (opName === 'custom_json' && String(body.id || '') === 'ssc-mainnet-hive') {
+              var parsedJson = null;
+              try {
+                parsedJson = typeof body.json === 'string' ? JSON.parse(body.json) : body.json;
+                if (typeof parsedJson === 'string') parsedJson = JSON.parse(parsedJson);
+              } catch (e) {
+                parsedJson = null;
+              }
+              var swapLegs = parseSwapActionsFromPayload(parsedJson);
+              if (swapLegs.length > 0) {
+                var baseTx = normalizeTxHash(entry.trx_id || '');
+                var tsMs = parseRowTimestampMs({ timestamp: entry.timestamp });
+                var l1BlockNum = String(entry.block || '');
+                var firstLeg = swapLegs[0];
+                var lastLeg = swapLegs[swapLegs.length - 1];
+                var pathSymbols = [firstLeg.inSym];
+                var poolPairs = [];
+                for (var s = 0; s < swapLegs.length; s++) {
+                  if (swapLegs[s].outSym) pathSymbols.push(swapLegs[s].outSym);
+                  if (swapLegs[s].pair) poolPairs.push(swapLegs[s].pair);
+                }
+                var chainRecord = {
+                  txHash: baseTx,
+                  blockNum: l1BlockNum,
+                  tsMs: tsMs,
+                  legs: swapLegs,
+                  poolPairs: poolPairs,
+                  hopCount: swapLegs.length,
+                  pathLabel: pathSymbols.join(' → '),
+                  firstInSym: firstLeg.inSym,
+                  firstInAmt: firstLeg.inAmt,
+                  finalOutSym: lastLeg.outSym,
+                  finalMinOut: lastLeg.minOut
+                };
+                if (baseTx && !newSwapsByTx[baseTx]) newSwapsByTx[baseTx] = chainRecord;
+                if (l1BlockNum && !newSwapsByTx['l1blk:' + l1BlockNum]) newSwapsByTx['l1blk:' + l1BlockNum] = chainRecord;
+              }
+            } else if (opName === 'transfer') {
+              var amtStr = String(body.amount || '').trim();
+              var parts = amtStr.split(/\s+/);
+              var numAmt = parseFloat(parts[0]) || 0;
+              var cur = String(parts[1] || '').toUpperCase();
+              if (numAmt > 0 && cur === 'HIVE') {
+                var fromAcct = stripLeadingAt(body.from || '');
+                var toAcct = stripLeadingAt(body.to || '');
+                var rec = {
+                  tsMs: parseRowTimestampMs({ timestamp: entry.timestamp }),
+                  from: fromAcct,
+                  to: toAcct,
+                  amountHive: numAmt,
+                  memo: String(body.memo || ''),
+                  trxId: normalizeTxHash(entry.trx_id || ''),
+                  used: false
+                };
+                if (fromAcct === acct && toAcct !== acct) newOut.push(rec);
+                else if (toAcct === acct && fromAcct !== acct) newIn.push(rec);
+              }
+            }
+          }
+
+          return {
+            minSeqSeen: minSeqSeen,
+            allAlreadyKnown: hist.length > 0 && hitKnownPageStreak === hist.length
           };
-
-          if (fromAcct === acct && toAcct !== acct) {
-            outgoingHive.push(rec);
-          } else if (toAcct === acct && fromAcct !== acct) {
-            incomingHive.push(rec);
-          }
-        }
-        return minSeqSeen;
-      }
-
-      function fetchPageAtStart(startIdx, fetchedCount, nodeIdx) {
-        if (fetchedCount >= capOps || nodeIdx >= HIVE_RPC_ENDPOINTS.length || isSearchBudgetExhausted()) {
-          outgoingHive.sort(function (a, b) { return a.tsMs - b.tsMs; });
-          incomingHive.sort(function (a, b) { return a.tsMs - b.tsMs; });
-          var out = { outgoingHive: outgoingHive, incomingHive: incomingHive };
-          l1TransferCache.set(acct, out);
-          return Promise.resolve(out);
-        }
-        var batchLimit = startIdx >= 0 ? Math.min(1000, startIdx + 1) : 1000;
-        if (batchLimit <= 0) {
-          outgoingHive.sort(function (a, b) { return a.tsMs - b.tsMs; });
-          incomingHive.sort(function (a, b) { return a.tsMs - b.tsMs; });
-          var out0 = { outgoingHive: outgoingHive, incomingHive: incomingHive };
-          l1TransferCache.set(acct, out0);
-          return Promise.resolve(out0);
         }
 
-        var url = HIVE_RPC_ENDPOINTS[nodeIdx];
-        return fetchWithTimeout(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            jsonrpc: '2.0',
-            method: 'condenser_api.get_account_history',
-            params: [acct, startIdx, batchLimit],
-            id: 78
-          })
-        }, REQUEST_TIMEOUT_MS).then(function (res) {
-          if (!res.ok) throw new Error('HTTP ' + res.status);
-          return res.json();
-        }).then(function (data) {
-          var hist = Array.isArray(data && data.result) ? data.result : [];
-          if (!hist.length) {
-            outgoingHive.sort(function (a, b) { return a.tsMs - b.tsMs; });
-            incomingHive.sort(function (a, b) { return a.tsMs - b.tsMs; });
-            var out1 = { outgoingHive: outgoingHive, incomingHive: incomingHive };
-            l1TransferCache.set(acct, out1);
-            return out1;
-          }
-          var minSeqSeen = parseTransferBatch(hist);
-          var nextFetched = fetchedCount + hist.length;
-          if (hist.length < batchLimit || !isFinite(minSeqSeen) || minSeqSeen <= 0) {
-            outgoingHive.sort(function (a, b) { return a.tsMs - b.tsMs; });
-            incomingHive.sort(function (a, b) { return a.tsMs - b.tsMs; });
-            var out2 = { outgoingHive: outgoingHive, incomingHive: incomingHive };
-            l1TransferCache.set(acct, out2);
-            return out2;
-          }
-          return fetchPageAtStart(minSeqSeen - 1, nextFetched, nodeIdx);
-        }).catch(function () {
-          return fetchPageAtStart(startIdx, fetchedCount, nodeIdx + 1);
-        });
-      }
+        function persistSnapshot() {
+          var allKeys = Object.keys(seenOpKeys);
+          var trimmedKeys = allKeys.length > 250000 ? allKeys.slice(allKeys.length - 250000) : allKeys;
+          return idbPut('l1_accounts', {
+            account: acct,
+            maxSeqSeen: highestSeqInRun,
+            seenOpKeys: trimmedKeys,
+            swapsByTx: newSwapsByTx,
+            outgoingHive: newOut,
+            incomingHive: newIn,
+            updatedAt: Date.now()
+          });
+        }
 
-      return fetchPageAtStart(-1, 0, 0);
+        function fetchPageAtStart(startIdx, fetchedCount, nodeIdx) {
+          if (nodeIdx >= HIVE_RPC_ENDPOINTS.length) {
+            return persistSnapshot().then(function () {
+              var builtErr = buildL1DerivedMaps(acct, seenOpKeys, newSwapsByTx, newOut, newIn);
+              l1SwapCache.set(acct, builtErr.swapsByTx);
+              l1TransferCache.set(acct, builtErr.transfers);
+              return { swapsByTx: builtErr.swapsByTx, transfers: builtErr.transfers };
+            });
+          }
+          var batchLimit = startIdx >= 0 ? Math.min(1000, startIdx + 1) : 1000;
+          if (batchLimit <= 0) {
+            return persistSnapshot().then(function () {
+              var builtDone = buildL1DerivedMaps(acct, seenOpKeys, newSwapsByTx, newOut, newIn);
+              l1SwapCache.set(acct, builtDone.swapsByTx);
+              l1TransferCache.set(acct, builtDone.transfers);
+              return { swapsByTx: builtDone.swapsByTx, transfers: builtDone.transfers };
+            });
+          }
+
+          pagesFetched++;
+          if (pagesFetched % 15 === 0) {
+            var sec = ((Date.now() - startWallMs) / 1000).toFixed(1);
+            setStatus('Scanning L1 history for @' + acct + ' (' + fetchedCount + ' new ops · ' + sec + 's)...', false);
+          }
+
+          var url = HIVE_RPC_ENDPOINTS[nodeIdx];
+          return fetchWithTimeout(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              method: 'condenser_api.get_account_history',
+              params: [acct, startIdx, batchLimit],
+              id: 77
+            })
+          }, REQUEST_TIMEOUT_MS).then(function (res) {
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            return res.json();
+          }).then(function (data) {
+            var hist = Array.isArray(data && data.result) ? data.result : [];
+            if (!hist.length) {
+              return persistSnapshot().then(function () {
+                var builtEmpty = buildL1DerivedMaps(acct, seenOpKeys, newSwapsByTx, newOut, newIn);
+                l1SwapCache.set(acct, builtEmpty.swapsByTx);
+                l1TransferCache.set(acct, builtEmpty.transfers);
+                return { swapsByTx: builtEmpty.swapsByTx, transfers: builtEmpty.transfers };
+              });
+            }
+            var info = ingestBatch(hist);
+            var nextFetched = fetchedCount + hist.length;
+            if (info.allAlreadyKnown && maxSeqSeen >= 0) {
+              return persistSnapshot().then(function () {
+                var builtCached = buildL1DerivedMaps(acct, seenOpKeys, newSwapsByTx, newOut, newIn);
+                l1SwapCache.set(acct, builtCached.swapsByTx);
+                l1TransferCache.set(acct, builtCached.transfers);
+                return { swapsByTx: builtCached.swapsByTx, transfers: builtCached.transfers };
+              });
+            }
+            if (hist.length < batchLimit || !isFinite(info.minSeqSeen) || info.minSeqSeen <= 0) {
+              return persistSnapshot().then(function () {
+                var builtFull = buildL1DerivedMaps(acct, seenOpKeys, newSwapsByTx, newOut, newIn);
+                l1SwapCache.set(acct, builtFull.swapsByTx);
+                l1TransferCache.set(acct, builtFull.transfers);
+                return { swapsByTx: builtFull.swapsByTx, transfers: builtFull.transfers };
+              });
+            }
+            return fetchPageAtStart(info.minSeqSeen - 1, nextFetched, nodeIdx);
+          }).catch(function () {
+            return fetchPageAtStart(startIdx, fetchedCount, nodeIdx + 1);
+          });
+        }
+
+        return fetchPageAtStart(-1, 0, 0);
+      });
+
+      l1ScanPromiseCache.set(acct, promise);
+      return promise;
+    }
+
+    function fetchHiveL1MultiHopSwaps(account) {
+      return fetchHiveLayer1Data(account).then(function (d) { return (d && d.swapsByTx) || {}; });
+    }
+
+    function fetchHiveL1Transfers(account) {
+      return fetchHiveLayer1Data(account).then(function (d) {
+        return (d && d.transfers) || { outgoingHive: [], incomingHive: [] };
+      });
     }
 
     function matchLayer1HiveCostForInflow(l1TransfersObj, tsMs, fromAcct, memo, symbol) {
@@ -3606,21 +3748,20 @@
         return Promise.reject(new Error('No tokens selected for the report.'));
       }
 
-      beginSearchBudget(MAX_SEARCH_BUDGET_MS);
-      setStatus('Scanning swap & token history for @' + acct + ' across ' + targetSymbols.length + ' selected token(s) (<5 min cap)...', false);
+      setStatus('Scanning swap & token history for @' + acct + ' across ' + targetSymbols.length + ' selected token(s)...', false);
 
       return Promise.all([
         fetchAllAccountTokenBalances(acct).catch(function () { return []; }),
         fetchPaginatedAccountHistory(acct, 'SWAP.HIVE', 600, 0).catch(function () { return { records: [] }; }),
         fetchHiveUsdPrice().catch(function () { return state.market.hiveUsd || 0.035; }),
-        fetchHiveL1MultiHopSwaps(acct).catch(function () { return {}; }),
-        fetchHiveL1Transfers(acct).catch(function () { return { outgoingHive: [], incomingHive: [] }; })
+        fetchHiveLayer1Data(acct).catch(function () { return { swapsByTx: {}, transfers: { outgoingHive: [], incomingHive: [] } }; })
       ]).then(function (res) {
         var allBals = Array.isArray(res[0]) ? res[0] : [];
         var swapHiveRows = (res[1] && Array.isArray(res[1].records)) ? res[1].records : [];
         var hiveUsd = res[2] || state.market.hiveUsd || 0.035;
-        var l1SwapsByTx = res[3] || {};
-        var l1Transfers = res[4] || { outgoingHive: [], incomingHive: [] };
+        var l1Data = res[3] || { swapsByTx: {}, transfers: { outgoingHive: [], incomingHive: [] } };
+        var l1SwapsByTx = l1Data.swapsByTx || {};
+        var l1Transfers = l1Data.transfers || { outgoingHive: [], incomingHive: [] };
         state.market.hiveUsd = hiveUsd;
 
         var balMap = {};
@@ -3640,7 +3781,6 @@
           return getQuickTokenHivePrice(bSym);
         }).then(function () {
           function computeSingleTokenRow(sym, idx) {
-            if (isSearchBudgetExhausted()) return Promise.resolve(null);
             setStatus('Checking ' + sym + ' (' + (idx + 1) + ' of ' + targetSymbols.length + ') for @' + acct + '...', false);
             var bInfo = balMap[sym] || { liquid: 0, stake: 0, pendingUnstake: 0 };
 
@@ -3955,13 +4095,13 @@
 
     function getHistoryRowUniqueKey(r) {
       if (!r) return '';
+      if (r._id !== undefined && r._id !== null && String(r._id).indexOf('trade_') !== 0) {
+        return 'id:' + String(r._id);
+      }
       var op = String(r.operation || r.action || '').toLowerCase().trim();
       var sym = String(r.symbol || '').toUpperCase().trim();
       var qty = extractQty(r).toFixed(6);
       var tsSec = Math.round(parseRowTimestampMs(r) / 1000);
-      if (r._id !== undefined && r._id !== null && String(r._id).indexOf('trade_') !== 0) {
-        return 'id:' + String(r._id);
-      }
       var tx = String(r.transactionId || r.txId || r.trx_id || '').trim();
       var fromAcct = stripLeadingAt(r.from || r.sender || r.account || '');
       var toAcct = stripLeadingAt(r.to || r.receiver || r.buyer || '');
@@ -3969,17 +4109,45 @@
       return 'row:' + op + '|' + sym + '|' + qty + '|' + tsSec + '|' + fromAcct + '|' + toAcct;
     }
 
-    function fetchHistoryFromSingleBase(baseUrl, account, symbol, maxPages, stopBeforeMs) {
-      var rowsOut = [];
+    function mergeAndDedupeHistoryRecords(existingRows, incomingRows) {
+      var map = Object.create(null);
+      var orderedKeys = [];
+      var sources = [existingRows || [], incomingRows || []];
+      for (var s = 0; s < sources.length; s++) {
+        var list = sources[s];
+        for (var i = 0; i < list.length; i++) {
+          var row = list[i];
+          if (!row) continue;
+          var key = getHistoryRowUniqueKey(row);
+          if (!key) key = 'idx:' + s + ':' + i;
+          if (!map[key]) {
+            orderedKeys.push(key);
+          }
+          map[key] = row;
+        }
+      }
+      var out = new Array(orderedKeys.length);
+      for (var k = 0; k < orderedKeys.length; k++) {
+        out[k] = map[orderedKeys[k]];
+      }
+      return out;
+    }
+
+    // Fetches L2 history and merges newly fetched rows into IndexedDB so previously seen rows are deduplicated
+    function fetchHistoryFromSingleBase(baseUrl, account, symbol, maxPages, stopBeforeMs, baseCachedRows) {
+      var knownMap = Object.create(null);
+      var rowsOut = Array.isArray(baseCachedRows) ? baseCachedRows.slice() : [];
+      for (var initIdx = 0; initIdx < rowsOut.length; initIdx++) {
+        var k0 = getHistoryRowUniqueKey(rowsOut[initIdx]);
+        if (k0) knownMap[k0] = true;
+      }
+
       var pagesCap = (typeof maxPages === 'number' && isFinite(maxPages) && maxPages > 0) ? maxPages : 600;
       var pageIndex = 0;
       var anySuccess = false;
       var startWallMs = Date.now();
 
       function fetchPageWithRetry(pIdx, attempt) {
-        if (isSearchBudgetExhausted()) {
-          return Promise.reject(new Error('Search budget reached'));
-        }
         var offset = pIdx * HISTORY_PAGE_SIZE;
         var url = baseUrl +
           '?account=' + encodeURIComponent(account) +
@@ -3993,7 +4161,7 @@
             return res.json();
           })
           .catch(function (err) {
-            if (attempt < 1 && !isSearchBudgetExhausted()) {
+            if (attempt < 1) {
               return new Promise(function (resolve) { setTimeout(resolve, 250); })
                 .then(function () { return fetchPageWithRetry(pIdx, attempt + 1); });
             }
@@ -4002,21 +4170,28 @@
       }
 
       function nextPage() {
-        if (pageIndex >= pagesCap || isSearchBudgetExhausted()) {
+        if (pageIndex >= pagesCap) {
           return Promise.resolve({ records: rowsOut, failed: !anySuccess && rowsOut.length === 0 });
         }
         var currentIdx = pageIndex++;
         if (currentIdx > 0 && currentIdx % 10 === 0) {
           var sec = ((Date.now() - startWallMs) / 1000).toFixed(1);
-          setStatus('Scanning ' + (symbol || 'all tokens') + ' history for @' + account + ' (' + rowsOut.length + ' rows · ' + sec + 's)...', false);
+          setStatus('Scanning ' + (symbol || 'all tokens') + ' history for @' + account + ' (' + rowsOut.length + ' unique rows · ' + sec + 's)...', false);
         }
         return fetchPageWithRetry(currentIdx, 0).then(function (rows) {
           var list = Array.isArray(rows) ? rows : [];
           anySuccess = true;
+          var newInPage = 0;
           for (var j = 0; j < list.length; j++) {
-            rowsOut.push(list[j]);
+            var item = list[j];
+            if (!item) continue;
+            var rk = getHistoryRowUniqueKey(item);
+            if (rk && knownMap[rk]) continue;
+            if (rk) knownMap[rk] = true;
+            rowsOut.push(item);
+            newInPage++;
           }
-          if (list.length < HISTORY_PAGE_SIZE) {
+          if (list.length < HISTORY_PAGE_SIZE || (rowsOut.length > 0 && newInPage === 0 && currentIdx > 0)) {
             return { records: rowsOut, failed: false };
           }
           return nextPage();
@@ -4033,27 +4208,41 @@
       var symClean = String(symbol || '').trim().toUpperCase();
       var cap = (typeof maxPages === 'number' && isFinite(maxPages) && maxPages > 0) ? maxPages : 600;
       var cutoff = typeof stopBeforeMs === 'number' && stopBeforeMs > 0 ? stopBeforeMs : 0;
-      var cacheKey = acctClean + '|' + symClean + '|' + (isFinite(cap) ? cap : 'all') + '|' + cutoff;
-      if (historyCache.has(cacheKey)) {
-        return Promise.resolve(historyCache.get(cacheKey));
+      var memKey = acctClean + '|' + symClean + '|' + (isFinite(cap) ? cap : 'all') + '|' + cutoff;
+      if (historyCache.has(memKey)) {
+        return Promise.resolve(historyCache.get(memKey));
       }
 
-      function tryBase(idx) {
-        if (idx >= HIVE_ENGINE_HISTORY_ENDPOINTS.length || isSearchBudgetExhausted()) {
-          return Promise.resolve({ records: [], failed: true });
-        }
-        return fetchHistoryFromSingleBase(HIVE_ENGINE_HISTORY_ENDPOINTS[idx], acctClean, symClean, cap, cutoff).then(function (resObj) {
-          var list = resObj && Array.isArray(resObj.records) ? resObj.records : [];
-          if (!resObj.failed || list.length > 0) {
-            var out = { records: list, failed: false };
-            historyCache.set(cacheKey, out);
-            return out;
+      var dbKey = acctClean + '|' + (symClean || '_ALL');
+      return idbGet('l2_histories', dbKey).then(function (persistedEntry) {
+        var cachedRecords = (persistedEntry && Array.isArray(persistedEntry.records)) ? persistedEntry.records : [];
+
+        function tryBase(idx) {
+          if (idx >= HIVE_ENGINE_HISTORY_ENDPOINTS.length) {
+            var fallbackOut = { records: cachedRecords, failed: cachedRecords.length === 0 };
+            if (cachedRecords.length > 0) historyCache.set(memKey, fallbackOut);
+            return Promise.resolve(fallbackOut);
           }
-          return tryBase(idx + 1);
-        });
-      }
+          return fetchHistoryFromSingleBase(HIVE_ENGINE_HISTORY_ENDPOINTS[idx], acctClean, symClean, cap, cutoff, cachedRecords).then(function (resObj) {
+            var list = resObj && Array.isArray(resObj.records) ? resObj.records : [];
+            if (!resObj.failed || list.length > 0) {
+              var merged = mergeAndDedupeHistoryRecords(cachedRecords, list);
+              var out = { records: merged, failed: false };
+              historyCache.set(memKey, out);
+              return idbPut('l2_histories', {
+                key: dbKey,
+                account: acctClean,
+                symbol: symClean || '_ALL',
+                records: merged,
+                updatedAt: Date.now()
+              }).then(function () { return out; });
+            }
+            return tryBase(idx + 1);
+          });
+        }
 
-      return tryBase(0);
+        return tryBase(0);
+      });
     }
 
     function inferSwapHiveLegDirection(r, account) {
@@ -4197,15 +4386,15 @@
         symbol === 'SWAP.HIVE'
           ? Promise.resolve({ records: [] })
           : fetchPaginatedAccountHistory(account, 'SWAP.HIVE', 600, 0).catch(function () { return { records: [] }; }),
-        fetchHiveL1MultiHopSwaps(account).catch(function () { return {}; }),
-        fetchHiveL1Transfers(account).catch(function () { return { outgoingHive: [], incomingHive: [] }; })
+        fetchHiveLayer1Data(account).catch(function () { return { swapsByTx: {}, transfers: { outgoingHive: [], incomingHive: [] } }; })
       ]).then(function (combined) {
         var symHistObj = combined[0] || {};
         var directSymHist = Array.isArray(symHistObj.records) ? symHistObj.records : [];
         var swapHiveObj = combined[1] || {};
         var finalSwapHiveRows = Array.isArray(swapHiveObj.records) ? swapHiveObj.records : [];
-        var l1SwapsByTx = combined[2] || {};
-        var l1Transfers = combined[3] || { outgoingHive: [], incomingHive: [] };
+        var l1Data = combined[2] || { swapsByTx: {}, transfers: { outgoingHive: [], incomingHive: [] } };
+        var l1SwapsByTx = l1Data.swapsByTx || {};
+        var l1Transfers = l1Data.transfers || { outgoingHive: [], incomingHive: [] };
 
         var bridgeSyms = extractBridgeSymbolsFromL1Swaps(l1SwapsByTx, symbol);
         var bridgeHistoryTasks = bridgeSyms.map(function (bSym) {
@@ -4430,7 +4619,7 @@
       tbody.innerHTML = html;
     }
 
-    function runTokenAnalysis() {
+    function runTokenAnalysis(forceRescan) {
       var account = getActiveAccount();
       var symbol = getActiveSymbol();
       state.symbol = symbol;
@@ -4446,62 +4635,68 @@
       }
 
       var startWallMs = Date.now();
-      beginSearchBudget(MAX_SEARCH_BUDGET_MS);
-
       var btn = document.getElementById('analyzeBtn');
+      var rescanBtn = document.getElementById('forceRescanBtn');
       if (btn) btn.disabled = true;
-      setStatus('Scanning ' + symbol + ' + SWAP.HIVE + L1 pool swaps for @' + account + ' (<5 min cap)...', false);
+      if (rescanBtn) rescanBtn.disabled = true;
 
-      var elixirTask = symbol === 'ELIXIR'
-        ? Promise.resolve(null)
-        : fetchTokenBalanceAndPrecision(account, 'ELIXIR').catch(function () { return null; });
+      var clearStep = forceRescan
+        ? clearPersistentAccountCaches(account)
+        : Promise.resolve();
 
-      var tokensTask = state.availableTokens.length > 0
-        ? Promise.resolve(state.availableTokens)
-        : loadSelectableTokensForAccount();
+      clearStep.then(function () {
+        setStatus((forceRescan ? 'Force re-scanning ' : 'Scanning (cached + new) ') + symbol + ' + SWAP.HIVE + L1 history for @' + account + '...', false);
 
-      Promise.all([
-        fetchTokenBalanceAndPrecision(account, symbol),
-        elixirTask,
-        fetchMarketPrices(symbol),
-        fetchHiveUsdPrice(),
-        tokensTask
-      ]).then(function (baseData) {
-        state.balances = baseData[0];
-        state.elixirStake = symbol === 'ELIXIR'
-          ? (baseData[0] && baseData[0].stake) || 0
-          : ((baseData[1] && baseData[1].stake) || 0);
-        state.market = Object.assign({}, baseData[2], { hiveUsd: baseData[3] });
-        updateReportPerkUI();
-        setTokenActionTab(state.actionTab);
+        var elixirTask = symbol === 'ELIXIR'
+          ? Promise.resolve(null)
+          : fetchTokenBalanceAndPrecision(account, 'ELIXIR').catch(function () { return null; });
 
-        return fetchTokenHistoryRecords(account, symbol, state.startMs, state.endMs, state.market.lastPrice).then(function (ledgerRows) {
-          if (!state.market.lastPrice && ledgerRows.length > 0) {
-            var sumP = 0, cntP = 0;
-            for (var k = 0; k < ledgerRows.length; k++) {
-              if (!ledgerRows[k].earnedReward && ledgerRows[k].qty > 0 && ledgerRows[k].hiveValue > 0) {
-                sumP += ledgerRows[k].hiveValue / ledgerRows[k].qty;
-                cntP++;
+        var tokensTask = state.availableTokens.length > 0
+          ? Promise.resolve(state.availableTokens)
+          : loadSelectableTokensForAccount();
+
+        return Promise.all([
+          fetchTokenBalanceAndPrecision(account, symbol),
+          elixirTask,
+          fetchMarketPrices(symbol),
+          fetchHiveUsdPrice(),
+          tokensTask
+        ]).then(function (baseData) {
+          state.balances = baseData[0];
+          state.elixirStake = symbol === 'ELIXIR'
+            ? (baseData[0] && baseData[0].stake) || 0
+            : ((baseData[1] && baseData[1].stake) || 0);
+          state.market = Object.assign({}, baseData[2], { hiveUsd: baseData[3] });
+          updateReportPerkUI();
+          setTokenActionTab(state.actionTab);
+
+          return fetchTokenHistoryRecords(account, symbol, state.startMs, state.endMs, state.market.lastPrice).then(function (ledgerRows) {
+            if (!state.market.lastPrice && ledgerRows.length > 0) {
+              var sumP = 0, cntP = 0;
+              for (var k = 0; k < ledgerRows.length; k++) {
+                if (!ledgerRows[k].earnedReward && ledgerRows[k].qty > 0 && ledgerRows[k].hiveValue > 0) {
+                  sumP += ledgerRows[k].hiveValue / ledgerRows[k].qty;
+                  cntP++;
+                }
               }
+              if (cntP > 0) state.market.lastPrice = sumP / cntP;
             }
-            if (cntP > 0) state.market.lastPrice = sumP / cntP;
-          }
-          state.ledger = ledgerRows;
-          state.stakedDeltaPeriod = computePeriodStakeDelta(ledgerRows);
-          renderAnalysisSummary(account, symbol, ledgerRows);
-          renderLedgerTable(ledgerRows, symbol);
-          var elapsedSec = ((Date.now() - startWallMs) / 1000).toFixed(1);
-          var capNote = isSearchBudgetExhausted() ? ' (capped at search budget <5m)' : '';
-          setStatus('Done for @' + account + ' (' + symbol + ') in ' + elapsedSec + 's — ' + ledgerRows.length + ' items in selected period' + capNote + '.', false);
+            state.ledger = ledgerRows;
+            state.stakedDeltaPeriod = computePeriodStakeDelta(ledgerRows);
+            renderAnalysisSummary(account, symbol, ledgerRows);
+            renderLedgerTable(ledgerRows, symbol);
+            var elapsedSec = ((Date.now() - startWallMs) / 1000).toFixed(1);
+            setStatus('Done for @' + account + ' (' + symbol + ') in ' + elapsedSec + 's — ' + ledgerRows.length + ' unique items in selected period.', false);
+          });
         });
       }).catch(function (err) {
         setStatus('Analysis error: ' + (err && err.message ? err.message : 'Unable to fetch token data'), true);
       }).then(function () {
-        state.searchDeadlineMs = 0;
         if (btn) btn.disabled = false;
+        if (rescanBtn) rescanBtn.disabled = false;
       }, function () {
-        state.searchDeadlineMs = 0;
         if (btn) btn.disabled = false;
+        if (rescanBtn) rescanBtn.disabled = false;
       });
     }
 
@@ -4639,13 +4834,9 @@
         titleLabel,
         function (res) {
           if (res && res.success) {
-            setStatus('Success: ' + titleLabel + '. Refreshing balances...', false);
-            historyCache.clear();
-            l1SwapCache.clear();
-            l1TransferCache.clear();
-            tokenPriceCache.clear();
+            setStatus('Success: ' + titleLabel + '. Refreshing balances & cache...', false);
             setTimeout(function () {
-              runTokenAnalysis();
+              runTokenAnalysis(true);
             }, 2500);
           } else {
             setStatus('Transaction cancelled or failed (' + titleLabel + ').', true);
@@ -4671,6 +4862,7 @@
       if (accInput) {
         accInput.addEventListener('change', function () {
           historyCache.clear();
+          l1ScanPromiseCache.clear();
           l1SwapCache.clear();
           l1TransferCache.clear();
           tokenPriceCache.clear();
@@ -4703,7 +4895,7 @@
           setTokenActionTab(state.actionTab);
         });
         symInput.addEventListener('keydown', function (ev) {
-          if (ev.key === 'Enter') runTokenAnalysis();
+          if (ev.key === 'Enter') runTokenAnalysis(false);
         });
       }
 
