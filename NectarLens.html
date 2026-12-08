@@ -2809,17 +2809,9 @@
           op.indexOf('transferfromcontract') !== -1
         );
 
-        var groupKey = '';
-        if (baseTx) {
-          groupKey = 'tx:' + baseTx;
-        } else if (blockNum) {
-          groupKey = 'blk:' + blockNum;
-        } else if (isSwapLikeRow) {
-          var tsMs = parseRowTimestampMs(r);
-          var bucket = tsMs > 0 ? Math.floor(tsMs / 15000) : 0;
-          groupKey = 'ts:' + bucket;
-          swapRowsForTimeMerge.push({ row: r, order: i, tsMs: tsMs });
-        }
+        // A transaction hash is the only safe grouping key. Block numbers and
+        // timestamps are not unique: several unrelated swaps can share either.
+        var groupKey = baseTx ? ('tx:' + baseTx) : '';
         if (!groupKey) continue;
         if (!groups[groupKey]) groups[groupKey] = [];
         groups[groupKey].push({ row: r, order: i, baseTx: baseTx, blockNum: blockNum });
@@ -2894,26 +2886,8 @@
           }
         }
 
-        if (groupTsMs > 0 && swapRowsForTimeMerge.length > 0 && ((targetOutQty > 0 && hiveInQty <= 0) || (targetInQty > 0 && hiveOutQty <= 0))) {
-          for (var tm = 0; tm < swapRowsForTimeMerge.length; tm++) {
-            var trRow = swapRowsForTimeMerge[tm].row;
-            var trTs = swapRowsForTimeMerge[tm].tsMs;
-            if (!trTs || Math.abs(trTs - groupTsMs) > 15000) continue;
-            if (String(trRow.symbol || '').toUpperCase().trim() === 'SWAP.HIVE') {
-              var trQty = extractQty(trRow);
-              if (trQty > 0) {
-                var trDir = inferSwapHiveLegDirection(trRow, acct);
-                if (targetOutQty > 0 && trDir === 'inflow') {
-                  hiveInQty += trQty;
-                  hasSwapSignal = true;
-                } else if (targetInQty > 0 && trDir === 'outflow') {
-                  hiveOutQty += trQty;
-                  hasSwapSignal = true;
-                }
-              }
-            }
-          }
-        }
+        // No timestamp-nearest-neighbour matching: it can pair an unrelated transfer.
+
 
         var l1Info = (l1SwapsByTx && groupBaseTx && l1SwapsByTx[groupBaseTx]) || null;
 
@@ -2989,9 +2963,8 @@
 
         if (resolution) {
           if (groupBaseTx) chainMap[groupBaseTx] = resolution;
-          if (groupBlockNum) chainMap['blk:' + groupBlockNum] = resolution;
           for (var k = 0; k < entries.length; k++) {
-            var rawTx = String(entries[k].row.transactionId || entries[k].row.txId || entries[k].row.trx_id || '').trim().toLowerCase();
+            var rawTx = normalizeTxHash(entries[k].row.transactionId || entries[k].row.txId || entries[k].row.trx_id || '');
             if (rawTx) chainMap[rawTx] = resolution;
           }
         }
@@ -3080,7 +3053,19 @@
         })
       );
 
-      var combinedForChain = allAcctRows.concat(rows).concat(effectiveSwapHiveRows);
+      // Merge all token legs once. The prior implementation concatenated SWAP.HIVE
+      // history multiple times, inflating the input/output quantities in a swap.
+      var combinedForChain = [];
+      var chainSeen = {};
+      var chainCandidates = allAcctRows.concat(rows).concat(effectiveSwapHiveRows);
+      for (var ci = 0; ci < chainCandidates.length; ci++) {
+        var cr = chainCandidates[ci];
+        if (!cr) continue;
+        var ck = getHistoryRowUniqueKey(cr);
+        if (ck && chainSeen[ck]) continue;
+        if (ck) chainSeen[ck] = true;
+        combinedForChain.push(cr);
+      }
       var swapHiveMap = buildSwapHiveLegMap(rows, effectiveSwapHiveRows, symbol, acct, refPrice, thList);
       var multiHopMap = buildMultiHopSwapChainMap(combinedForChain, symbol, acct, l1SwapsByTx, refPrice);
 
@@ -3144,7 +3129,7 @@
         var isLpDepositOrWithdraw = isPoolLiquidityDepositOrWithdraw(op, memo);
 
         var chainInfo = (!isUnstakeTransition && !isLpDepositOrWithdraw)
-          ? (multiHopMap[rawTxId] || multiHopMap[baseTxId] || (blockNum ? multiHopMap['blk:' + blockNum] : null) || null)
+          ? (multiHopMap[baseTxId] || multiHopMap[rawTxId] || null)
           : null;
 
         var direction = isUnstakeTransition ? 'unstake' : inferRowDirection(r, acct);
@@ -3284,18 +3269,12 @@
             hiveValue = effectiveExplicitHive;
             unitCostHive = qty > 0 ? (effectiveExplicitHive / qty) : 0;
             hasKnownCost = unitCostHive > 0;
-          } else if (isFinite(derivedPrice) && derivedPrice > 0) {
-            hiveValue = qty * derivedPrice;
-            unitCostHive = derivedPrice;
-            hasKnownCost = true;
-          } else if (isFinite(historicalPrice) && historicalPrice > 0) {
-            hiveValue = qty * historicalPrice;
-            unitCostHive = historicalPrice;
-            hasKnownCost = true;
-          } else if (refPrice > 0) {
-            hiveValue = qty * refPrice;
-            unitCostHive = refPrice;
-            hasKnownCost = true;
+          } else {
+            // A market quote is not execution proceeds. Keep this sale unresolved
+            // until an actual SWAP.HIVE transfer/trade record is paired to it.
+            hiveValue = 0;
+            unitCostHive = 0;
+            hasKnownCost = false;
           }
         }
 
@@ -3331,6 +3310,7 @@
           qty: qty,
           hiveValue: hiveValue,
           hasExplicitHiveVal: isCostEligibleInflow && (hasExplicitHiveVal || hasPairedSwapVal || matchedL1HiveCost > 0),
+          hasKnownProceeds: direction === 'outflow' && hiveValue > 0 && isSaleOrOutgoingSwap,
           unitCostHive: unitCostHive,
           memo: displayMemo
         };
@@ -3408,9 +3388,11 @@
             if (!isPriorBasisRow) { soldOrSwappedOutQty += qty; sellOrSwapOutCount++; }
             var saleHive = Number(r.hiveValue) > 0 ? Number(r.hiveValue) : 0;
             // Do not turn a current token quote or minAmountOut slippage bound into sale proceeds.
-            if (!isPriorBasisRow && saleHive > 0) realizedProceedsHive += saleHive;
             var consumedCost = consumeLots(qty);
-            if (!isPriorBasisRow) realizedCostHive += consumedCost;
+            if (!isPriorBasisRow && saleHive > 0) {
+              realizedProceedsHive += saleHive;
+              realizedCostHive += consumedCost;
+            }
           } else {
             // A transfer out removes inventory and its basis; it is not a sale.
             consumeLots(qty);
@@ -4029,19 +4011,8 @@
           }
         }
 
-        if (!matchedLeg && sBlock && byBlock[sBlock] && (op.indexOf('buy') !== -1 || op.indexOf('sell') !== -1 || op.indexOf('swap') !== -1 || op.indexOf('marketpools') !== -1 || isLiquidityPoolAccount(fromAcct) || isLiquidityPoolAccount(toAcct))) {
-          var bestScore = Infinity;
-          for (var bIdx = 0; bIdx < byBlock[sBlock].length; bIdx++) {
-            var cBlk = byBlock[sBlock][bIdx];
-            if (cBlk.used) continue;
-            if (!(expectedHiveDir === 'any' || cBlk.dir === expectedHiveDir || cBlk.dir === 'neutral')) continue;
-            var bDiff = Math.abs((cBlk.tsMs || 0) - (sTs || 0));
-            if (bDiff <= 10000 && bDiff < bestScore) {
-              bestScore = bDiff;
-              matchedLeg = cBlk;
-            }
-          }
-        }
+        // Never pair by block/time: several unrelated pool trades can share a block.
+
 
         if (matchedLeg) {
           matchedLeg.used = true;
