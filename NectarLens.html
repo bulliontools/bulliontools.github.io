@@ -941,7 +941,7 @@
 
     var HISTORY_PAGE_SIZE = 500;
     var RPC_PAGE_SIZE = 1000;
-    var REQUEST_TIMEOUT_MS = 4000;
+    var REQUEST_TIMEOUT_MS = 4500;
     var PARALLEL_PAGE_CONCURRENCY = 5;
 
     var HIVE_RPC_ENDPOINTS = [
@@ -2923,10 +2923,7 @@
 
             for (var p = 0; p < wavePages.length; p++) {
               var h = Array.isArray(wavePages[p]) ? wavePages[p] : [];
-              if (!h.length) {
-                hitEndOrEmpty = true;
-                break;
-              }
+              if (!h.length) continue;
               totalFetched += h.length;
               var info = ingestBatch(h);
               if (info.allAlreadyKnown && maxSeqSeen >= 0) {
@@ -3111,7 +3108,6 @@
       }).then(function () {});
     }
 
-    // Build swap chain resolutions using exact txHash first, and strict 2s timestamp window on block/bucket fallbacks
     function buildMultiHopSwapChainMap(allAccountRows, targetSymbol, account, l1SwapsByTx) {
       var sym = String(targetSymbol || '').trim().toUpperCase();
       var acct = stripLeadingAt(account);
@@ -3464,7 +3460,7 @@
         rows.push(r0);
       }
 
-      // Recover principal marketpools swap leg from L1 custom_json when L2 accountHistory only returned the fee transfer (e.g. hive-swap-fees)
+      // Fix 2: Only skip synthesizing an L1 swap leg for a specific tx when that tx already has a non-fee L2 row
       if (l1SwapsByTx && typeof l1SwapsByTx === 'object') {
         var nonFeeQtyByBaseTx = {};
         for (var exIdx = 0; exIdx < rows.length; exIdx++) {
@@ -3483,7 +3479,7 @@
           if (!l1Swap) continue;
           var normL1Tx = normalizeTxHash(l1Swap.txHash || l1Key);
           if (!normL1Tx) continue;
-          var skipSynthBecauseL2Exists = (nonFeeQtyByBaseTx[normL1Tx] || 0) > 0 || rows.length > 0;
+          var skipSynthBecauseL2Exists = (nonFeeQtyByBaseTx[normL1Tx] || 0) > 0;
           if (!skipSynthBecauseL2Exists && l1Swap.firstInSym === symbol && l1Swap.firstInAmt > 0) {
             var synthOutKey = 'l1synth:out:' + normL1Tx + ':' + symbol;
             if (!seenKeys[synthOutKey]) {
@@ -3611,11 +3607,18 @@
         );
 
         var isRouterFeeLeg = direction === 'outflow' && isHiveSwapFeeTransferRow(r);
-        var pairedSwapHive = (!isUnstakeTransition && !isLpDepositOrWithdraw && !isRouterFeeLeg)
-          ? (chainMatchesDir
-              ? (chainInfo.qty > 0 ? (chainInfo.hiveValue * (qty / chainInfo.qty)) : chainInfo.hiveValue)
-              : (swapHiveMap[rawTxId] !== undefined ? swapHiveMap[rawTxId] : swapHiveMap[baseTxId]))
+        var directLegHive = (!isUnstakeTransition && !isLpDepositOrWithdraw && !isRouterFeeLeg)
+          ? (swapHiveMap[rawTxId] !== undefined ? swapHiveMap[rawTxId] : swapHiveMap[baseTxId])
           : 0;
+        var chainScaledHive = (chainMatchesDir && chainInfo)
+          ? (chainInfo.qty > 0 ? (chainInfo.hiveValue * (qty / chainInfo.qty)) : chainInfo.hiveValue)
+          : 0;
+
+        // Prefer exact paired SWAP.HIVE leg amount over minAmountOut estimates when available
+        var pairedSwapHive = (typeof directLegHive === 'number' && isFinite(directLegHive) && directLegHive > 0)
+          ? directLegHive
+          : chainScaledHive;
+
         var hasPairedSwapVal = !isUnstakeTransition && !isLpDepositOrWithdraw && typeof pairedSwapHive === 'number' && isFinite(pairedSwapHive) && pairedSwapHive > 0;
         var isLpOrPoolRewardInflow = !isUnstakeTransition && !isLpDepositOrWithdraw && !chainMatchesDir && isLiquidityRewardOrPoolDistributionRow(op, fromAcct, toAcct, memo, direction, hasPairedSwapVal);
         var isSwap = !isUnstakeTransition && !isLpDepositOrWithdraw && !isLpOrPoolRewardInflow && (
@@ -4393,6 +4396,7 @@
       return out;
     }
 
+    // Fix 1: Retry failed wave pages and never stop pagination merely because a page failed/timed out
     function fetchHistoryFromSingleBase(baseUrl, account, symbol, maxPages, stopBeforeMs, baseCachedRows) {
       var cachedList = Array.isArray(baseCachedRows) ? baseCachedRows : [];
       var knownMap = Object.create(null);
@@ -4420,8 +4424,8 @@
             return res.json();
           })
           .catch(function (err) {
-            if (attempt < 1) {
-              return new Promise(function (resolve) { setTimeout(resolve, 150); })
+            if (attempt < 2) {
+              return new Promise(function (resolve) { setTimeout(resolve, 200 * (attempt + 1)); })
                 .then(function () { return fetchSinglePage(pIdx, attempt + 1); });
             }
             throw err;
@@ -4445,46 +4449,86 @@
             return { idx: idx, rows: [], ok: false };
           });
         }).then(function (waveRes) {
-          var shouldStop = false;
-          var waveNewCount = 0;
-
-          for (var i = 0; i < waveRes.length; i++) {
-            var item = waveRes[i];
-            if (item.ok) anySuccess = true;
-            var list = item.rows || [];
-            if (!list.length) {
-              shouldStop = true;
-              break;
-            }
-
-            var pageNew = 0;
-            for (var j = 0; j < list.length; j++) {
-              var rec = list[j];
-              if (!rec) continue;
-              var rk = getHistoryRowUniqueKey(rec);
-              if (rk && knownMap[rk]) continue;
-              if (rk) knownMap[rk] = true;
-              newlyFetchedRows.push(rec);
-              pageNew++;
-              waveNewCount++;
-            }
-
-            if (list.length < HISTORY_PAGE_SIZE) {
-              shouldStop = true;
-              break;
-            }
-            // Keep scanning full pages until end-of-history (< HISTORY_PAGE_SIZE or empty) so shifting offsets never skip older rows
+          var failedIndices = [];
+          for (var f = 0; f < waveRes.length; f++) {
+            if (!waveRes[f].ok) failedIndices.push(waveRes[f].idx);
           }
 
-          if (waveNewCount > 0) {
-            var sec = ((Date.now() - startWallMs) / 1000).toFixed(1);
-            setStatus('Scanning ' + (symbol || 'all tokens') + ' history for @' + account + ' (+' + newlyFetchedRows.length + ' new · ' + sec + 's)...', false);
-          }
+          var retryPromise = failedIndices.length > 0
+            ? mapWithConcurrency(failedIndices, failedIndices.length, function (fIdx) {
+                return fetchSinglePage(fIdx, 1).then(function (rRows) {
+                  return { idx: fIdx, rows: Array.isArray(rRows) ? rRows : [], ok: true };
+                }).catch(function () {
+                  return { idx: fIdx, rows: [], ok: false };
+                });
+              })
+            : Promise.resolve([]);
 
-          if (shouldStop) {
-            return { records: mergeAndDedupeHistoryRecords(cachedList, newlyFetchedRows), failed: !anySuccess && newlyFetchedRows.length === 0 };
-          }
-          return walkFromPage(pIdx + waveIndices.length);
+          return retryPromise.then(function (retriedList) {
+            var retryByIdx = {};
+            for (var r = 0; r < retriedList.length; r++) {
+              retryByIdx[retriedList[r].idx] = retriedList[r];
+            }
+
+            var mergedWave = [];
+            for (var i = 0; i < waveRes.length; i++) {
+              var item = waveRes[i];
+              if (!item.ok && retryByIdx[item.idx]) {
+                item = retryByIdx[item.idx];
+              }
+              mergedWave.push(item);
+            }
+
+            var shouldStop = false;
+            var waveNewCount = 0;
+            var anyOkInWave = false;
+
+            for (var k = 0; k < mergedWave.length; k++) {
+              var mItem = mergedWave[k];
+              if (mItem.ok) {
+                anySuccess = true;
+                anyOkInWave = true;
+              }
+              var list = mItem.rows || [];
+              if (!mItem.ok) {
+                // Failed page after retries: do not treat as end-of-history
+                continue;
+              }
+              if (!list.length || list.length < HISTORY_PAGE_SIZE) {
+                for (var j = 0; j < list.length; j++) {
+                  var rec = list[j];
+                  if (!rec) continue;
+                  var rk = getHistoryRowUniqueKey(rec);
+                  if (rk && knownMap[rk]) continue;
+                  if (rk) knownMap[rk] = true;
+                  newlyFetchedRows.push(rec);
+                  waveNewCount++;
+                }
+                shouldStop = true;
+                break;
+              }
+
+              for (var j2 = 0; j2 < list.length; j2++) {
+                var rec2 = list[j2];
+                if (!rec2) continue;
+                var rk2 = getHistoryRowUniqueKey(rec2);
+                if (rk2 && knownMap[rk2]) continue;
+                if (rk2) knownMap[rk2] = true;
+                newlyFetchedRows.push(rec2);
+                waveNewCount++;
+              }
+            }
+
+            if (waveNewCount > 0 || anyOkInWave) {
+              var sec = ((Date.now() - startWallMs) / 1000).toFixed(1);
+              setStatus('Scanning ' + (symbol || 'all tokens') + ' history for @' + account + ' (' + (cachedList.length + newlyFetchedRows.length) + ' rows · ' + sec + 's)...', false);
+            }
+
+            if (shouldStop) {
+              return { records: mergeAndDedupeHistoryRecords(cachedList, newlyFetchedRows), failed: !anySuccess && newlyFetchedRows.length === 0 };
+            }
+            return walkFromPage(pIdx + waveIndices.length);
+          });
         });
       }
 
@@ -4502,25 +4546,9 @@
       }
 
       var dbKey = acctClean + '|' + (symClean || '_ALL');
-      var allDbKey = acctClean + '|_ALL';
 
-      return Promise.all([
-        idbGet('l2_histories', dbKey),
-        symClean ? idbGet('l2_histories', allDbKey) : Promise.resolve(null)
-      ]).then(function (dbPair) {
-        var persistedEntry = dbPair[0];
-        var allPersisted = dbPair[1];
+      return idbGet('l2_histories', dbKey).then(function (persistedEntry) {
         var cachedRecords = (persistedEntry && Array.isArray(persistedEntry.records)) ? persistedEntry.records : [];
-
-        if (symClean && allPersisted && Array.isArray(allPersisted.records) && allPersisted.records.length > 0 && (Date.now() - (allPersisted.updatedAt || 0)) < 120000) {
-          var filteredFromAll = allPersisted.records.filter(function (r) {
-            return r && String(r.symbol || '').toUpperCase() === symClean;
-          });
-          var mergedFast = mergeAndDedupeHistoryRecords(cachedRecords, filteredFromAll);
-          var fastOut = { records: mergedFast, failed: false };
-          historyCache.set(memKey, fastOut);
-          return fastOut;
-        }
 
         function tryBase(idx) {
           if (idx >= HIVE_ENGINE_HISTORY_ENDPOINTS.length) {
@@ -4662,13 +4690,18 @@
           }
         }
 
+        // Fix 3: Widen block/time swap matching so unlinked SWAP.HIVE legs within 15s / same block aren't missed
         var isSwapContext = (
           op.indexOf('buy') !== -1 ||
           op.indexOf('sell') !== -1 ||
           op.indexOf('swap') !== -1 ||
           op.indexOf('marketpools') !== -1 ||
+          op.indexOf('transfertocontract') !== -1 ||
+          op.indexOf('transferfromcontract') !== -1 ||
           isLiquidityPoolAccount(fromAcct) ||
-          isLiquidityPoolAccount(toAcct)
+          isLiquidityPoolAccount(toAcct) ||
+          isMarketOrPoolAccount(fromAcct) ||
+          isMarketOrPoolAccount(toAcct)
         );
         if (!matchedLeg && sBlock && byBlock[sBlock] && isSwapContext) {
           var bestScore = Infinity;
@@ -4677,7 +4710,7 @@
             if (cBlk.used) continue;
             if (!(expectedHiveDir === 'any' || cBlk.dir === expectedHiveDir || cBlk.dir === 'neutral')) continue;
             var bDiff = (sTs > 0 && cBlk.tsMs > 0) ? Math.abs(cBlk.tsMs - sTs) : 0;
-            if (bDiff <= 2000 && bDiff < bestScore) {
+            if (bDiff <= 15000 && bDiff < bestScore) {
               bestScore = bDiff;
               matchedLeg = cBlk;
             }
@@ -4690,7 +4723,7 @@
             if (cLeg.used || !cLeg.tsMs) continue;
             if (!(expectedHiveDir === 'any' || cLeg.dir === expectedHiveDir || cLeg.dir === 'neutral')) continue;
             var timeDiff = Math.abs(cLeg.tsMs - sTs);
-            if (timeDiff <= 120000 && timeDiff < bestTimeScore) {
+            if (timeDiff <= 180000 && timeDiff < bestTimeScore) {
               bestTimeScore = timeDiff;
               matchedLeg = cLeg;
             }
