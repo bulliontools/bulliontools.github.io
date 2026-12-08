@@ -941,8 +941,10 @@
 
     var HISTORY_PAGE_SIZE = 500;
     var RPC_PAGE_SIZE = 1000;
-    var REQUEST_TIMEOUT_MS = 4500;
-    var PARALLEL_PAGE_CONCURRENCY = 5;
+    var REQUEST_TIMEOUT_MS = 3500;
+    var PARALLEL_PAGE_CONCURRENCY = 8;
+    // Bit 2 = transfer (4), Bit 18 = custom_json (262144) -> 262148
+    var L1_OP_FILTER = [262148, null];
 
     var HIVE_RPC_ENDPOINTS = [
       'https://api.hive.blog',
@@ -1635,7 +1637,7 @@
     }
 
     function fetchHiveUsdPrice() {
-      return fetchWithTimeout('https://api.coingecko.com/api/v3/simple/price?ids=hive&vs_currencies=usd', {}, 3200)
+      return fetchWithTimeout('https://api.coingecko.com/api/v3/simple/price?ids=hive&vs_currencies=usd', {}, 2800)
         .then(function (res) {
           if (!res.ok) throw new Error('CoinGecko HTTP ' + res.status);
           return res.json();
@@ -2118,7 +2120,7 @@
           body: JSON.stringify({
             jsonrpc: '2.0',
             method: 'condenser_api.get_account_history',
-            params: [toClean, startIdx, limit],
+            params: [toClean, startIdx, limit, L1_OP_FILTER],
             id: 91
           })
         }, REQUEST_TIMEOUT_MS).then(function (res) {
@@ -2152,7 +2154,7 @@
             }
           }
           var nextWalked = walked + 1;
-          if (hist.length === 1000 && isFinite(minSeq) && minSeq > 0 && nextWalked < 5) {
+          if (hist.length === 1000 && isFinite(minSeq) && minSeq > 0 && nextWalked < 4) {
             return scanFromCursor(nodeIdx, minSeq - 1, nextWalked);
           }
           return false;
@@ -2208,7 +2210,7 @@
                 recordPaidReportReceipt(acct, txId, REPORT_FEE_HIVE);
                 resolve({ txId: txId, memo: memo });
               });
-            }, 1200);
+            }, 900);
           }
         );
       });
@@ -2718,39 +2720,53 @@
       };
     }
 
-    function fetchSingleL1Page(acct, startIdx, nodeIdx) {
+    function fetchSingleL1Page(acct, startIdx, nodeIdx, useFilter) {
       if (nodeIdx >= HIVE_RPC_ENDPOINTS.length) {
         return Promise.resolve([]);
       }
       var batchLimit = startIdx >= 0 ? Math.min(1000, startIdx + 1) : 1000;
       if (batchLimit <= 0) return Promise.resolve([]);
       var url = HIVE_RPC_ENDPOINTS[nodeIdx];
+      var params = useFilter !== false
+        ? [acct, startIdx, batchLimit, L1_OP_FILTER]
+        : [acct, startIdx, batchLimit];
+
       return fetchWithTimeout(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           jsonrpc: '2.0',
           method: 'condenser_api.get_account_history',
-          params: [acct, startIdx, batchLimit],
+          params: params,
           id: 77
         })
       }, REQUEST_TIMEOUT_MS).then(function (res) {
         if (!res.ok) throw new Error('HTTP ' + res.status);
         return res.json();
       }).then(function (data) {
+        if (data && data.error && useFilter !== false) {
+          return fetchSingleL1Page(acct, startIdx, nodeIdx, false);
+        }
         return Array.isArray(data && data.result) ? data.result : [];
       }).catch(function () {
-        return fetchSingleL1Page(acct, startIdx, nodeIdx + 1);
+        if (useFilter !== false) {
+          return fetchSingleL1Page(acct, startIdx, nodeIdx, false).then(function (r) {
+            return r.length ? r : fetchSingleL1Page(acct, startIdx, nodeIdx + 1, true);
+          });
+        }
+        return fetchSingleL1Page(acct, startIdx, nodeIdx + 1, false);
       });
     }
 
-    function fetchHiveLayer1Data(account) {
+    function fetchHiveLayer1Data(account, stopBeforeMs) {
       var acct = stripLeadingAt(account);
       if (!acct) {
         return Promise.resolve({ swapsByTx: {}, transfers: { outgoingHive: [], incomingHive: [] } });
       }
-      if (l1ScanPromiseCache.has(acct)) {
-        return l1ScanPromiseCache.get(acct);
+      var cutoff = typeof stopBeforeMs === 'number' && stopBeforeMs > 0 ? stopBeforeMs : 0;
+      var cacheKey = acct + '|' + cutoff;
+      if (l1ScanPromiseCache.has(cacheKey)) {
+        return l1ScanPromiseCache.get(cacheKey);
       }
 
       var promise = idbGet('l1_accounts', acct).then(function (persisted) {
@@ -2773,6 +2789,7 @@
 
         function ingestBatch(hist) {
           var minSeqSeen = Infinity;
+          var oldestTsInBatch = Infinity;
           var knownInBatch = 0;
           var newInBatch = 0;
 
@@ -2786,6 +2803,11 @@
             }
 
             var entry = item[1] || {};
+            var opTs = parseRowTimestampMs({ timestamp: entry.timestamp });
+            if (opTs > 0 && opTs < oldestTsInBatch) {
+              oldestTsInBatch = opTs;
+            }
+
             var opArr = Array.isArray(entry.op) ? entry.op : [];
             var opName = String(opArr[0] || '');
             var body = opArr[1] || {};
@@ -2809,7 +2831,7 @@
               var swapLegs = parseSwapActionsFromPayload(parsedJson);
               if (swapLegs.length > 0) {
                 var baseTx = normalizeTxHash(entry.trx_id || '');
-                var tsMs = parseRowTimestampMs({ timestamp: entry.timestamp });
+                var tsMs = opTs || parseRowTimestampMs({ timestamp: entry.timestamp });
                 var l1BlockNum = String(entry.block || '');
                 var firstLeg = swapLegs[0];
                 var lastLeg = swapLegs[swapLegs.length - 1];
@@ -2844,7 +2866,7 @@
                 var fromAcct = stripLeadingAt(body.from || '');
                 var toAcct = stripLeadingAt(body.to || '');
                 var rec = {
-                  tsMs: parseRowTimestampMs({ timestamp: entry.timestamp }),
+                  tsMs: opTs || parseRowTimestampMs({ timestamp: entry.timestamp }),
                   from: fromAcct,
                   to: toAcct,
                   amountHive: numAmt,
@@ -2860,6 +2882,7 @@
 
           return {
             minSeqSeen: minSeqSeen,
+            oldestTsInBatch: oldestTsInBatch,
             newInBatch: newInBatch,
             allAlreadyKnown: hist.length > 0 && knownInBatch === hist.length
           };
@@ -2867,7 +2890,7 @@
 
         function persistSnapshot() {
           var allKeys = Object.keys(seenOpKeys);
-          var trimmedKeys = allKeys.length > 250000 ? allKeys.slice(allKeys.length - 250000) : allKeys;
+          var trimmedKeys = allKeys.length > 80000 ? allKeys.slice(allKeys.length - 80000) : allKeys;
           return idbPut('l1_accounts', {
             account: acct,
             maxSeqSeen: highestSeqInRun,
@@ -2890,11 +2913,14 @@
 
         function walkWave(cursorStart) {
           if (cursorStart === -1) {
-            return fetchSingleL1Page(acct, -1, 0).then(function (firstHist) {
+            return fetchSingleL1Page(acct, -1, 0, true).then(function (firstHist) {
               if (!firstHist.length) return finalizeResult();
               totalFetched += firstHist.length;
               var info0 = ingestBatch(firstHist);
               if (info0.allAlreadyKnown && maxSeqSeen >= 0) {
+                return finalizeResult();
+              }
+              if (cutoff > 0 && isFinite(info0.oldestTsInBatch) && info0.oldestTsInBatch < cutoff) {
                 return finalizeResult();
               }
               if (firstHist.length < 1000 || !isFinite(info0.minSeqSeen) || info0.minSeqSeen <= 0) {
@@ -2915,11 +2941,12 @@
           if (!waveStarts.length) return finalizeResult();
 
           return mapWithConcurrency(waveStarts, PARALLEL_PAGE_CONCURRENCY, function (st) {
-            return fetchSingleL1Page(acct, st, 0);
+            return fetchSingleL1Page(acct, st, 0, true);
           }).then(function (wavePages) {
             var earliestNext = Infinity;
             var hitEndOrEmpty = false;
             var hitKnownPage = false;
+            var passedCutoff = false;
 
             for (var p = 0; p < wavePages.length; p++) {
               var h = Array.isArray(wavePages[p]) ? wavePages[p] : [];
@@ -2929,6 +2956,9 @@
               if (info.allAlreadyKnown && maxSeqSeen >= 0) {
                 hitKnownPage = true;
                 break;
+              }
+              if (cutoff > 0 && isFinite(info.oldestTsInBatch) && info.oldestTsInBatch < cutoff) {
+                passedCutoff = true;
               }
               if (isFinite(info.minSeqSeen) && (info.minSeqSeen - 1) < earliestNext) {
                 earliestNext = info.minSeqSeen - 1;
@@ -2942,7 +2972,7 @@
             var sec = ((Date.now() - startWallMs) / 1000).toFixed(1);
             setStatus('Scanning L1 history for @' + acct + ' (' + totalFetched + ' ops · ' + sec + 's)...', false);
 
-            if (hitKnownPage || hitEndOrEmpty || !isFinite(earliestNext) || earliestNext < 0) {
+            if (hitKnownPage || hitEndOrEmpty || passedCutoff || !isFinite(earliestNext) || earliestNext < 0) {
               return finalizeResult();
             }
             return walkWave(earliestNext);
@@ -2952,7 +2982,7 @@
         return walkWave(-1);
       });
 
-      l1ScanPromiseCache.set(acct, promise);
+      l1ScanPromiseCache.set(cacheKey, promise);
       return promise;
     }
 
@@ -3019,7 +3049,7 @@
           contract: 'market',
           table: 'tradesHistory',
           query: { symbol: symUpper },
-          limit: 500,
+          limit: 250,
           indexes: [{ index: '_id', descending: true }]
         },
         id: 89
@@ -3103,7 +3133,7 @@
       }
       var list = Object.keys(symsNeeded);
       if (!list.length) return Promise.resolve();
-      return mapWithConcurrency(list, 6, function (sym) {
+      return mapWithConcurrency(list, 8, function (sym) {
         return fetchBridgeTokenData(sym);
       }).then(function () {});
     }
@@ -3460,7 +3490,6 @@
         rows.push(r0);
       }
 
-      // Fix 2: Only skip synthesizing an L1 swap leg for a specific tx when that tx already has a non-fee L2 row
       if (l1SwapsByTx && typeof l1SwapsByTx === 'object') {
         var nonFeeQtyByBaseTx = {};
         for (var exIdx = 0; exIdx < rows.length; exIdx++) {
@@ -3614,7 +3643,6 @@
           ? (chainInfo.qty > 0 ? (chainInfo.hiveValue * (qty / chainInfo.qty)) : chainInfo.hiveValue)
           : 0;
 
-        // Prefer exact paired SWAP.HIVE leg amount over minAmountOut estimates when available
         var pairedSwapHive = (typeof directLegHive === 'number' && isFinite(directLegHive) && directLegHive > 0)
           ? directLegHive
           : chainScaledHive;
@@ -3978,7 +4006,7 @@
         fetchAllAccountTokenBalances(acct).catch(function () { return []; }),
         fetchPaginatedAccountHistory(acct, '', 600, 0).catch(function () { return { records: [] }; }),
         fetchHiveUsdPrice().catch(function () { return state.market.hiveUsd || 0.035; }),
-        fetchHiveLayer1Data(acct).catch(function () { return { swapsByTx: {}, transfers: { outgoingHive: [], incomingHive: [] } }; })
+        fetchHiveLayer1Data(acct, 0).catch(function () { return { swapsByTx: {}, transfers: { outgoingHive: [], incomingHive: [] } }; })
       ]).then(function (res) {
         var allBals = Array.isArray(res[0]) ? res[0] : [];
         var allAcctL2Rows = (res[1] && Array.isArray(res[1].records)) ? res[1].records : [];
@@ -4046,7 +4074,7 @@
             });
           }
 
-          return mapWithConcurrency(targetSymbols, 8, computeSingleTokenRow).then(function (rows) {
+          return mapWithConcurrency(targetSymbols, 10, computeSingleTokenRow).then(function (rows) {
             var validRows = rows.filter(function (r) { return r && !r.error && r.symbol; });
             validRows.sort(function (a, b) { return b.holdingsValueHive - a.holdingsValueHive || b.stake - a.stake || b.liquid - a.liquid; });
             state.lastReportRows = validRows;
@@ -4215,7 +4243,7 @@
           contract: 'market',
           table: 'tradesHistory',
           query: { symbol: symUpper },
-          limit: 500,
+          limit: 300,
           indexes: [{ index: '_id', descending: true }]
         },
         id: 4
@@ -4396,7 +4424,6 @@
       return out;
     }
 
-    // Fix 1: Retry failed wave pages and never stop pagination merely because a page failed/timed out
     function fetchHistoryFromSingleBase(baseUrl, account, symbol, maxPages, stopBeforeMs, baseCachedRows) {
       var cachedList = Array.isArray(baseCachedRows) ? baseCachedRows : [];
       var knownMap = Object.create(null);
@@ -4406,6 +4433,7 @@
       }
 
       var pagesCap = (typeof maxPages === 'number' && isFinite(maxPages) && maxPages > 0) ? maxPages : 600;
+      var cutoff = typeof stopBeforeMs === 'number' && stopBeforeMs > 0 ? stopBeforeMs : 0;
       var startWallMs = Date.now();
       var newlyFetchedRows = [];
       var anySuccess = false;
@@ -4424,8 +4452,8 @@
             return res.json();
           })
           .catch(function (err) {
-            if (attempt < 2) {
-              return new Promise(function (resolve) { setTimeout(resolve, 200 * (attempt + 1)); })
+            if (attempt < 1) {
+              return new Promise(function (resolve) { setTimeout(resolve, 120); })
                 .then(function () { return fetchSinglePage(pIdx, attempt + 1); });
             }
             throw err;
@@ -4482,6 +4510,7 @@
             var shouldStop = false;
             var waveNewCount = 0;
             var anyOkInWave = false;
+            var oldestTsInWave = Infinity;
 
             for (var k = 0; k < mergedWave.length; k++) {
               var mItem = mergedWave[k];
@@ -4491,32 +4520,27 @@
               }
               var list = mItem.rows || [];
               if (!mItem.ok) {
-                // Failed page after retries: do not treat as end-of-history
                 continue;
               }
+              for (var j = 0; j < list.length; j++) {
+                var rec = list[j];
+                if (!rec) continue;
+                var rTs = parseRowTimestampMs(rec);
+                if (rTs > 0 && rTs < oldestTsInWave) oldestTsInWave = rTs;
+                var rk = getHistoryRowUniqueKey(rec);
+                if (rk && knownMap[rk]) continue;
+                if (rk) knownMap[rk] = true;
+                newlyFetchedRows.push(rec);
+                waveNewCount++;
+              }
               if (!list.length || list.length < HISTORY_PAGE_SIZE) {
-                for (var j = 0; j < list.length; j++) {
-                  var rec = list[j];
-                  if (!rec) continue;
-                  var rk = getHistoryRowUniqueKey(rec);
-                  if (rk && knownMap[rk]) continue;
-                  if (rk) knownMap[rk] = true;
-                  newlyFetchedRows.push(rec);
-                  waveNewCount++;
-                }
                 shouldStop = true;
                 break;
               }
+            }
 
-              for (var j2 = 0; j2 < list.length; j2++) {
-                var rec2 = list[j2];
-                if (!rec2) continue;
-                var rk2 = getHistoryRowUniqueKey(rec2);
-                if (rk2 && knownMap[rk2]) continue;
-                if (rk2) knownMap[rk2] = true;
-                newlyFetchedRows.push(rec2);
-                waveNewCount++;
-              }
+            if (cutoff > 0 && isFinite(oldestTsInWave) && oldestTsInWave < cutoff) {
+              shouldStop = true;
             }
 
             if (waveNewCount > 0 || anyOkInWave) {
@@ -4547,7 +4571,7 @@
 
       var dbKey = acctClean + '|' + (symClean || '_ALL');
 
-      return idbGet('l2_histories', dbKey).then(function (persistedEntry) {
+      var p = idbGet('l2_histories', dbKey).then(function (persistedEntry) {
         var cachedRecords = (persistedEntry && Array.isArray(persistedEntry.records)) ? persistedEntry.records : [];
 
         function tryBase(idx) {
@@ -4575,6 +4599,9 @@
 
         return tryBase(0);
       });
+
+      historyCache.set(memKey, p);
+      return p;
     }
 
     function inferSwapHiveLegDirection(r, account) {
@@ -4690,7 +4717,6 @@
           }
         }
 
-        // Fix 3: Widen block/time swap matching so unlinked SWAP.HIVE legs within 15s / same block aren't missed
         var isSwapContext = (
           op.indexOf('buy') !== -1 ||
           op.indexOf('sell') !== -1 ||
@@ -4742,10 +4768,11 @@
 
     function fetchTokenHistoryRecords(account, symbol, startMs, endMs, fallbackPrice) {
       var refPrice = fallbackPrice || state.market.lastPrice || state.market.highestBid || state.market.lowestAsk || 0;
+      var stopBefore = state.presetDays === 'all' ? 0 : startMs;
 
       return Promise.all([
-        fetchPaginatedAccountHistory(account, '', 600, 0).catch(function () { return { records: [] }; }),
-        fetchHiveLayer1Data(account).catch(function () { return { swapsByTx: {}, transfers: { outgoingHive: [], incomingHive: [] } }; })
+        fetchPaginatedAccountHistory(account, '', 600, stopBefore).catch(function () { return { records: [] }; }),
+        fetchHiveLayer1Data(account, stopBefore).catch(function () { return { swapsByTx: {}, transfers: { outgoingHive: [], incomingHive: [] } }; })
       ]).then(function (combined) {
         var allAcctRows = (combined[0] && Array.isArray(combined[0].records)) ? combined[0].records : [];
         var directSymHist = allAcctRows.filter(function (r) {
@@ -5009,16 +5036,11 @@
           ? Promise.resolve(null)
           : fetchTokenBalanceAndPrecision(account, 'ELIXIR').catch(function () { return null; });
 
-        var tokensTask = state.availableTokens.length > 0
-          ? Promise.resolve(state.availableTokens)
-          : loadSelectableTokensForAccount();
-
         return Promise.all([
           fetchTokenBalanceAndPrecision(account, symbol),
           elixirTask,
           fetchMarketPrices(symbol),
-          fetchHiveUsdPrice(),
-          tokensTask
+          fetchHiveUsdPrice()
         ]).then(function (baseData) {
           state.balances = baseData[0];
           state.elixirStake = symbol === 'ELIXIR'
@@ -5033,6 +5055,9 @@
             state.stakedDeltaPeriod = computePeriodStakeDelta(ledgerRows);
             renderAnalysisSummary(account, symbol, ledgerRows);
             renderLedgerTable(ledgerRows, symbol);
+            if (!state.availableTokens.length) {
+              loadSelectableTokensForAccount().catch(function () {});
+            }
             var elapsedSec = ((Date.now() - startWallMs) / 1000).toFixed(1);
             setStatus('Done for @' + account + ' (' + symbol + ') in ' + elapsedSec + 's — ' + ledgerRows.length + ' unique items in selected period.', false);
           });
@@ -5252,7 +5277,6 @@
 
       if (getActiveAccount()) {
         refreshElixirPerkStatus();
-        loadSelectableTokensForAccount();
       }
     })();
   </script>
