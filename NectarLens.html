@@ -932,7 +932,7 @@
     var PAID_REPORT_RECEIPTS_KEY = 'nectar_lens_paid_report_txs_v1';
     var DIVIDEND_TOKENS_KEY = 'nectar_lens_dividend_tokens_v1';
     var TX_CACHE_DB_NAME = 'NectarLensTxCacheDB';
-    var TX_CACHE_DB_VERSION = 2;
+    var TX_CACHE_DB_VERSION = 3;
 
     var REPORT_RECIPIENT = 'nectarbytes';
     var REPORT_FEE_HIVE = 1.0;
@@ -941,9 +941,8 @@
 
     var HISTORY_PAGE_SIZE = 500;
     var RPC_PAGE_SIZE = 1000;
-    var REQUEST_TIMEOUT_MS = 3500;
-    var PARALLEL_PAGE_CONCURRENCY = 8;
-    // Bit 2 = transfer (4), Bit 18 = custom_json (262144) -> 262148
+    var REQUEST_TIMEOUT_MS = 2400;
+    var PARALLEL_PAGE_CONCURRENCY = 12;
     var L1_OP_FILTER = [262148, null];
 
     var HIVE_RPC_ENDPOINTS = [
@@ -1611,33 +1610,54 @@
       }
     }
 
-    function postJsonWithFallback(endpoints, payloadObj) {
-      var idx = 0;
+    function postJsonWithFallback(endpoints, payloadObj, timeoutMs) {
+      var ms = timeoutMs || REQUEST_TIMEOUT_MS;
       var body = JSON.stringify(payloadObj);
-      function next() {
-        if (idx >= endpoints.length) {
-          return Promise.reject(new Error('All endpoints failed'));
-        }
-        var url = endpoints[idx++];
+
+      function tryOne(url) {
         return fetchWithTimeout(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: body
-        }, REQUEST_TIMEOUT_MS).then(function (res) {
+        }, ms).then(function (res) {
           if (!res.ok) throw new Error('HTTP ' + res.status);
           return res.json();
         }).then(function (data) {
           if (!data || data.error) throw new Error((data && data.error) || 'RPC error');
-          return data.result !== undefined ? data.result : data;
-        }).catch(function () {
+          var val = data.result !== undefined ? data.result : data;
+          if (Array.isArray(val) && val.length === 0 && endpoints.length > 1) {
+            return { empty: true, val: val };
+          }
+          return { empty: false, val: val };
+        });
+      }
+
+      if (typeof Promise.any === 'function' && endpoints.length > 1) {
+        return Promise.any(endpoints.map(function (u) {
+          return tryOne(u).then(function (r) {
+            if (r.empty) throw new Error('Empty from fast node');
+            return r.val;
+          });
+        })).catch(function () {
+          var idx = 0;
+          function next() {
+            if (idx >= endpoints.length) return Promise.reject(new Error('All endpoints failed'));
+            return tryOne(endpoints[idx++]).then(function (r) { return r.val; }).catch(next);
+          }
           return next();
         });
+      }
+
+      var idx = 0;
+      function next() {
+        if (idx >= endpoints.length) return Promise.reject(new Error('All endpoints failed'));
+        return tryOne(endpoints[idx++]).then(function (r) { return r.val; }).catch(next);
       }
       return next();
     }
 
     function fetchHiveUsdPrice() {
-      return fetchWithTimeout('https://api.coingecko.com/api/v3/simple/price?ids=hive&vs_currencies=usd', {}, 2800)
+      return fetchWithTimeout('https://api.coingecko.com/api/v3/simple/price?ids=hive&vs_currencies=usd', {}, 2200)
         .then(function (res) {
           if (!res.ok) throw new Error('CoinGecko HTTP ' + res.status);
           return res.json();
@@ -1660,7 +1680,7 @@
           limit: 1
         },
         id: 1
-      }).catch(function () { return []; });
+      }, 2200).catch(function () { return []; });
 
       var metaTask = postJsonWithFallback(HIVE_ENGINE_CONTRACTS_ENDPOINTS, {
         jsonrpc: '2.0',
@@ -1672,7 +1692,7 @@
           limit: 1
         },
         id: 2
-      }).catch(function () { return []; });
+      }, 2200).catch(function () { return []; });
 
       return Promise.all([balTask, metaTask]).then(function (res) {
         var balRow = Array.isArray(res[0]) && res[0][0] ? res[0][0] : {};
@@ -1703,7 +1723,7 @@
             offset: offset
           },
           id: 51
-        }).then(function (rows) {
+        }, 2400).then(function (rows) {
           var list = Array.isArray(rows) ? rows : [];
           allRows = allRows.concat(list);
           if (list.length < RPC_PAGE_SIZE) return allRows;
@@ -1722,7 +1742,7 @@
       if (!acct) return Promise.resolve({});
 
       return Promise.all([
-        fetchPaginatedAccountHistory(acct, '', 600, 0).catch(function () { return { records: [] }; }),
+        fetchPaginatedAccountHistory(acct, '', 250, 0).catch(function () { return { records: [] }; }),
         fetchHiveLayer1Data(acct).catch(function () { return { swapsByTx: {}, transfers: { outgoingHive: [], incomingHive: [] } }; })
       ]).then(function (res) {
         var histRows = (res[0] && Array.isArray(res[0].records)) ? res[0].records : [];
@@ -2154,7 +2174,7 @@
             }
           }
           var nextWalked = walked + 1;
-          if (hist.length === 1000 && isFinite(minSeq) && minSeq > 0 && nextWalked < 4) {
+          if (hist.length === 1000 && isFinite(minSeq) && minSeq > 0 && nextWalked < 3) {
             return scanFromCursor(nodeIdx, minSeq - 1, nextWalked);
           }
           return false;
@@ -2779,13 +2799,17 @@
         var cachedOut = (persisted && Array.isArray(persisted.outgoingHive)) ? persisted.outgoingHive : [];
         var cachedIn = (persisted && Array.isArray(persisted.incomingHive)) ? persisted.incomingHive : [];
         var maxSeqSeen = (persisted && typeof persisted.maxSeqSeen === 'number') ? persisted.maxSeqSeen : -1;
+        var minSeqReached = (persisted && typeof persisted.minSeqReached === 'number') ? persisted.minSeqReached : Infinity;
+        var cacheComplete = Boolean(persisted && persisted.isComplete && minSeqReached <= 1000);
 
         var newSwapsByTx = Object.assign({}, cachedSwaps);
         var newOut = cachedOut.slice();
         var newIn = cachedIn.slice();
         var highestSeqInRun = maxSeqSeen;
+        var lowestSeqInRun = minSeqReached;
         var startWallMs = Date.now();
         var totalFetched = 0;
+        var reachedBeginning = false;
 
         function ingestBatch(hist) {
           var minSeqSeen = Infinity;
@@ -2800,6 +2824,7 @@
             if (isFinite(seqNum)) {
               if (seqNum < minSeqSeen) minSeqSeen = seqNum;
               if (seqNum > highestSeqInRun) highestSeqInRun = seqNum;
+              if (seqNum < lowestSeqInRun) lowestSeqInRun = seqNum;
             }
 
             var entry = item[1] || {};
@@ -2891,9 +2916,12 @@
         function persistSnapshot() {
           var allKeys = Object.keys(seenOpKeys);
           var trimmedKeys = allKeys.length > 80000 ? allKeys.slice(allKeys.length - 80000) : allKeys;
+          var isDone = cacheComplete || reachedBeginning || (isFinite(lowestSeqInRun) && lowestSeqInRun <= 1000 && totalFetched > 0);
           return idbPut('l1_accounts', {
             account: acct,
             maxSeqSeen: highestSeqInRun,
+            minSeqReached: isFinite(lowestSeqInRun) ? lowestSeqInRun : -1,
+            isComplete: Boolean(isDone),
             seenOpKeys: trimmedKeys,
             swapsByTx: newSwapsByTx,
             outgoingHive: newOut,
@@ -2914,21 +2942,28 @@
         function walkWave(cursorStart) {
           if (cursorStart === -1) {
             return fetchSingleL1Page(acct, -1, 0, true).then(function (firstHist) {
-              if (!firstHist.length) return finalizeResult();
+              if (!firstHist.length) {
+                reachedBeginning = true;
+                return finalizeResult();
+              }
               totalFetched += firstHist.length;
               var info0 = ingestBatch(firstHist);
-              if (info0.allAlreadyKnown && maxSeqSeen >= 0) {
+              if (firstHist.length < 1000 || !isFinite(info0.minSeqSeen) || info0.minSeqSeen <= 0) {
+                reachedBeginning = true;
+                return finalizeResult();
+              }
+              if (info0.allAlreadyKnown && cacheComplete) {
                 return finalizeResult();
               }
               if (cutoff > 0 && isFinite(info0.oldestTsInBatch) && info0.oldestTsInBatch < cutoff) {
                 return finalizeResult();
               }
-              if (firstHist.length < 1000 || !isFinite(info0.minSeqSeen) || info0.minSeqSeen <= 0) {
-                return finalizeResult();
-              }
+              var resumeFrom = (!cacheComplete && isFinite(minSeqReached) && minSeqReached > 0 && minSeqReached < info0.minSeqSeen)
+                ? (minSeqReached - 1)
+                : (info0.minSeqSeen - 1);
               var sec0 = ((Date.now() - startWallMs) / 1000).toFixed(1);
               setStatus('Scanning L1 history for @' + acct + ' (' + totalFetched + ' ops · ' + sec0 + 's)...', false);
-              return walkWave(info0.minSeqSeen - 1);
+              return walkWave(resumeFrom);
             });
           }
 
@@ -2938,7 +2973,10 @@
             waveStarts.push(cur);
             cur -= 1000;
           }
-          if (!waveStarts.length) return finalizeResult();
+          if (!waveStarts.length) {
+            reachedBeginning = true;
+            return finalizeResult();
+          }
 
           return mapWithConcurrency(waveStarts, PARALLEL_PAGE_CONCURRENCY, function (st) {
             return fetchSingleL1Page(acct, st, 0, true);
@@ -2950,10 +2988,13 @@
 
             for (var p = 0; p < wavePages.length; p++) {
               var h = Array.isArray(wavePages[p]) ? wavePages[p] : [];
-              if (!h.length) continue;
+              if (!h.length) {
+                hitEndOrEmpty = true;
+                continue;
+              }
               totalFetched += h.length;
               var info = ingestBatch(h);
-              if (info.allAlreadyKnown && maxSeqSeen >= 0) {
+              if (info.allAlreadyKnown && maxSeqSeen >= 0 && info.minSeqSeen > maxSeqSeen) {
                 hitKnownPage = true;
                 break;
               }
@@ -2963,10 +3004,14 @@
               if (isFinite(info.minSeqSeen) && (info.minSeqSeen - 1) < earliestNext) {
                 earliestNext = info.minSeqSeen - 1;
               }
-              if (h.length < 1000) {
+              if (h.length < 1000 || !isFinite(info.minSeqSeen) || info.minSeqSeen <= 0) {
                 hitEndOrEmpty = true;
                 break;
               }
+            }
+
+            if (hitEndOrEmpty || earliestNext <= 0) {
+              reachedBeginning = true;
             }
 
             var sec = ((Date.now() - startWallMs) / 1000).toFixed(1);
@@ -3040,7 +3085,7 @@
           limit: 1
         },
         id: 88
-      }).catch(function () { return []; });
+      }, 2000).catch(function () { return []; });
 
       var tradesTask = postJsonWithFallback(HIVE_ENGINE_CONTRACTS_ENDPOINTS, {
         jsonrpc: '2.0',
@@ -3049,11 +3094,11 @@
           contract: 'market',
           table: 'tradesHistory',
           query: { symbol: symUpper },
-          limit: 250,
+          limit: 150,
           indexes: [{ index: '_id', descending: true }]
         },
         id: 89
-      }).catch(function () { return []; });
+      }, 2000).catch(function () { return []; });
 
       return Promise.all([metricTask, tradesTask]).then(function (res) {
         var rows = res[0];
@@ -3131,9 +3176,9 @@
           symsNeeded[l1Syms[j]] = true;
         }
       }
-      var list = Object.keys(symsNeeded);
+      var list = Object.keys(symsNeeded).slice(0, 24);
       if (!list.length) return Promise.resolve();
-      return mapWithConcurrency(list, 8, function (sym) {
+      return mapWithConcurrency(list, 10, function (sym) {
         return fetchBridgeTokenData(sym);
       }).then(function () {});
     }
@@ -4074,7 +4119,7 @@
             });
           }
 
-          return mapWithConcurrency(targetSymbols, 10, computeSingleTokenRow).then(function (rows) {
+          return mapWithConcurrency(targetSymbols, 12, computeSingleTokenRow).then(function (rows) {
             var validRows = rows.filter(function (r) { return r && !r.error && r.symbol; });
             validRows.sort(function (a, b) { return b.holdingsValueHive - a.holdingsValueHive || b.stake - a.stake || b.liquid - a.liquid; });
             state.lastReportRows = validRows;
@@ -4202,7 +4247,7 @@
           limit: 1
         },
         id: 3
-      }).then(function (rows) {
+      }, 2000).then(function (rows) {
         var m = Array.isArray(rows) && rows[0] ? rows[0] : null;
         var p = m ? (parseFloat(m.lastPrice) || parseFloat(m.highestBid) || parseFloat(m.lowestAsk) || 0) : 0;
         tokenPriceCache.set(symUpper, p);
@@ -4234,7 +4279,7 @@
           limit: 1
         },
         id: 3
-      }).catch(function () { return []; });
+      }, 2200).catch(function () { return []; });
 
       var tradesTask = postJsonWithFallback(HIVE_ENGINE_CONTRACTS_ENDPOINTS, {
         jsonrpc: '2.0',
@@ -4243,11 +4288,11 @@
           contract: 'market',
           table: 'tradesHistory',
           query: { symbol: symUpper },
-          limit: 300,
+          limit: 150,
           indexes: [{ index: '_id', descending: true }]
         },
         id: 4
-      }).catch(function () { return []; });
+      }, 2200).catch(function () { return []; });
 
       return Promise.all([metricTask, tradesTask]).then(function (res) {
         var rows = res[0];
@@ -4424,7 +4469,7 @@
       return out;
     }
 
-    function fetchHistoryFromSingleBase(baseUrl, account, symbol, maxPages, stopBeforeMs, baseCachedRows) {
+    function fetchHistoryFromSingleBase(baseUrl, account, symbol, maxPages, stopBeforeMs, baseCachedRows, startOffsetOverride) {
       var cachedList = Array.isArray(baseCachedRows) ? baseCachedRows : [];
       var knownMap = Object.create(null);
       for (var initIdx = 0; initIdx < cachedList.length; initIdx++) {
@@ -4432,14 +4477,19 @@
         if (k0) knownMap[k0] = true;
       }
 
-      var pagesCap = (typeof maxPages === 'number' && isFinite(maxPages) && maxPages > 0) ? maxPages : 600;
+      var pagesCap = (typeof maxPages === 'number' && isFinite(maxPages) && maxPages > 0) ? maxPages : 400;
       var cutoff = typeof stopBeforeMs === 'number' && stopBeforeMs > 0 ? stopBeforeMs : 0;
       var startWallMs = Date.now();
       var newlyFetchedRows = [];
       var anySuccess = false;
+      var reachedEnd = false;
+      var pagesFetched = 0;
+      var pastCutoffStreak = 0;
 
       function fetchSinglePage(pIdx, attempt) {
-        var offset = pIdx * HISTORY_PAGE_SIZE;
+        var offset = (typeof startOffsetOverride === 'number' && startOffsetOverride >= 0)
+          ? (startOffsetOverride + pIdx * HISTORY_PAGE_SIZE)
+          : (pIdx * HISTORY_PAGE_SIZE);
         var url = baseUrl +
           '?account=' + encodeURIComponent(account) +
           (symbol ? '&symbol=' + encodeURIComponent(symbol) : '') +
@@ -4453,7 +4503,7 @@
           })
           .catch(function (err) {
             if (attempt < 1) {
-              return new Promise(function (resolve) { setTimeout(resolve, 120); })
+              return new Promise(function (resolve) { setTimeout(resolve, 80); })
                 .then(function () { return fetchSinglePage(pIdx, attempt + 1); });
             }
             throw err;
@@ -4461,12 +4511,17 @@
       }
 
       function walkFromPage(pIdx) {
-        if (pIdx >= pagesCap) {
-          return Promise.resolve({ records: mergeAndDedupeHistoryRecords(cachedList, newlyFetchedRows), failed: !anySuccess && newlyFetchedRows.length === 0 });
+        if (pagesFetched >= pagesCap) {
+          return Promise.resolve({
+            records: mergeAndDedupeHistoryRecords(cachedList, newlyFetchedRows),
+            failed: !anySuccess && newlyFetchedRows.length === 0,
+            reachedEnd: reachedEnd,
+            lastOffset: (typeof startOffsetOverride === 'number' && startOffsetOverride >= 0 ? startOffsetOverride : 0) + pIdx * HISTORY_PAGE_SIZE
+          });
         }
 
         var waveIndices = [];
-        for (var w = 0; w < PARALLEL_PAGE_CONCURRENCY && (pIdx + w) < pagesCap; w++) {
+        for (var w = 0; w < PARALLEL_PAGE_CONCURRENCY && (pagesFetched + w) < pagesCap; w++) {
           waveIndices.push(pIdx + w);
         }
 
@@ -4477,6 +4532,7 @@
             return { idx: idx, rows: [], ok: false };
           });
         }).then(function (waveRes) {
+          pagesFetched += waveIndices.length;
           var failedIndices = [];
           for (var f = 0; f < waveRes.length; f++) {
             if (!waveRes[f].ok) failedIndices.push(waveRes[f].idx);
@@ -4519,9 +4575,7 @@
                 anyOkInWave = true;
               }
               var list = mItem.rows || [];
-              if (!mItem.ok) {
-                continue;
-              }
+              if (!mItem.ok) continue;
               for (var j = 0; j < list.length; j++) {
                 var rec = list[j];
                 if (!rec) continue;
@@ -4535,12 +4589,18 @@
               }
               if (!list.length || list.length < HISTORY_PAGE_SIZE) {
                 shouldStop = true;
+                reachedEnd = true;
                 break;
               }
             }
 
             if (cutoff > 0 && isFinite(oldestTsInWave) && oldestTsInWave < cutoff) {
-              shouldStop = true;
+              pastCutoffStreak++;
+              if (pastCutoffStreak >= 2) {
+                shouldStop = true;
+              }
+            } else {
+              pastCutoffStreak = 0;
             }
 
             if (waveNewCount > 0 || anyOkInWave) {
@@ -4549,7 +4609,12 @@
             }
 
             if (shouldStop) {
-              return { records: mergeAndDedupeHistoryRecords(cachedList, newlyFetchedRows), failed: !anySuccess && newlyFetchedRows.length === 0 };
+              return {
+                records: mergeAndDedupeHistoryRecords(cachedList, newlyFetchedRows),
+                failed: !anySuccess && newlyFetchedRows.length === 0,
+                reachedEnd: reachedEnd,
+                lastOffset: (typeof startOffsetOverride === 'number' && startOffsetOverride >= 0 ? startOffsetOverride : 0) + (pIdx + waveIndices.length) * HISTORY_PAGE_SIZE
+              };
             }
             return walkFromPage(pIdx + waveIndices.length);
           });
@@ -4562,7 +4627,7 @@
     function fetchPaginatedAccountHistory(account, symbol, maxPages, stopBeforeMs) {
       var acctClean = stripLeadingAt(account);
       var symClean = String(symbol || '').trim().toUpperCase();
-      var cap = (typeof maxPages === 'number' && isFinite(maxPages) && maxPages > 0) ? maxPages : 600;
+      var cap = (typeof maxPages === 'number' && isFinite(maxPages) && maxPages > 0) ? maxPages : 400;
       var cutoff = typeof stopBeforeMs === 'number' && stopBeforeMs > 0 ? stopBeforeMs : 0;
       var memKey = acctClean + '|' + symClean + '|' + (isFinite(cap) ? cap : 'all') + '|' + cutoff;
       if (historyCache.has(memKey)) {
@@ -4573,6 +4638,10 @@
 
       var p = idbGet('l2_histories', dbKey).then(function (persistedEntry) {
         var cachedRecords = (persistedEntry && Array.isArray(persistedEntry.records)) ? persistedEntry.records : [];
+        var isComplete = Boolean(persistedEntry && persistedEntry.isComplete);
+        var resumeOffset = (!isComplete && cachedRecords.length > 0 && typeof persistedEntry.lastOffset === 'number')
+          ? persistedEntry.lastOffset
+          : 0;
 
         function tryBase(idx) {
           if (idx >= HIVE_ENGINE_HISTORY_ENDPOINTS.length) {
@@ -4580,16 +4649,27 @@
             if (cachedRecords.length > 0) historyCache.set(memKey, fallbackOut);
             return Promise.resolve(fallbackOut);
           }
-          return fetchHistoryFromSingleBase(HIVE_ENGINE_HISTORY_ENDPOINTS[idx], acctClean, symClean, cap, cutoff, cachedRecords).then(function (resObj) {
+          return fetchHistoryFromSingleBase(
+            HIVE_ENGINE_HISTORY_ENDPOINTS[idx],
+            acctClean,
+            symClean,
+            cap,
+            cutoff,
+            cachedRecords,
+            resumeOffset
+          ).then(function (resObj) {
             var list = resObj && Array.isArray(resObj.records) ? resObj.records : [];
             if (!resObj.failed || list.length > 0) {
               var out = { records: list, failed: false };
               historyCache.set(memKey, out);
+              var nowComplete = isComplete || Boolean(resObj.reachedEnd);
               return idbPut('l2_histories', {
                 key: dbKey,
                 account: acctClean,
                 symbol: symClean || '_ALL',
                 records: list,
+                isComplete: nowComplete,
+                lastOffset: resObj.lastOffset || 0,
                 updatedAt: Date.now()
               }).then(function () { return out; });
             }
@@ -4771,7 +4851,7 @@
       var stopBefore = state.presetDays === 'all' ? 0 : startMs;
 
       return Promise.all([
-        fetchPaginatedAccountHistory(account, '', 600, stopBefore).catch(function () { return { records: [] }; }),
+        fetchPaginatedAccountHistory(account, '', 400, stopBefore).catch(function () { return { records: [] }; }),
         fetchHiveLayer1Data(account, stopBefore).catch(function () { return { swapsByTx: {}, transfers: { outgoingHive: [], incomingHive: [] } }; })
       ]).then(function (combined) {
         var allAcctRows = (combined[0] && Array.isArray(combined[0].records)) ? combined[0].records : [];
@@ -5276,7 +5356,9 @@
       syncDividendUIForToken(getActiveAccount(), getActiveSymbol());
 
       if (getActiveAccount()) {
-        refreshElixirPerkStatus();
+        refreshElixirPerkStatus().then(function () {
+          loadSelectableTokensForAccount().catch(function () {});
+        });
       }
     })();
   </script>
