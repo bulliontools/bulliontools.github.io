@@ -2302,6 +2302,17 @@
       );
     }
 
+    function isHiveSwapFeeTransferRow(row) {
+      if (!row) return false;
+      var toAcct = stripLeadingAt(row.to || row.receiver || row.buyer || row.contract || '');
+      var memo = String(row.memo || '');
+      return (
+        toAcct === 'hive-swap-fees' ||
+        (toAcct.indexOf('hive-swap') !== -1 && toAcct.indexOf('fee') !== -1) ||
+        /^hiveswap\s+swap:/i.test(memo.trim())
+      );
+    }
+
     function isMarketOrPoolAccount(name) {
       var n = stripLeadingAt(name);
       if (!n) return false;
@@ -3201,8 +3212,13 @@
 
           var dir = inferRowDirection(r, acct);
           if (rSym === sym) {
-            if (dir === 'outflow') targetOutQty += qty;
-            else if (dir === 'inflow') targetInQty += qty;
+            if (dir === 'outflow') {
+              if (!isHiveSwapFeeTransferRow(r)) {
+                targetOutQty += qty;
+              }
+            } else if (dir === 'inflow') {
+              targetInQty += qty;
+            }
           } else if (rSym === 'SWAP.HIVE') {
             var hDir = inferSwapHiveLegDirection(r, acct);
             if (hDir === 'inflow') {
@@ -3448,6 +3464,64 @@
         rows.push(r0);
       }
 
+      // Recover principal marketpools swap leg from L1 custom_json when L2 accountHistory only returned the fee transfer (e.g. hive-swap-fees)
+      if (l1SwapsByTx && typeof l1SwapsByTx === 'object') {
+        var nonFeeQtyByBaseTx = {};
+        for (var exIdx = 0; exIdx < rows.length; exIdx++) {
+          var exRow = rows[exIdx];
+          if (!exRow || isHiveSwapFeeTransferRow(exRow)) continue;
+          var exBaseTx = normalizeTxHash(exRow.transactionId || exRow.txId || exRow.trx_id || '');
+          if (exBaseTx) {
+            nonFeeQtyByBaseTx[exBaseTx] = (nonFeeQtyByBaseTx[exBaseTx] || 0) + extractQty(exRow);
+          }
+        }
+        var l1TxKeys = Object.keys(l1SwapsByTx);
+        for (var l1Idx = 0; l1Idx < l1TxKeys.length; l1Idx++) {
+          var l1Key = l1TxKeys[l1Idx];
+          if (l1Key.indexOf('l1blk:') === 0) continue;
+          var l1Swap = l1SwapsByTx[l1Key];
+          if (!l1Swap) continue;
+          var normL1Tx = normalizeTxHash(l1Swap.txHash || l1Key);
+          if (!normL1Tx) continue;
+          var alreadyHasPrincipal = (nonFeeQtyByBaseTx[normL1Tx] || 0) > 0;
+          if (!alreadyHasPrincipal && l1Swap.firstInSym === symbol && l1Swap.firstInAmt > 0) {
+            var synthOutKey = 'l1synth:out:' + normL1Tx + ':' + symbol;
+            if (!seenKeys[synthOutKey]) {
+              seenKeys[synthOutKey] = true;
+              rows.push({
+                _id: synthOutKey,
+                transactionId: normL1Tx + '-1',
+                blockNumber: l1Swap.blockNum || '',
+                timestamp: l1Swap.tsMs || Date.now(),
+                operation: 'marketpools_swapTokens',
+                from: acct,
+                to: 'marketpools',
+                symbol: symbol,
+                quantity: String(l1Swap.firstInAmt),
+                memo: l1Swap.pathLabel ? ('Swap: ' + l1Swap.pathLabel) : ''
+              });
+            }
+          } else if (!alreadyHasPrincipal && l1Swap.finalOutSym === symbol && l1Swap.finalMinOut > 0) {
+            var synthInKey = 'l1synth:in:' + normL1Tx + ':' + symbol;
+            if (!seenKeys[synthInKey]) {
+              seenKeys[synthInKey] = true;
+              rows.push({
+                _id: synthInKey,
+                transactionId: normL1Tx + '-1',
+                blockNumber: l1Swap.blockNum || '',
+                timestamp: l1Swap.tsMs || Date.now(),
+                operation: 'marketpools_swapTokens',
+                from: 'marketpools',
+                to: acct,
+                symbol: symbol,
+                quantity: String(l1Swap.finalMinOut),
+                memo: l1Swap.pathLabel ? ('Swap: ' + l1Swap.pathLabel) : ''
+              });
+            }
+          }
+        }
+      }
+
       var effectiveSwapHiveRows = (Array.isArray(swapHiveRows) ? swapHiveRows : []).concat(
         allAcctRows.filter(function (ar) {
           return ar && String(ar.symbol || '').toUpperCase() === 'SWAP.HIVE';
@@ -3536,7 +3610,8 @@
            (chainInfo.kind === 'buy_from_hive' && direction === 'inflow'))
         );
 
-        var pairedSwapHive = (!isUnstakeTransition && !isLpDepositOrWithdraw)
+        var isRouterFeeLeg = direction === 'outflow' && isHiveSwapFeeTransferRow(r);
+        var pairedSwapHive = (!isUnstakeTransition && !isLpDepositOrWithdraw && !isRouterFeeLeg)
           ? (chainMatchesDir
               ? (chainInfo.qty > 0 ? (chainInfo.hiveValue * (qty / chainInfo.qty)) : chainInfo.hiveValue)
               : (swapHiveMap[rawTxId] !== undefined ? swapHiveMap[rawTxId] : swapHiveMap[baseTxId]))
@@ -3591,7 +3666,7 @@
         }
 
         var isCostEligibleInflow = !isUnstakeTransition && !isLpDepositOrWithdraw && direction === 'inflow' && isPurchase;
-        var isSaleOrOutgoingSwap = !isUnstakeTransition && !isLpDepositOrWithdraw && direction === 'outflow' && (
+        var isSaleOrOutgoingSwap = !isUnstakeTransition && !isLpDepositOrWithdraw && !isRouterFeeLeg && direction === 'outflow' && (
           chainMatchesDir ||
           isRealizedSaleOrSwapOp(op, isSwap, direction, toAcct, memo, hasPairedSwapVal, hasExplicitHiveVal)
         );
@@ -3682,13 +3757,15 @@
           : '';
         var displayOp = isLpDepositOrWithdraw
           ? (op + ' (liquidity pool)')
-          : (isSwap
-              ? (direction === 'inflow' ? (op + ' (swap buy' + hopSuffix + ')') : (direction === 'outflow' ? (op + ' (swap sell' + hopSuffix + ')') : op))
+          : (isRouterFeeLeg
+              ? (op + ' (swap fee)')
+              : (isSwap
+                  ? (direction === 'inflow' ? (op + ' (swap buy' + hopSuffix + ')') : (direction === 'outflow' ? (op + ' (swap sell' + hopSuffix + ')') : op))
               : (earnedReward
                   ? (op + (isLpOrPoolRewardInflow ? ' (pool distribution)' : ' (earned/received)'))
                   : (isPurchase && op.indexOf('buy') === -1
                       ? (op + ' (purchase)')
-                      : (direction === 'outflow' && !isSaleOrOutgoingSwap ? (op + ' (transfer out)') : op))));
+                      : (direction === 'outflow' && !isSaleOrOutgoingSwap ? (op + ' (transfer out)') : op)))));
 
         var displayMemo = memo;
         if (!displayMemo && chainMatchesDir && chainInfo && chainInfo.pathLabel) {
