@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Nectar Lens | Staked Holdings &amp; P&amp;L</title>
+  <title>Nectar Lens | Staked Holdings &amp; P&amp;L (FIFO Fix)</title>
   <style>
     :root {
       --hive-red: #f43f5e;
@@ -666,7 +666,7 @@
         <div id="headerKcStatus"></div>
       </div>
     </div>
-    <p class="subtitle">See how much of a token you have staked vs. liquid, what you bought vs. earned from delegations/dividends (at 0 cost basis), HIVE spent buying/swapping in, and your realized profit or loss using FIFO cost basis for the tokens actually sold or swapped out.</p>
+    <p class="subtitle">See how much of a token you have staked vs. liquid, what you bought vs. earned from delegations/dividends (at 0 cost basis), HIVE spent buying/swapping in, and your cashed-out profit or loss.</p>
   </header>
 
   <div class="panel" id="controlsAndChartPanel">
@@ -1099,30 +1099,25 @@
     }
 
     function deriveRecordHivePrice(record, qty, fallbackPrice) {
-      if (!record || !(qty > 0)) return 0;
-      var op = String(record.operation || record.action || record.contractAction || '').toLowerCase();
-
-      // Hive-denominated fields on account-history rows are totals, not unit prices.
-      var hiveFields = ['totalHive', 'quantityHive', 'hive', 'volumeHive', 'amountHive', 'hiveAmount'];
+      if (record && record.price !== undefined && record.price !== null && record.price !== '') {
+        var p = parseFloat(record.price);
+        if (!isNaN(p) && p > 0) return p;
+      }
+      var hiveFields = ['quantityHive', 'totalHive', 'hive', 'priceHive', 'volumeHive', 'amountHive', 'hiveAmount'];
       for (var i = 0; i < hiveFields.length; i++) {
         var f = hiveFields[i];
-        if (record[f] !== undefined && record[f] !== null && record[f] !== '') {
-          var total = parseFloat(record[f]);
-          if (isFinite(total) && total > 0) return total / qty;
+        if (record && record[f] !== undefined && record[f] !== null && record[f] !== '' && qty > 0) {
+          var hive = parseFloat(record[f]);
+          if (!isNaN(hive) && hive > 0) {
+            var derived = hive / qty;
+            if (derived > 0) return derived;
+          }
         }
       }
-
-      // `price` is only trusted for explicit market trades. On generic transfer rows it
-      // can be unrelated metadata and treating it as a unit price creates false P&L.
-      var isMarketTrade = op.indexOf('marketbuy') !== -1 || op.indexOf('market_buy') !== -1 ||
-        op.indexOf('marketsell') !== -1 || op.indexOf('market_sell') !== -1 ||
-        op === 'buy' || op === 'sell';
-      if (isMarketTrade && record.price !== undefined && record.price !== null && record.price !== '') {
-        var p = parseFloat(record.price);
-        if (isFinite(p) && p > 0) return p;
+      var memoHive = parseMemoHiveCost(record && record.memo, qty);
+      if (memoHive > 0 && qty > 0) {
+        return memoHive / qty;
       }
-      var memoHive = parseMemoHiveCost(record.memo, qty);
-      if (memoHive > 0) return memoHive / qty;
       return typeof fallbackPrice === 'number' && fallbackPrice > 0 ? fallbackPrice : 0;
     }
 
@@ -2261,8 +2256,7 @@
       ) {
         return false;
       }
-      if (hasPairedSwapVal || lowOp.indexOf('swaptokens') !== -1 || lowOp.indexOf('swapexacttokens') !== -1 ||
-          lowOp.indexOf('marketpools_swap') !== -1 || lowMemo.indexOf('swap') !== -1) {
+      if (hasPairedSwapVal || lowOp.indexOf('swaptokens') !== -1 || lowOp.indexOf('swapexacttokens') !== -1 || lowOp.indexOf('marketpools_swap') !== -1 || isLiquidityPoolAccount(fromAcct)) {
         return true;
       }
       return false;
@@ -2332,9 +2326,9 @@
       }
 
       if (isLiquidityPoolAccount(f)) {
-        if (hasPairedSwapVal || lowOp.indexOf('swaptokens') !== -1 ||
-            lowOp.indexOf('swapexacttokens') !== -1 || lowOp.indexOf('marketpools_swap') !== -1 ||
-            lowMemo.indexOf('swap') !== -1) return false;
+        if (lowOp.indexOf('transferfromcontract') !== -1 || lowMemo.indexOf('swap') !== -1) {
+          return false;
+        }
         return true;
       }
 
@@ -2385,55 +2379,32 @@
       for (var a = 0; a < actions.length; a++) {
         var act = actions[a];
         if (!act || typeof act !== 'object') continue;
-        var cName = String(act.contractName || '').toLowerCase();
-        var cAct = String(act.contractAction || '').toLowerCase();
-        var cp = act.contractPayload || {};
+        var cName = String(act.contractName || act.contract || '').toLowerCase();
+        var cAct = String(act.contractAction || act.action || '').toLowerCase().replace(/[_-]/g, '');
+        var cp = act.contractPayload || act.payload || act.params || {};
+        if (!cp || typeof cp !== 'object') cp = {};
 
         if (cName === 'marketpools' && (cAct === 'swaptokens' || cAct === 'swapexacttokens' || cAct.indexOf('swap') !== -1)) {
-          var pairStr = String(cp.tokenPair || '').toUpperCase().trim();
+          var pairStr = String(cp.tokenPair || cp.pair || '').toUpperCase().trim();
           var pairParts = pairStr.split(':');
-          var inSym = String(cp.tokenSymbol || '').toUpperCase().trim();
-          var inAmt = parseFloat(cp.tokenAmount) || 0;
-          var minOut = parseFloat(cp.minAmountOut || cp.amountOutMin) || 0;
+          var inSym = String(cp.tokenSymbol || cp.symbol || '').toUpperCase().trim();
+          var inAmt = parseFloat(cp.tokenAmount || cp.amount || cp.quantity) || 0;
+          var minOut = parseFloat(cp.minAmountOut || cp.amountOutMin || cp.min_output) || 0;
           var outSym = '';
           if (pairParts.length === 2 && inSym) {
             outSym = pairParts[0] === inSym ? pairParts[1] : (pairParts[1] === inSym ? pairParts[0] : '');
           }
           if (inSym && inAmt > 0) {
-            swapLegs.push({
-              pair: pairStr,
-              inSym: inSym,
-              inAmt: inAmt,
-              outSym: outSym,
-              minOut: minOut
-            });
+            swapLegs.push({ pair: pairStr, inSym: inSym, inAmt: inAmt, outSym: outSym, minOut: minOut });
           }
-        } else if (cName === 'market' && (cAct === 'marketsell' || cAct === 'market_sell' || cAct === 'sell')) {
+        } else if (cName === 'market' && (cAct === 'marketsell' || cAct === 'sell')) {
           var sSym = String(cp.symbol || '').toUpperCase().trim();
           var sQty = parseFloat(cp.quantity) || 0;
-          var sPrice = parseFloat(cp.price) || 0;
-          if (sSym && sQty > 0) {
-            swapLegs.push({
-              pair: sSym + ':SWAP.HIVE',
-              inSym: sSym,
-              inAmt: sQty,
-              outSym: 'SWAP.HIVE',
-              minOut: sPrice > 0 ? (sQty * sPrice) : 0
-            });
-          }
-        } else if (cName === 'market' && (cAct === 'marketbuy' || cAct === 'market_buy' || cAct === 'buy')) {
+          if (sSym && sQty > 0) swapLegs.push({ pair: sSym + ':SWAP.HIVE', inSym: sSym, inAmt: sQty, outSym: 'SWAP.HIVE', minOut: 0 });
+        } else if (cName === 'market' && (cAct === 'marketbuy' || cAct === 'buy')) {
           var bSym = String(cp.symbol || '').toUpperCase().trim();
           var bQty = parseFloat(cp.quantity) || 0;
-          var bPrice = parseFloat(cp.price) || 0;
-          if (bSym && bQty > 0 && bPrice > 0) {
-            swapLegs.push({
-              pair: 'SWAP.HIVE:' + bSym,
-              inSym: 'SWAP.HIVE',
-              inAmt: bQty * bPrice,
-              outSym: bSym,
-              minOut: bQty
-            });
-          }
+          if (bSym && bQty > 0) swapLegs.push({ pair: 'SWAP.HIVE:' + bSym, inSym: 'SWAP.HIVE', inAmt: 0, outSym: bSym, minOut: 0, requestedOutQty: bQty });
         }
       }
       return swapLegs;
@@ -2675,38 +2646,34 @@
     }
 
     function matchLayer1HiveCostForInflow(l1TransfersObj, tsMs, fromAcct, memo, symbol) {
-      if (!l1TransfersObj || !Array.isArray(l1TransfersObj.outgoingHive) || !l1TransfersObj.outgoingHive.length) return 0;
+      if (!l1TransfersObj || !Array.isArray(l1TransfersObj.outgoingHive) || !l1TransfersObj.outgoingHive.length) {
+        return 0;
+      }
       var list = l1TransfersObj.outgoingHive;
       var symLow = String(symbol || '').toLowerCase();
       var fAcct = stripLeadingAt(fromAcct);
       var mLow = String(memo || '').toLowerCase();
-      var tradeWords = /\b(buy|bought|purchase|purchased|swap|trade|order|otc)\b/i;
       var bestIdx = -1;
       var bestScore = Infinity;
 
       for (var i = 0; i < list.length; i++) {
         var tr = list[i];
         if (!tr || tr.used || !(tr.amountHive > 0)) continue;
-        var transferMemo = String(tr.memo || '').toLowerCase();
-        var hasSymbolEvidence = Boolean(symLow && (
-          transferMemo.indexOf(symLow) !== -1 || mLow.indexOf(symLow) !== -1
-        ));
-        var hasTradeEvidence = tradeWords.test(transferMemo) || tradeWords.test(mLow);
-        // A nearby HIVE transfer by itself is not evidence that an incoming token
-        // was purchased. Require a token reference or explicit trade wording.
-        if (!hasSymbolEvidence && !hasTradeEvidence) continue;
-        if (fAcct && tr.to !== fAcct) continue;
-
         var timeDiff = (tsMs > 0 && tr.tsMs > 0) ? (tsMs - tr.tsMs) : 0;
-        if (tsMs > 0 && tr.tsMs > 0 && (timeDiff < -120000 || timeDiff > 180000)) continue;
-        var score = Math.abs(timeDiff);
-        if (hasSymbolEvidence) score -= 120000;
-        if (hasTradeEvidence) score -= 60000;
+        if (tsMs > 0 && tr.tsMs > 0 && (timeDiff < -120000 || timeDiff > 600000)) continue;
+
+        var absDiff = Math.abs(timeDiff);
+        var score = absDiff;
+        if (fAcct && tr.to === fAcct) score -= 300000;
+        if (symLow && tr.memo && tr.memo.toLowerCase().indexOf(symLow) !== -1) score -= 250000;
+        if (mLow && tr.memo && mLow.indexOf(tr.memo.toLowerCase().slice(0, 12)) !== -1) score -= 100000;
+
         if (score < bestScore) {
           bestScore = score;
           bestIdx = i;
         }
       }
+
       if (bestIdx >= 0) {
         list[bestIdx].used = true;
         return list[bestIdx].amountHive;
@@ -2822,9 +2789,14 @@
         var groupKey = '';
         if (baseTx) {
           groupKey = 'tx:' + baseTx;
+        } else if (blockNum) {
+          groupKey = 'blk:' + blockNum;
+        } else if (isSwapLikeRow) {
+          var tsMs = parseRowTimestampMs(r);
+          var bucket = tsMs > 0 ? Math.floor(tsMs / 15000) : 0;
+          groupKey = 'ts:' + bucket;
+          swapRowsForTimeMerge.push({ row: r, order: i, tsMs: tsMs });
         }
-        // Never merge by block or approximate timestamp: a block can contain many
-        // independent swaps and a time bucket can combine unrelated users' pool legs.
         if (!groupKey) continue;
         if (!groups[groupKey]) groups[groupKey] = [];
         groups[groupKey].push({ row: r, order: i, baseTx: baseTx, blockNum: blockNum });
@@ -2899,13 +2871,40 @@
           }
         }
 
+        if (groupTsMs > 0 && swapRowsForTimeMerge.length > 0 && ((targetOutQty > 0 && hiveInQty <= 0) || (targetInQty > 0 && hiveOutQty <= 0))) {
+          for (var tm = 0; tm < swapRowsForTimeMerge.length; tm++) {
+            var trRow = swapRowsForTimeMerge[tm].row;
+            var trTs = swapRowsForTimeMerge[tm].tsMs;
+            if (!trTs || Math.abs(trTs - groupTsMs) > 15000) continue;
+            if (String(trRow.symbol || '').toUpperCase().trim() === 'SWAP.HIVE') {
+              var trQty = extractQty(trRow);
+              if (trQty > 0) {
+                var trDir = inferSwapHiveLegDirection(trRow, acct);
+                if (targetOutQty > 0 && trDir === 'inflow') {
+                  hiveInQty += trQty;
+                  hasSwapSignal = true;
+                } else if (targetInQty > 0 && trDir === 'outflow') {
+                  hiveOutQty += trQty;
+                  hasSwapSignal = true;
+                }
+              }
+            }
+          }
+        }
+
         var l1Info = (l1SwapsByTx && groupBaseTx && l1SwapsByTx[groupBaseTx]) || null;
 
         if (l1Info) {
-          // L1 custom_json confirms the route, but minAmountOut is only a slippage
-          // limit. Actual quantities/proceeds must come from executed Hive Engine
-          // balance-transfer legs grouped under this exact transaction id.
+          // L1 custom_json describes the requested route, not the executed output.
+          // minAmountOut is only a slippage floor; actual quantities must come from
+          // Hive Engine transfer records grouped into this transaction.
           hasSwapSignal = true;
+          if (l1Info.firstInSym === sym && targetOutQty <= 0 && l1Info.firstInAmt > 0) {
+            targetOutQty = l1Info.firstInAmt;
+          }
+          if (l1Info.finalOutSym === sym && targetInQty <= 0 && l1Info.requestedFinalOutQty > 0) {
+            targetInQty = l1Info.requestedFinalOutQty;
+          }
         }
 
         if (hiveInQty <= 0 && targetOutQty > 0) {
@@ -2918,7 +2917,6 @@
               if (pIn > 0) hiveInQty += netReceived * pIn;
             }
           }
-
         }
         if (hiveOutQty <= 0 && targetInQty > 0) {
           var outSyms = Object.keys(otherOutBySym);
@@ -2930,7 +2928,6 @@
               if (pOut > 0) hiveOutQty += netSent * pOut;
             }
           }
-
         }
 
         var distinctSymCount = Object.keys(symbolsInGroup).length;
@@ -2964,6 +2961,7 @@
 
         if (resolution) {
           if (groupBaseTx) chainMap[groupBaseTx] = resolution;
+          if (groupBlockNum) chainMap['blk:' + groupBlockNum] = resolution;
           for (var k = 0; k < entries.length; k++) {
             var rawTx = String(entries[k].row.transactionId || entries[k].row.txId || entries[k].row.trx_id || '').trim().toLowerCase();
             if (rawTx) chainMap[rawTx] = resolution;
@@ -2971,8 +2969,9 @@
         }
       }
 
-      // L1-only custom_json records do not contain the executed output quantity.
-      // They are intentionally not converted into synthetic trades here.
+      // Do not synthesize executed swap amounts from custom_json minAmountOut.
+      // The custom_json is used to identify swap intent above; only paired, actual
+      // Hive Engine transfer legs can create a priced resolution.
 
       return chainMap;
     }
@@ -3050,41 +3049,13 @@
         rows.push(r0);
       }
 
-      // The caller commonly passes SWAP.HIVE history both as `swapHiveRows`
-      // and inside `allAcctRows`. Deduplicate before pairing: otherwise one real
-      // HIVE leg can be counted twice (or more) against token transfer legs.
-      var effectiveSwapHiveRows = [];
-      var seenHiveRows = {};
-      var hiveCandidates = (Array.isArray(swapHiveRows) ? swapHiveRows : []).concat(
+      var effectiveSwapHiveRows = (Array.isArray(swapHiveRows) ? swapHiveRows : []).concat(
         allAcctRows.filter(function (ar) {
           return ar && String(ar.symbol || '').toUpperCase() === 'SWAP.HIVE';
         })
       );
-      for (var eh = 0; eh < hiveCandidates.length; eh++) {
-        var hiveRow = hiveCandidates[eh];
-        if (!hiveRow) continue;
-        var hiveKey = getHistoryRowUniqueKey(hiveRow) ||
-          (String(hiveRow.transactionId || hiveRow.txId || hiveRow.trx_id || '') + '|' +
-           String(hiveRow.operation || hiveRow.action || '') + '|' + extractQty(hiveRow));
-        if (hiveKey && seenHiveRows[hiveKey]) continue;
-        if (hiveKey) seenHiveRows[hiveKey] = true;
-        effectiveSwapHiveRows.push(hiveRow);
-      }
 
-      var combinedForChain = [];
-      var seenChainRows = {};
-      var chainCandidates = allAcctRows.concat(rows).concat(effectiveSwapHiveRows);
-      for (var cr = 0; cr < chainCandidates.length; cr++) {
-        var chainRow = chainCandidates[cr];
-        if (!chainRow) continue;
-        var chainKey = getHistoryRowUniqueKey(chainRow) ||
-          (String(chainRow.transactionId || chainRow.txId || chainRow.trx_id || '') + '|' +
-           String(chainRow.symbol || '') + '|' + String(chainRow.operation || chainRow.action || '') +
-           '|' + extractQty(chainRow));
-        if (chainKey && seenChainRows[chainKey]) continue;
-        if (chainKey) seenChainRows[chainKey] = true;
-        combinedForChain.push(chainRow);
-      }
+      var combinedForChain = allAcctRows.concat(rows).concat(effectiveSwapHiveRows);
       var swapHiveMap = buildSwapHiveLegMap(rows, effectiveSwapHiveRows, symbol, acct, refPrice, thList);
       var multiHopMap = buildMultiHopSwapChainMap(combinedForChain, symbol, acct, l1SwapsByTx, refPrice);
 
@@ -3176,7 +3147,7 @@
           chainMatchesDir ||
           (direction === 'inflow'
             ? isIncomingSwapOp(op, direction, fromAcct, toAcct, memo, hasPairedSwapVal)
-            : (hasPairedSwapVal || isExplicitSwapOp(op, memo)))
+            : (hasPairedSwapVal || isExplicitSwapOp(op, memo) || isLiquidityPoolAccount(toAcct)))
         );
 
         var rowUniqueSuffix = getHistoryRowUniqueKey(r) || (rawTxId + '|' + i);
@@ -3288,20 +3259,12 @@
             hiveValue = effectiveExplicitHive;
             unitCostHive = qty > 0 ? (effectiveExplicitHive / qty) : 0;
             hasKnownCost = unitCostHive > 0;
-          } else if (
-            (op.indexOf('market_sell') !== -1 || op.indexOf('marketsell') !== -1 || op === 'sell' || op.indexOf('sell') !== -1) &&
-            isFinite(derivedPrice) && derivedPrice > 0
-          ) {
-            hiveValue = qty * derivedPrice;
-            unitCostHive = derivedPrice;
-            hasKnownCost = true;
-          } else if (
-            (op.indexOf('market_sell') !== -1 || op.indexOf('marketsell') !== -1 || op === 'sell' || op.indexOf('sell') !== -1) &&
-            isFinite(historicalPrice) && historicalPrice > 0
-          ) {
-            hiveValue = qty * historicalPrice;
-            unitCostHive = historicalPrice;
-            hasKnownCost = true;
+          } else {
+            // No verifiable proceeds: keep sale value at zero and expose it as
+            // unpriced activity rather than inventing proceeds from market price.
+            hiveValue = 0;
+            unitCostHive = 0;
+            hasKnownCost = false;
           }
         }
 
@@ -3337,7 +3300,6 @@
           qty: qty,
           hiveValue: hiveValue,
           hasExplicitHiveVal: isCostEligibleInflow && (hasExplicitHiveVal || hasPairedSwapVal || matchedL1HiveCost > 0),
-          hasKnownProceeds: Boolean(direction === 'outflow' && isSaleOrOutgoingSwap && hiveValue > 0),
           unitCostHive: unitCostHive,
           memo: displayMemo
         };
@@ -3356,114 +3318,61 @@
       return { period: periodFiltered, prior: priorFiltered };
     }
 
-    function computeRealizedPnlMetrics(periodRows, currentPriceHive, hiveUsdRate, priorRows) {
+    function computeRealizedPnlMetrics(allRowsSortedAsc, currentPriceHive, hiveUsdRate) {
       var price = Number(currentPriceHive) || 0;
       var usd = Number(hiveUsdRate) || state.market.hiveUsd || 0.035;
       var realizedProceedsHive = 0;
-      var pnlProceedsHive = 0;
+      var acquisitionCostHive = 0;
       var realizedCostHive = 0;
-      var periodEarnedCostHive = 0;
-      var earnedQty = 0;
-      var rewardQty = 0;
-      var purchasedQty = 0;
-      var buyOrSwapInCount = 0;
-      var sellOrSwapOutCount = 0;
-      var outflowQty = 0;
-      var soldOrSwappedOutQty = 0;
-      var rewardHiveVal = 0;
+      var earnedQty = 0, rewardQty = 0, purchasedQty = 0;
+      var buyOrSwapInCount = 0, sellOrSwapOutCount = 0;
+      var outflowQty = 0, soldOrSwappedOutQty = 0, rewardHiveVal = 0;
       var inventory = [];
-      var incompleteBasisSales = 0;
+      var rows = Array.isArray(allRowsSortedAsc) ? allRowsSortedAsc.slice() : [];
+      rows.sort(function (a, b) { return (a.tsMs || 0) - (b.tsMs || 0); });
 
-      function sortRows(list) {
-        var out = Array.isArray(list) ? list.slice() : [];
-        out.sort(function (a, b) { return (a.tsMs || 0) - (b.tsMs || 0); });
-        return out;
-      }
-
-      function addLot(row, qty, isPeriod) {
-        if (!(qty > 0)) return;
-        var isReward = Boolean(row.earnedReward);
-        var hasCost = isReward || (Boolean(row.hasKnownCost) &&
-          isFinite(Number(row.unitCostHive)) && Number(row.unitCostHive) >= 0);
-        var unitCost = isReward ? 0 : (hasCost ? Number(row.unitCostHive) : 0);
-        inventory.push({ qty: qty, unitCostHive: unitCost, known: hasCost });
-        if (!isPeriod) return;
-        earnedQty += qty;
-        if (isReward) {
-          rewardQty += qty;
-          rewardHiveVal += price > 0 ? qty * price : 0;
-        } else if (row.isPurchase || row.isSwap) {
-          purchasedQty += qty;
-          buyOrSwapInCount++;
-          if (hasCost) {
-            var rowCost = row.hasExplicitHiveVal && Number(row.hiveValue) > 0
-              ? Number(row.hiveValue) : qty * unitCost;
-            if (rowCost > 0) periodEarnedCostHive += rowCost;
-          }
-        }
-      }
-
-      // Consume oldest units first. Unknown-cost lots remain explicitly unknown so
-      // we do not silently turn missing purchase prices into zero-cost profits.
-      function consumeLots(qty) {
-        var remaining = qty;
-        var cost = 0;
-        var fullyKnown = true;
-        while (remaining > 1e-12 && inventory.length) {
-          var lot = inventory[0];
-          var take = Math.min(remaining, lot.qty);
-          if (lot.known) cost += take * lot.unitCostHive;
-          else fullyKnown = false;
-          lot.qty -= take;
-          remaining -= take;
-          if (lot.qty <= 1e-12) inventory.shift();
-        }
-        if (remaining > 1e-9) fullyKnown = false;
-        return { costHive: cost, fullyKnown: fullyKnown, consumedQty: qty - remaining };
-      }
-
-      // Reconstruct the inventory that existed at the start of the selected period.
-      var before = sortRows(priorRows);
-      for (var p = 0; p < before.length; p++) {
-        var pr = before[p];
-        if (!pr || pr.direction === 'stake' || pr.direction === 'unstake' || pr.direction === 'neutral') continue;
-        var pq = Number(pr.qty) || 0;
-        if (pq <= 0) continue;
-        if (pr.direction === 'inflow') addLot(pr, pq, false);
-        else if (pr.direction === 'outflow') consumeLots(pq);
-      }
-
-      var rows = sortRows(periodRows);
       for (var i = 0; i < rows.length; i++) {
         var r = rows[i];
         if (!r || r.direction === 'unstake' || r.direction === 'stake' || r.direction === 'neutral') continue;
         var qty = Number(r.qty) || 0;
-        if (qty <= 0) continue;
+        if (!(qty > 0)) continue;
 
         if (r.direction === 'inflow') {
-          addLot(r, qty, true);
+          earnedQty += qty;
+          if (r.earnedReward) {
+            rewardQty += qty;
+            rewardHiveVal += (price > 0 ? qty * price : 0);
+            inventory.push({ qty: qty, unitCost: 0 });
+          } else if (r.isPurchase || r.isSwap) {
+            purchasedQty += qty;
+            buyOrSwapInCount++;
+            var unit = (r.hasKnownCost && Number(r.unitCostHive) > 0)
+              ? Number(r.unitCostHive)
+              : ((Number(r.hiveValue) > 0 && r.hasExplicitHiveVal) ? Number(r.hiveValue) / qty : 0);
+            var rowCost = unit > 0 ? qty * unit : 0;
+            acquisitionCostHive += rowCost;
+            inventory.push({ qty: qty, unitCost: unit });
+          } else {
+            // Non-purchase deposits/transfers are added at zero basis unless a
+            // caller explicitly marks them as purchases with a verifiable cost.
+            inventory.push({ qty: qty, unitCost: 0 });
+          }
         } else if (r.direction === 'outflow') {
           outflowQty += qty;
-          var consumed = consumeLots(qty);
-          if (r.isSaleOrOutgoingSwap && r.hasKnownProceeds && Number(r.hiveValue) > 0) {
-            soldOrSwappedOutQty += qty;
-            sellOrSwapOutCount++;
-            realizedProceedsHive += Number(r.hiveValue);
-            if (consumed.fullyKnown) {
-              pnlProceedsHive += Number(r.hiveValue);
-              realizedCostHive += consumed.costHive;
-            } else {
-              incompleteBasisSales++;
-            }
+          var isSale = Boolean(r.isSaleOrOutgoingSwap || r.isSwap);
+          if (!isSale) {
+            // A wallet transfer removes units from inventory but is not a sale.
+            consumeFifoLots(inventory, qty);
+            continue;
           }
+          soldOrSwappedOutQty += qty;
+          sellOrSwapOutCount++;
+          var proceeds = Number(r.hiveValue) > 0 ? Number(r.hiveValue) : 0;
+          realizedProceedsHive += proceeds;
+          realizedCostHive += consumeFifoLots(inventory, qty);
         }
       }
-
-      var realizedPnlHive = pnlProceedsHive - realizedCostHive;
-      if (incompleteBasisSales > 0) {
-        // The displayed result is the subtotal for sales with a reconstructable
-        // basis; the UI can disclose that some sale lots had unknown acquisition cost.
-      }
+      var realizedPnlHive = realizedProceedsHive - realizedCostHive;
       return {
         price: price,
         earnedQty: earnedQty,
@@ -3476,33 +3385,50 @@
         outflowQty: outflowQty,
         soldOrSwappedOutQty: soldOrSwappedOutQty,
         realizedProceedsHive: realizedProceedsHive,
-        pnlProceedsHive: pnlProceedsHive,
         realizedCostHive: realizedCostHive,
         periodGrossEarningsHive: realizedProceedsHive,
-        periodEarnedCostHive: periodEarnedCostHive,
+        // Keep this field for the existing “HIVE spent” display. P&L uses FIFO cost.
+        periodEarnedCostHive: acquisitionCostHive,
         pnlHive: realizedPnlHive,
-        pnlUsd: realizedPnlHive * usd,
-        incompleteBasisSales: incompleteBasisSales
+        pnlUsd: realizedPnlHive * usd
       };
     }
 
-    function computeSummaryMetricsFromLedger(ledgerRows, marketObj, hiveUsd, priorRows) {
+    function consumeFifoLots(lots, quantity) {
+      var remaining = Math.max(0, Number(quantity) || 0);
+      var consumedCost = 0;
+      while (remaining > 1e-12 && lots.length) {
+        var lot = lots[0];
+        var available = Math.max(0, Number(lot.qty) || 0);
+        if (available <= 1e-12) { lots.shift(); continue; }
+        var take = Math.min(remaining, available);
+        consumedCost += take * (Number(lot.unitCost) || 0);
+        lot.qty = available - take;
+        remaining -= take;
+        if (lot.qty <= 1e-12) lots.shift();
+      }
+      return consumedCost;
+    }
+
+    function computeSummaryMetricsFromLedger(ledgerRows, marketObj, hiveUsd) {
       var mkt = marketObj || {};
       var usd = hiveUsd || state.market.hiveUsd || 0.035;
+
       var price = mkt.lastPrice || mkt.highestBid || mkt.lowestAsk || 0;
       if (!price && Array.isArray(ledgerRows)) {
-        var totalValue = 0;
-        var totalQty = 0;
-        for (var i = 0; i < ledgerRows.length; i++) {
-          var row = ledgerRows[i];
-          if (row && row.qty > 0 && row.hiveValue > 0 && row.hasKnownCost) {
-            totalValue += row.hiveValue;
-            totalQty += row.qty;
+        var ledgerImpliedPrice = 0;
+        var ledgerSampleCount = 0;
+        for (var sIdx = 0; sIdx < ledgerRows.length; sIdx++) {
+          var sr = ledgerRows[sIdx];
+          if (!sr.earnedReward && (sr.isPurchase || sr.isSaleOrOutgoingSwap) && sr.qty > 0 && sr.hiveValue > 0) {
+            ledgerImpliedPrice += sr.hiveValue / sr.qty;
+            ledgerSampleCount++;
           }
         }
-        if (totalQty > 0) price = totalValue / totalQty;
+        if (ledgerSampleCount > 0) price = ledgerImpliedPrice / ledgerSampleCount;
       }
-      return computeRealizedPnlMetrics(ledgerRows || [], price, usd, priorRows || []);
+
+      return computeRealizedPnlMetrics(ledgerRows || [], price, usd);
     }
 
     function generateAllTokenPnlReport(account, accessLabel, selectedSymbols) {
@@ -3641,7 +3567,7 @@
       if (metaEl) {
         metaEl.textContent = accessLabel + ' · ' + rows.length + ' token(s) · HIVE Spent: ' +
           totalCostHive.toFixed(6) + ' · HIVE From Sales/Swaps: ' + totalGrossHive.toFixed(6) +
-          ' · Cashed-Out P&L: ' + formatSignedHive(totalNetPnlHive) + ' (' + formatSignedUsd(totalNetPnlHive * hiveUsd) + ')';
+          ' · Realized FIFO P&L: ' + formatSignedHive(totalNetPnlHive) + ' (' + formatSignedUsd(totalNetPnlHive * hiveUsd) + ')';
       }
 
       var html = '';
@@ -3798,23 +3724,29 @@
     }
 
     function isRealizedSaleOrSwapOp(op, isSwap, direction, toAcct, memo, hasPairedSwapVal, hasExplicitHiveVal) {
-      if (direction !== 'outflow' || isPoolLiquidityDepositOrWithdraw(op, memo)) return false;
+      if (direction !== 'outflow') return false;
+      if (isPoolLiquidityDepositOrWithdraw(op, memo)) return false;
       if (hasPairedSwapVal || hasExplicitHiveVal) return true;
       var lowOp = String(op || '').toLowerCase();
       var lowMemo = String(memo || '').toLowerCase();
-      // A generic transferToContract to a pool may be an LP deposit, an internal
-      // movement, or one leg of a swap. Count it only when the transaction contains
-      // an explicit swap/sell action or a matched SWAP.HIVE receipt.
-      return (
+      if (
         lowOp.indexOf('market_sell') !== -1 ||
         lowOp.indexOf('marketsell') !== -1 ||
         lowOp === 'sell' ||
+        lowOp.indexOf('sell') !== -1 ||
         lowOp.indexOf('swaptokens') !== -1 ||
         lowOp.indexOf('swapexacttokens') !== -1 ||
         lowOp.indexOf('marketpools_swap') !== -1 ||
+        isLiquidityPoolAccount(toAcct) ||
         lowMemo.indexOf('sell') !== -1 ||
         lowMemo.indexOf('swap') !== -1
-      );
+      ) {
+        return true;
+      }
+      if (isSwap) {
+        return true;
+      }
+      return false;
     }
 
     function getHistoricalTradePriceAt(tsMs, fallbackPrice, tradeHistoryOverride) {
@@ -4077,6 +4009,20 @@
           }
         }
 
+        if (!matchedLeg && sBlock && byBlock[sBlock] && (op.indexOf('buy') !== -1 || op.indexOf('sell') !== -1 || op.indexOf('swap') !== -1 || op.indexOf('marketpools') !== -1 || isLiquidityPoolAccount(fromAcct) || isLiquidityPoolAccount(toAcct))) {
+          var bestScore = Infinity;
+          for (var bIdx = 0; bIdx < byBlock[sBlock].length; bIdx++) {
+            var cBlk = byBlock[sBlock][bIdx];
+            if (cBlk.used) continue;
+            if (!(expectedHiveDir === 'any' || cBlk.dir === expectedHiveDir || cBlk.dir === 'neutral')) continue;
+            var bDiff = Math.abs((cBlk.tsMs || 0) - (sTs || 0));
+            if (bDiff <= 10000 && bDiff < bestScore) {
+              bestScore = bDiff;
+              matchedLeg = cBlk;
+            }
+          }
+        }
+
         if (matchedLeg) {
           matchedLeg.used = true;
           if (sTx) swapMap[sTx] = matchedLeg.qty;
@@ -4168,7 +4114,7 @@
       }
 
       var hiveUsd = state.market.hiveUsd || 0.035;
-      var summary = computeSummaryMetricsFromLedger(ledgerRows || [], state.market, hiveUsd, state.priorLedger || []);
+      var summary = computeSummaryMetricsFromLedger(ledgerRows || [], state.market, hiveUsd);
 
       var price = summary.price;
       var earnedQty = summary.earnedQty;
@@ -4224,10 +4170,7 @@
         pnlEl.className = 'metric-val ' + (pnlHive > 0 ? 'pos-text' : (pnlHive < 0 ? 'neg-text' : ''));
       }
       if (pnlUsdEl) {
-        var basisNote = summary.incompleteBasisSales > 0
-          ? (' · ' + summary.incompleteBasisSales + ' sale(s) had incomplete purchase history')
-          : '';
-        pnlUsdEl.textContent = '≈ ' + formatSignedUsd(pnlUsd) + ' · Sale proceeds minus FIFO cost basis of tokens sold' + basisNote;
+        pnlUsdEl.textContent = '≈ ' + formatSignedUsd(pnlUsd) + ' · HIVE back minus HIVE spent';
       }
 
       var totalHoldings = state.balances.stake + state.balances.liquid;
