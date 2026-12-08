@@ -2289,6 +2289,9 @@
       return (
         n === 'marketpools' ||
         n === 'contract_marketpools' ||
+        n === 'hive-swap' ||
+        n === 'hive-swap-fees' ||
+        n.indexOf('hive-swap') !== -1 ||
         n.indexOf('marketpools') !== -1 ||
         n.indexOf('diesel') !== -1 ||
         n.indexOf('beeswap') !== -1 ||
@@ -3245,7 +3248,6 @@
           if (l1Info.firstInSym === sym) {
             if (targetOutQty <= 0) targetOutQty = l1Info.firstInAmt;
             if (l1Info.finalOutSym === 'SWAP.HIVE') {
-              // Only fall back to minAmountOut when actual L2 SWAP.HIVE leg is missing
               if (hiveInQty <= 0 && l1Info.finalMinOut > 0) {
                 hiveInQty = l1Info.finalMinOut;
               }
@@ -3265,7 +3267,6 @@
           }
         }
 
-        // Only estimate from net bridge token delta at historical trade price when no actual SWAP.HIVE leg occurred
         if (hiveInQty <= 0 && targetOutQty > 0) {
           var inSyms = Object.keys(otherInBySym);
           for (var oi = 0; oi < inSyms.length; oi++) {
@@ -3727,7 +3728,6 @@
       return { period: periodFiltered, prior: priorFiltered };
     }
 
-    // True cashed-out P&L + FIFO realized trading P&L across full prior + period lot queue
     function computeRealizedPnlMetrics(allRowsSortedAsc, currentPriceHive, hiveUsdRate, priorRowsSortedAsc) {
       var price = Number(currentPriceHive) || 0;
       var usd = Number(hiveUsdRate) || state.market.hiveUsd || 0.035;
@@ -3747,7 +3747,6 @@
       var soldOrSwappedOutQty = 0;
       var rewardHiveVal = 0;
 
-      // Seed FIFO cost lots from prior history (before selected start date) so sales inside a date range carry accurate cost basis
       var fifoLots = [];
       var priorList = Array.isArray(priorRowsSortedAsc) ? priorRowsSortedAsc.slice() : [];
       priorList.sort(function (a, b) { return (a.tsMs || 0) - (b.tsMs || 0); });
@@ -4396,11 +4395,7 @@
               shouldStop = true;
               break;
             }
-            // Only stop early on already-known pages once we have at least two full pages cached and two consecutive pages yield 0 new rows
-            if (cachedList.length >= (HISTORY_PAGE_SIZE * 2) && pageNew === 0 && item.idx > 1 && waveNewCount === 0) {
-              shouldStop = true;
-              break;
-            }
+            // Keep scanning full pages until end-of-history (< HISTORY_PAGE_SIZE or empty) so shifting offsets never skip older rows
           }
 
           if (waveNewCount > 0) {
@@ -4497,7 +4492,6 @@
       return 'neutral';
     }
 
-    // Match SWAP.HIVE legs strictly by txHash first, and by same block + within 2s timestamp window when txHash is absent
     function buildSwapHiveLegMap(symbolRows, swapHiveRows, symbol, account, refPrice, tradeHistoryOverride) {
       var swapMap = {};
       if (!Array.isArray(symbolRows) || !Array.isArray(swapHiveRows) || symbol === 'SWAP.HIVE') return swapMap;
@@ -4590,7 +4584,15 @@
           }
         }
 
-        if (!matchedLeg && sBlock && byBlock[sBlock] && (op.indexOf('buy') !== -1 || op.indexOf('sell') !== -1 || op.indexOf('swap') !== -1 || op.indexOf('marketpools') !== -1 || isLiquidityPoolAccount(fromAcct) || isLiquidityPoolAccount(toAcct))) {
+        var isSwapContext = (
+          op.indexOf('buy') !== -1 ||
+          op.indexOf('sell') !== -1 ||
+          op.indexOf('swap') !== -1 ||
+          op.indexOf('marketpools') !== -1 ||
+          isLiquidityPoolAccount(fromAcct) ||
+          isLiquidityPoolAccount(toAcct)
+        );
+        if (!matchedLeg && sBlock && byBlock[sBlock] && isSwapContext) {
           var bestScore = Infinity;
           for (var bIdx = 0; bIdx < byBlock[sBlock].length; bIdx++) {
             var cBlk = byBlock[sBlock][bIdx];
@@ -4600,6 +4602,19 @@
             if (bDiff <= 2000 && bDiff < bestScore) {
               bestScore = bDiff;
               matchedLeg = cBlk;
+            }
+          }
+        }
+        if (!matchedLeg && isSwapContext && sTs > 0) {
+          var bestTimeScore = Infinity;
+          for (var hIdx = 0; hIdx < hiveLegs.length; hIdx++) {
+            var cLeg = hiveLegs[hIdx];
+            if (cLeg.used || !cLeg.tsMs) continue;
+            if (!(expectedHiveDir === 'any' || cLeg.dir === expectedHiveDir || cLeg.dir === 'neutral')) continue;
+            var timeDiff = Math.abs(cLeg.tsMs - sTs);
+            if (timeDiff <= 120000 && timeDiff < bestTimeScore) {
+              bestTimeScore = timeDiff;
+              matchedLeg = cLeg;
             }
           }
         }
