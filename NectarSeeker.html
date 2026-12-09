@@ -4630,6 +4630,16 @@
         return prefix + '<img alt="Hive Image" src="' + escapeHtml(url) + '">';
       });
 
+      function applyBoldItalicMarkdown(str) {
+        return String(str || '')
+          .replace(/\*\*([^*\n]+?)\*\*/g, '<strong>$1</strong>')
+          .replace(/__([^_\n]+?)__/g, '<strong>$1</strong>')
+          .replace(/~~([^~\n]+?)~~/g, '<del>$1</del>')
+          .replace(/\*((?:&quot;|"|“)[\s\S]*?(?:&quot;|"|”))\*/g, '<strong>$1</strong>')
+          .replace(/(^|[^*])\*([^*\n]+?)\*(?!\*)/g, '$1<em>$2</em>')
+          .replace(/(^|[^_])_([^_\n]+?)_(?!_)/g, '$1<em>$2</em>');
+      }
+
       function inlineMarkdown(value) {
         var stash = [];
         function hold(markup) {
@@ -4658,16 +4668,16 @@
           if (ytEmbed) {
             return hold('<iframe src="' + escapeHtml(ytEmbed) + '" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowfullscreen></iframe>');
           }
-          return hold('<a href="' + escapeHtml(cleanUrl) + '">' + escapeHtml(label) + '</a>');
+          return hold('<a href="' + escapeHtml(cleanUrl) + '">' + applyBoldItalicMarkdown(label) + '</a>');
         });
 
-        text = text.replace(/\*\*([\s\S]+?)\*\*/g, function (m, inner) {
+        text = text.replace(/\*\*([^*\n]+?)\*\*/g, function (m, inner) {
           return hold('<strong>' + inner + '</strong>');
         })
-          .replace(/__([\s\S]+?)__/g, function (m, inner) {
+          .replace(/__([^_\n]+?)__/g, function (m, inner) {
             return hold('<strong>' + inner + '</strong>');
           })
-          .replace(/~~([^~]+)~~/g, '<del>$1</del>')
+          .replace(/~~([^~\n]+?)~~/g, '<del>$1</del>')
           .replace(/\*((?:&quot;|"|“)[\s\S]*?(?:&quot;|"|”))\*/g, '<strong>$1</strong>')
           .replace(/(^|[^*])\*([^*\n]+?)\*(?!\*)/g, function (m, prefix, inner) {
             return prefix + hold('<em>' + inner + '</em>');
@@ -4695,6 +4705,13 @@
         });
         text = text.replace(/\u0001(\d+)\u0002/g, function (m, index) { return stash[Number(index)] || ''; });
         return text;
+      }
+
+      function renderMarkdownInHtmlBlock(htmlStr) {
+        return String(htmlStr || '').replace(/(>|^)([^<]+)(?=<|$)/g, function (m, prefix, textPart) {
+          if (!textPart || !textPart.trim()) return m;
+          return prefix + inlineMarkdown(textPart);
+        });
       }
 
       function renderMarkdownBlocks(source) {
@@ -4782,7 +4799,7 @@
             flushParagraph(); closeList();
             var htmlBlock = [line];
             while (i + 1 < lines.length && lines[i + 1].trim() && (isHtmlStart(lines[i + 1]) || /^\s*</.test(lines[i + 1]))) htmlBlock.push(lines[++i]);
-            out.push(htmlBlock.join('\n'));
+            out.push(renderMarkdownInHtmlBlock(htmlBlock.join('\n')));
             continue;
           }
           var heading = trimmed.match(/^(#{1,6})\s+(.+)$/);
@@ -4827,258 +4844,154 @@
         String(style || '').split(';').forEach(function (decl) {
           var pair = decl.split(':'); if (pair.length < 2) return;
           var prop = pair.shift().trim().toLowerCase(); var val = pair.join(':').trim();
-          if (/^(color|background-color|text-align|font-size|font-weight|font-style|text-decoration|width|max-width|height|max-height|margin|padding|border|border-radius|display|vertical-align)$/.test(prop) && !/url\s*\(|expression|javascript:/i.test(val)) safe.push(prop + ':' + val);
+          if (/^(color|background-color|text-align|font-size|font-weight|font-style|text-decoration|width|max-width|height|max-height)$/.test(prop) && !/url\s*\(|expression|javascript:|@import|behavior/i.test(val)) safe.push(prop + ': ' + val);
         });
-        return safe.join(';');
+        return safe.join('; ');
       }
       function sanitizeNode(node) {
-        var children = Array.prototype.slice.call(node.childNodes || []);
-        children.forEach(function (child) {
-          if (child.nodeType === 8) { child.parentNode.removeChild(child); return; }
+        Array.prototype.slice.call(node.childNodes).forEach(function (child) {
+          if (child.nodeType === 8) { node.removeChild(child); return; }
           if (child.nodeType !== 1) return;
           var tag = child.tagName.toUpperCase();
-          if (blocked.indexOf(tag) !== -1) { child.parentNode.removeChild(child); return; }
-          if (allowed.indexOf(tag) === -1) {
-            sanitizeNode(child);
-            while (child.firstChild) child.parentNode.insertBefore(child.firstChild, child);
-            child.parentNode.removeChild(child);
+          if (blocked.indexOf(tag) !== -1) { node.removeChild(child); return; }
+          if (allowed.indexOf(tag) === -1) { sanitizeNode(child); while (child.firstChild) node.insertBefore(child.firstChild, child); node.removeChild(child); return; }
+          if (tag === 'IFRAME') {
+            var frameSrc = safeUrl(child.getAttribute('src'));
+            var host = '';
+            try { host = frameSrc ? new URL(frameSrc, location.href).hostname.toLowerCase() : ''; } catch (e) { host = ''; }
+            var allowedHost = safeFrameHosts.some(function (allowed) { return host === allowed || host.endsWith('.' + allowed); });
+            if (!allowedHost) { node.removeChild(child); return; }
+            Array.prototype.slice.call(child.attributes).forEach(function (attr) { child.removeAttribute(attr.name); });
+            child.setAttribute('src', frameSrc);
+            child.setAttribute('loading', 'lazy');
+            child.setAttribute('allowfullscreen', '');
             return;
           }
-          Array.prototype.slice.call(child.attributes || []).forEach(function (attr) {
-            var name = attr.name.toLowerCase(); var val = attr.value;
-            if (name.indexOf('on') === 0 || name === 'srcdoc' || name === 'style') {
-              if (name === 'style') { var cleaned = cleanStyle(val); if (cleaned) child.setAttribute('style', cleaned); else child.removeAttribute('style'); }
-              else child.removeAttribute(attr.name);
-              return;
+          if (tag === 'IMG') {
+            var rawImgSrc = child.getAttribute('src') || child.getAttribute('data-src') || child.getAttribute('data-original') || child.getAttribute('data-lazy-src') || child.getAttribute('data-original-src') || child.getAttribute('data-url') || child.getAttribute('data-image') || '';
+            if (!rawImgSrc) {
+              var srcset = child.getAttribute('srcset') || child.getAttribute('data-srcset') || '';
+              if (srcset) rawImgSrc = srcset.split(',')[0].trim().split(/\s+/)[0] || '';
             }
-            if (name === 'href' || name === 'src') {
-              var sUrl = safeUrl(val);
-              if (sUrl) child.setAttribute(name, sUrl);
-              else if (tag === 'A') child.removeAttribute('href');
-              else if (child.parentNode) child.parentNode.removeChild(child);
-            } else if (!/^(alt|title|class|colspan|rowspan|align|width|height|controls|type|allowfullscreen|frameborder|loading|decoding)$/.test(name)) {
+            var resolvedImg = resolveHiveImageSrc(rawImgSrc, metadataImages) || safeUrl(rawImgSrc);
+            if (resolvedImg) {
+              child.setAttribute('src', resolvedImg);
+            }
+          }
+          Array.prototype.slice.call(child.attributes).forEach(function (attr) {
+            var name = attr.name.toLowerCase(); var val = attr.value;
+            if (name.indexOf('on') === 0 || name === 'srcdoc') { child.removeAttribute(attr.name); return; }
+            if (name === 'href' || name === 'src' || name === 'poster') {
+              var cleaned = safeUrl(val); if (cleaned) child.setAttribute(attr.name, cleaned); else child.removeAttribute(attr.name);
+            } else if (name === 'style') {
+              var css = cleanStyle(val); if (css) child.setAttribute('style', css); else child.removeAttribute('style');
+            } else if (name === 'class') {
+              if (tag === 'A' && val === 'hive-user-pill') {
+                child.setAttribute('class', 'hive-user-pill');
+              } else if (val === 'text-center') {
+                child.setAttribute('style', ((child.getAttribute('style') || '') + '; text-align: center').replace(/^; /, ''));
+                child.removeAttribute('class');
+              } else {
+                child.removeAttribute('class');
+              }
+            } else if (!/^(alt|title|align|colspan|rowspan|width|height|controls|autoplay|loop|muted|playsinline|preload)$/.test(name)) {
               child.removeAttribute(attr.name);
             }
           });
-          if (tag === 'A') {
-            var href = child.getAttribute('href') || '';
-            if (!href) {
-              sanitizeNode(child);
-              while (child.firstChild) child.parentNode.insertBefore(child.firstChild, child);
-              child.parentNode.removeChild(child);
-              return;
-            }
-            var yt = buildYouTubeEmbedUrl(href);
-            var ts = buildThreeSpeakEmbedUrl(href);
-            if ((yt || ts) && child.childNodes.length === 1 && child.firstChild.nodeType === 3 && child.firstChild.textContent.trim().indexOf('http') === 0) {
-              var frame = parsed.createElement('iframe');
-              frame.setAttribute('src', ts || yt);
-              frame.setAttribute('allow', 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share');
-              frame.setAttribute('allowfullscreen', '');
-              child.parentNode.replaceChild(frame, child);
-              return;
-            }
-            child.setAttribute('target', '_blank');
-            child.setAttribute('rel', 'noopener noreferrer');
-          }
-          if (tag === 'IFRAME') {
-            var src = child.getAttribute('src') || '';
-            var allowedHost = false;
-            try {
-              var parsedSrc = new URL(src, location.href);
-              var h = parsedSrc.hostname.toLowerCase();
-              allowedHost = safeFrameHosts.some(function (domain) { return h === domain || h.endsWith('.' + domain); });
-            } catch (e) { allowedHost = false; }
-            if (!allowedHost) { child.parentNode.removeChild(child); return; }
-          }
+          if (tag === 'A' && child.getAttribute('href')) { child.setAttribute('target', '_blank'); child.setAttribute('rel', 'noopener noreferrer'); }
           if (tag === 'IMG') {
+            if (!child.getAttribute('src')) {
+              node.removeChild(child);
+              return;
+            }
             child.setAttribute('loading', 'lazy');
-            child.setAttribute('decoding', 'async');
-            child.setAttribute('referrerpolicy', 'no-referrer');
-            if (!child.getAttribute('alt')) child.setAttribute('alt', 'Hive Image');
           }
+          if (tag === 'VIDEO' && !child.hasAttribute('controls')) child.setAttribute('controls', '');
           sanitizeNode(child);
         });
       }
       sanitizeNode(parsed.body);
-      return parsed.body.innerHTML;
+      var outHtml = parsed.body.innerHTML.trim();
+      return outHtml || '<em>No content available.</em>';
     }
 
-    function formatPreviewSnippet(rawBody, maxLen) {
-      var limit = maxLen || 220;
-      var text = String(rawBody || '')
-        .replace(/<!--[\s\S]*?-->/g, ' ')
-        .replace(/<[^>]+>/g, ' ')
-        .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
-        .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-        .replace(/https?:\/\/[^\s<>"')\]]+/gi, ' ')
-        .replace(/[*_`~#>]+/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-      if (text.length <= limit) return text;
-      return text.slice(0, limit).trim() + '...';
-    }
+    function openPostReader(index) {
+      var item = appState.results[index];
+      if (!item || !item.post) return;
+      appState.currentReaderIndex = index;
+      cancelReplyTarget();
 
-    function formatAge(createdStr) {
-      if (!createdStr) return '';
-      var ts = Date.parse(String(createdStr).replace(/Z$/, '') + 'Z');
-      if (isNaN(ts)) return '';
-      var mins = Math.floor((Date.now() - ts) / 60000);
-      if (mins < 1) return 'just now';
-      if (mins < 60) return mins + 'm ago';
-      var hrs = Math.floor(mins / 60);
-      if (hrs < 24) return hrs + 'h ago';
-      var days = Math.floor(hrs / 24);
-      if (days < 30) return days + 'd ago';
-      var months = Math.floor(days / 30);
-      return months + 'mo ago';
-    }
+      var post = item.post;
+      var titleEl = document.getElementById('readerTitle');
+      var metaEl = document.getElementById('readerMeta');
+      var contentEl = document.getElementById('readerContent');
+      var modalEl = document.getElementById('postReaderModal');
 
-    function detectFrontend(post) {
-      if (post && post.isThreeSpeakVideo) return '3Speak';
-      try {
-        var meta = typeof post.json_metadata === 'string' ? JSON.parse(post.json_metadata) : post.json_metadata;
-        if (meta && meta.app) {
-          var appStr = String(meta.app);
-          var slashIdx = appStr.indexOf('/');
-          var appName = slashIdx > 0 ? appStr.slice(0, slashIdx) : appStr;
-          return appName.charAt(0).toUpperCase() + appName.slice(1);
-        }
-      } catch (e) {}
-      if (post && post.category) {
-        return String(post.category);
+      titleEl.textContent = post.title || '(Untitled Post)';
+      var age = formatAge(post.created);
+      var dapp = detectFrontend(post);
+      var connectedUser = getConnectedUser();
+      var voteBadge = connectedUser ? renderVoteStatusBadge(post, connectedUser) : '';
+
+      metaEl.innerHTML = '<div>by <strong style="cursor:pointer; color:var(--accent-cyan);" onclick="openUserProfile(\'' + escapeHtml(post.author) + '\')">@' + escapeHtml(post.author) + '</strong>' + (age ? ' &middot; ' + escapeHtml(age) : '') + ' &middot; <span class="dapp-tag">' + escapeHtml(dapp) + '</span>' + (voteBadge ? ' ' + voteBadge : '') + '</div>';
+
+      contentEl.innerHTML = renderHiveBodyHtml(post.body, post);
+
+      if (modalEl) {
+        modalEl.style.display = 'block';
+        modalEl.scrollTop = 0;
       }
-      return 'Hive';
+
+      loadPostComments(post.author, post.permlink);
     }
 
-    function getOriginalPostUrl(post) {
-      var author = post && post.author ? encodeURIComponent(post.author) : '';
-      var permlink = post && post.permlink ? encodeURIComponent(post.permlink) : '';
-      if (post && post.isThreeSpeakVideo) {
-        return '[https://3speak.tv/watch?v=](https://3speak.tv/watch?v=)' + author + '/' + permlink;
-      }
-      var cat = post && post.category ? encodeURIComponent(post.category) : 'hive';
-      return '[https://peakd.com/](https://peakd.com/)' + cat + '/@' + author + '/' + permlink;
+    function closePostReader() {
+      var modalEl = document.getElementById('postReaderModal');
+      if (modalEl) modalEl.style.display = 'none';
+      appState.currentReaderIndex = null;
+      cancelReplyTarget();
     }
 
-    function setMode(mode) {
-      appState.mode = mode;
-      var btns = document.querySelectorAll('#modeGroup .seg-btn');
-      for (var i = 0; i < btns.length; i++) {
-        btns[i].classList.toggle('active', btns[i].getAttribute('data-mode') === mode);
-      }
-      var input = document.getElementById('queryInput');
-      var runBtn = document.getElementById('runBtn');
-      var searchOpts = document.getElementById('searchOptionsRow');
-      if (mode === 'feed') {
-        if (input) input.placeholder = 'Enter your Hive username for personal feed';
-        if (runBtn) runBtn.textContent = 'Discover';
-        if (searchOpts) searchOpts.style.display = 'none';
-        setStatus('Feed mode: Enter a Hive username and click Discover (or press Enter) to load recommendations.', false);
-      } else if (mode === 'user') {
-        if (input) input.placeholder = 'Enter Hive username (e.g. blocktrades, acidyo)';
-        if (runBtn) runBtn.textContent = 'Search User';
-        if (searchOpts) searchOpts.style.display = 'none';
-        setStatus('Username mode: Shows posts a Hive user upvoted, reblogged, or commented on.', false);
-      } else if (mode === 'newusers') {
-        if (input) input.placeholder = 'Optional filter keyword (e.g. photography, art, cooking)';
-        if (runBtn) runBtn.textContent = 'Find New Users';
-        if (searchOpts) searchOpts.style.display = 'none';
-        setStatus('New Users mode: Discovers recent posts by accounts that joined Hive within the last 12 months.', false);
-      } else {
-        if (input) input.placeholder = 'Enter search term (e.g. photography, silver, travel)';
-        if (runBtn) runBtn.textContent = 'Search Term';
-        if (searchOpts) searchOpts.style.display = 'flex';
-        updateSearchVotingHistoryUI();
-        setStatus('Search Term mode: Searches Hive posts and 3Speak videos by relevance and boosts with your reblogs, comments & optional voting history.', false);
+    function scrollToCommentBox() {
+      var box = document.getElementById('commentBodyInput');
+      if (box) {
+        box.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        box.focus();
       }
     }
 
-    function setSort(sort) {
-      appState.sort = sort;
-      var btns = document.querySelectorAll('#sortGroup .seg-btn');
-      for (var i = 0; i < btns.length; i++) {
-        btns[i].classList.toggle('active', btns[i].getAttribute('data-sort') === sort);
-      }
-      if (appState.mode === 'search' && (document.getElementById('queryInput').value || '').trim()) {
-        startApp();
-        return;
-      }
-      if (appState.results.length > 0) {
-        rerankAndRender();
+    function setReplyTarget(author, permlink) {
+      var cleanAuthor = stripLeadingAt(author);
+      if (!cleanAuthor || !permlink) return;
+      appState.activeReplyTarget = { author: cleanAuthor, permlink: permlink };
+      var headerEl = document.getElementById('commentBoxHeader');
+      var indicatorEl = document.getElementById('replyTargetIndicator');
+      var targetAuthorEl = document.getElementById('replyTargetAuthor');
+      var submitBtn = document.getElementById('submitCommentBtn');
+      var box = document.getElementById('commentBodyInput');
+
+      if (headerEl) headerEl.textContent = 'Reply to @' + cleanAuthor;
+      if (targetAuthorEl) targetAuthorEl.textContent = '@' + cleanAuthor;
+      if (indicatorEl) indicatorEl.style.display = 'flex';
+      if (submitBtn) submitBtn.textContent = 'Post Reply';
+      if (box) {
+        box.placeholder = 'Write your reply to @' + cleanAuthor + '...';
+        box.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        box.focus();
       }
     }
 
-    function openKeychainLoginModal() {
-      var modal = document.getElementById('keychainLoginModal');
-      var input = document.getElementById('keychainLoginUsernameInput');
-      var qInput = document.getElementById('queryInput');
-      var currentUser = getConnectedUser();
-      var suggested = currentUser || (qInput ? stripLeadingAt(qInput.value) : '');
-      if (input) {
-        input.value = suggested;
-      }
-      if (modal) {
-        modal.style.display = 'flex';
-      }
-      if (input) {
-        setTimeout(function () {
-          try { input.focus(); } catch (e) {}
-        }, 20);
-      }
-    }
+    function cancelReplyTarget() {
+      appState.activeReplyTarget = null;
+      var headerEl = document.getElementById('commentBoxHeader');
+      var indicatorEl = document.getElementById('replyTargetIndicator');
+      var submitBtn = document.getElementById('submitCommentBtn');
+      var box = document.getElementById('commentBodyInput');
 
-    function closeKeychainLoginModal() {
-      var modal = document.getElementById('keychainLoginModal');
-      if (modal) modal.style.display = 'none';
-    }
-
-    function confirmKeychainLoginModal() {
-      var input = document.getElementById('keychainLoginUsernameInput');
-      var username = input ? stripLeadingAt(input.value) : '';
-      if (!username) {
-        alert('Please enter a Hive username.');
-        return;
-      }
-      closeKeychainLoginModal();
-      completeKeychainLogin(username);
-    }
-
-    function loginKeychain() {
-      if (!window.hive_keychain) {
-        setStatus('Hive Keychain extension or app browser was not detected. You can still browse, search, and train your taste model.', true);
-        return;
-      }
-      openKeychainLoginModal();
-    }
-
-    function completeKeychainLogin(username) {
-      var qInput = document.getElementById('queryInput');
-      if (qInput && !qInput.value.trim()) {
-        qInput.value = username;
-      }
-
-      var memo = 'NectarSeeker login:' + Date.now();
-      window.hive_keychain.requestSignBuffer(
-        username,
-        memo,
-        'Posting',
-        function (res) {
-          if (res && res.success) {
-            appState.kcUser = username;
-            appState.userVotesCache = {};
-            try { localStorage.setItem(KC_USER_KEY, username); } catch (e) {}
-            updateKeychainUI();
-            setStatus('Connected to Hive Keychain as @' + username + '. Checking your vote status on posts...', false);
-            if (appState.results.length > 0) {
-              renderCards(appState.results.slice(0, appState.visibleCount));
-              syncVotesForRenderedPosts(appState.results.slice(0, appState.visibleCount));
-            }
-          } else {
-            setStatus('Hive Keychain signature request was cancelled or failed.', true);
-          }
-        }
-      );
+      if (headerEl) headerEl.textContent = 'Leave a Comment';
+      if (indicatorEl) indicatorEl.style.display = 'none';
+      if (submitBtn) submitBtn.textContent = 'Post Comment';
+      if (box) box.placeholder = 'Write your reply/comment here...';
     }
 
     function syncSliders(val) {
@@ -5092,146 +5005,103 @@
       if (l2) l2.textContent = val;
     }
 
-    function openPostReader(index) {
-      var item = appState.results[index];
-      if (!item || !item.post) return;
-      appState.currentReaderIndex = index;
-      cancelReplyTarget();
-      var post = item.post;
-
-      document.getElementById('readerTitle').textContent = post.title || '(Untitled)';
-      var age = formatAge(post.created);
-      var dapp = detectFrontend(post);
-      var connectedUser = getConnectedUser();
-      var voteBadge = connectedUser ? renderVoteStatusBadge(post, connectedUser) : '';
-
-      document.getElementById('readerMeta').innerHTML =
-        '<div>by <strong style="cursor:pointer; color:var(--accent-cyan);" onclick="openUserProfile(\'' + escapeHtml(post.author) + '\')">@' + escapeHtml(post.author) + '</strong>' +
-        (age ? ' &middot; ' + escapeHtml(age) : '') +
-        ' &middot; <span class="dapp-tag">' + escapeHtml(dapp) + '</span>' +
-        (voteBadge ? ' ' + voteBadge : '') + '</div>' +
-        '<div>Original Post: <a href="' + escapeHtml(getOriginalPostUrl(post)) + '" target="_blank" rel="noopener noreferrer" style="color:var(--accent-cyan);">' + escapeHtml(getOriginalPostUrl(post)) + '</a></div>';
-
-      document.getElementById('readerContent').innerHTML = renderHiveBodyHtml(post.body || '', post);
-      document.getElementById('commentBodyInput').value = '';
-      document.getElementById('postReaderModal').style.display = 'block';
-      document.getElementById('postReaderModal').scrollTop = 0;
-
-      if (connectedUser) {
-        fetchUserMana(connectedUser);
-      }
-
-      loadPostComments(post.author, post.permlink);
-    }
-
-    function closePostReader() {
-      document.getElementById('postReaderModal').style.display = 'none';
-      appState.currentReaderIndex = null;
-      cancelReplyTarget();
-    }
-
-    function scrollToCommentBox() {
-      var box = document.getElementById('commentBodyInput');
-      if (box) {
-        box.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        box.focus();
-      }
-    }
-
-    function startReplyToComment(commentKey) {
-      var target = commentsByKey[commentKey];
-      if (!target || !target.author || !target.permlink) return;
-
-      appState.activeReplyTarget = {
-        author: target.author,
-        permlink: target.permlink
-      };
-
-      var indicator = document.getElementById('replyTargetIndicator');
-      var authorSpan = document.getElementById('replyTargetAuthor');
-      var headerEl = document.getElementById('commentBoxHeader');
-      var submitBtn = document.getElementById('submitCommentBtn');
-
-      if (authorSpan) authorSpan.textContent = '@' + target.author;
-      if (indicator) indicator.style.display = 'flex';
-      if (headerEl) headerEl.textContent = 'Reply to @' + target.author;
-      if (submitBtn) submitBtn.textContent = 'Post Reply';
-
-      scrollToCommentBox();
-    }
-
-    function cancelReplyTarget() {
-      appState.activeReplyTarget = null;
-      var indicator = document.getElementById('replyTargetIndicator');
-      var authorSpan = document.getElementById('replyTargetAuthor');
-      var headerEl = document.getElementById('commentBoxHeader');
-      var submitBtn = document.getElementById('submitCommentBtn');
-
-      if (authorSpan) authorSpan.textContent = '';
-      if (indicator) indicator.style.display = 'none';
-      if (headerEl) headerEl.textContent = 'Leave a Comment';
-      if (submitBtn) submitBtn.textContent = 'Post Comment';
-    }
-
     function castCustomVoteFromSticky(direction) {
       var slider = document.getElementById('stickyVoteSlider');
-      var weight = slider ? parseInt(slider.value, 10) : 100;
-      castVoteWithWeight(direction, weight);
+      var pct = slider ? parseInt(slider.value, 10) : 100;
+      if (isNaN(pct) || pct < 1) pct = 100;
+      var weight = pct * 100 * direction;
+
+      var idx = appState.currentReaderIndex;
+      if (idx === null || idx === undefined) return;
+      var item = appState.results[idx];
+      if (!item || !item.post) return;
+      var post = item.post;
+
+      castVote(post.author, post.permlink, weight);
     }
 
     function castCustomVote(direction) {
+      var idx = appState.currentReaderIndex;
+      if (idx === null || idx === undefined) return;
+      var item = appState.results[idx];
+      if (!item || !item.post) return;
+      var post = item.post;
+
       var slider = document.getElementById('voteWeightSlider');
-      var weight = slider ? parseInt(slider.value, 10) : 100;
-      castVoteWithWeight(direction, weight);
+      var pct = slider ? parseInt(slider.value, 10) : 100;
+      if (isNaN(pct) || pct < 1) pct = 100;
+      var weight = pct * 100 * direction;
+
+      castVote(post.author, post.permlink, weight);
     }
 
-    function castVoteWithWeight(direction, weight) {
+    function submitComment() {
+      if (appState.isSubmittingComment) return;
       if (!window.hive_keychain) {
-        alert('Hive Keychain extension or app browser was not detected.');
+        setStatus('Hive Keychain extension or app browser was not detected.', true);
         return;
       }
-      var user = getConnectedUser();
-      if (!user) {
-        alert('Please connect Hive Keychain first.');
+      var connectedUser = getConnectedUser();
+      if (!connectedUser) {
+        setStatus('Please connect Hive Keychain first before commenting.', true);
         return;
       }
-      var idx = appState.currentReaderIndex;
-      if (idx === null || idx === undefined || !appState.results[idx]) return;
-      var post = appState.results[idx].post;
-      var cleanWeight = Math.max(1, Math.min(100, parseInt(weight, 10) || 100));
-      var signedWeight = direction * cleanWeight * 100;
 
-      window.hive_keychain.requestVote(
-        user,
-        post.permlink,
-        post.author,
-        signedWeight,
+      var idx = appState.currentReaderIndex;
+      if (idx === null || idx === undefined) return;
+      var item = appState.results[idx];
+      if (!item || !item.post) return;
+      var post = item.post;
+
+      var targetAuthor = appState.activeReplyTarget ? appState.activeReplyTarget.author : post.author;
+      var targetPermlink = appState.activeReplyTarget ? appState.activeReplyTarget.permlink : post.permlink;
+
+      var bodyInput = document.getElementById('commentBodyInput');
+      var commentBody = bodyInput ? bodyInput.value.trim() : '';
+      if (!commentBody) {
+        alert('Please enter your comment before posting.');
+        return;
+      }
+
+      var safeParentAuthor = String(targetAuthor || '').toLowerCase().replace(/[^a-z0-9-]/g, '').slice(0, 32) || 'user';
+      var permlink = ('re-' + safeParentAuthor + '-' + Date.now().toString(36)).slice(0, 220);
+      var jsonMeta = JSON.stringify({
+        tags: [post.category || 'hive'],
+        app: 'nectarseeker/1.0'
+      });
+
+      var submitBtn = document.getElementById('submitCommentBtn');
+      appState.isSubmittingComment = true;
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = 'Posting...';
+      }
+
+      window.hive_keychain.requestPost(
+        connectedUser,
+        '',
+        commentBody,
+        targetPermlink,
+        targetAuthor,
+        jsonMeta,
+        permlink,
+        '',
         function (res) {
+          appState.isSubmittingComment = false;
+          if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.textContent = appState.activeReplyTarget ? 'Post Reply' : 'Post Comment';
+          }
           if (res && res.success) {
-            var cacheKey = stripLeadingAt(user) + ':' + post.author + '/' + post.permlink;
-            appState.userVotesCache[cacheKey] = { voted: true, percent: direction * cleanWeight };
-            if (direction > 0) {
-              applyPreference(idx, 'more');
-            } else {
-              applyPreference(idx, 'less');
-            }
-            renderCards(appState.results.slice(0, appState.visibleCount));
-            var age = formatAge(post.created);
-            var dapp = detectFrontend(post);
-            var voteBadge = renderVoteStatusBadge(post, user);
-            var metaEl = document.getElementById('readerMeta');
-            if (metaEl) {
-              metaEl.innerHTML =
-                '<div>by <strong style="cursor:pointer; color:var(--accent-cyan);" onclick="openUserProfile(\'' + escapeHtml(post.author) + '\')">@' + escapeHtml(post.author) + '</strong>' +
-                (age ? ' &middot; ' + escapeHtml(age) : '') +
-                ' &middot; <span class="dapp-tag">' + escapeHtml(dapp) + '</span>' +
-                (voteBadge ? ' ' + voteBadge : '') + '</div>' +
-                '<div>Original Post: <a href="' + escapeHtml(getOriginalPostUrl(post)) + '" target="_blank" rel="noopener noreferrer" style="color:var(--accent-cyan);">' + escapeHtml(getOriginalPostUrl(post)) + '</a></div>';
-            }
-            setStatus((direction > 0 ? 'Upvoted' : 'Downvoted') + ' @' + post.author + '/' + post.permlink + ' (' + (direction * cleanWeight) + '%).', false);
-            fetchUserMana(user);
+            if (bodyInput) bodyInput.value = '';
+            var wasReplyToComment = !!appState.activeReplyTarget;
+            cancelReplyTarget();
+            setStatus(wasReplyToComment ? 'Reply posted to @' + targetAuthor + '!' : 'Comment successfully published!', false);
+            setTimeout(function () {
+              loadPostComments(post.author, post.permlink);
+            }, 2500);
           } else {
-            setStatus('Vote broadcast was cancelled or failed.', true);
+            setStatus('Comment broadcast was cancelled or failed.', true);
           }
         }
       );
@@ -5239,128 +5109,153 @@
 
     function reblogPost() {
       if (!window.hive_keychain) {
-        alert('Hive Keychain extension or app browser was not detected.');
+        setStatus('Hive Keychain extension or app browser was not detected.', true);
         return;
       }
-      var user = getConnectedUser();
-      if (!user) {
-        alert('Please connect Hive Keychain first.');
+      var connectedUser = getConnectedUser();
+      if (!connectedUser) {
+        setStatus('Please connect Hive Keychain first before reblogging.', true);
         return;
       }
-      var idx = appState.currentReaderIndex;
-      if (idx === null || idx === undefined || !appState.results[idx]) return;
-      var post = appState.results[idx].post;
 
-      var jsonPayload = JSON.stringify([
+      var idx = appState.currentReaderIndex;
+      if (idx === null || idx === undefined) return;
+      var item = appState.results[idx];
+      if (!item || !item.post) return;
+      var post = item.post;
+
+      if (stripLeadingAt(post.author) === connectedUser) {
+        alert('You cannot reblog your own post.');
+        return;
+      }
+
+      var jsonStr = JSON.stringify([
         'reblog',
         {
-          account: user,
+          account: connectedUser,
           author: post.author,
           permlink: post.permlink
         }
       ]);
 
       window.hive_keychain.requestCustomJson(
-        user,
+        connectedUser,
         'follow',
         'Posting',
-        jsonPayload,
+        jsonStr,
         'Reblog @' + post.author + '/' + post.permlink,
         function (res) {
           if (res && res.success) {
-            setStatus('Reblogged @' + post.author + '/' + post.permlink + '!', false);
+            setStatus('Post successfully reblogged to your blog!', false);
           } else {
-            setStatus('Reblog was cancelled or failed.', true);
+            setStatus('Reblog broadcast was cancelled or failed.', true);
           }
         }
       );
     }
 
-    function tipAuthor(type) {
-      var user = getConnectedUser();
-      if (!user) {
-        alert('Please connect Hive Keychain first.');
+    function tipAuthor(type, explicitAuthor, explicitPermlink) {
+      if (!window.hive_keychain) {
+        setStatus('Hive Keychain extension or app browser was not detected.', true);
         return;
       }
-      var idx = appState.currentReaderIndex;
-      if (idx === null || idx === undefined || !appState.results[idx]) return;
-      var post = appState.results[idx].post;
-      var recipient = type === 'HSBI' ? 'haejin' : post.author;
+      var connectedUser = getConnectedUser();
+      if (!connectedUser) {
+        setStatus('Please connect Hive Keychain first before tipping.', true);
+        return;
+      }
+
+      var targetAuthor = explicitAuthor ? stripLeadingAt(explicitAuthor) : '';
+      var targetPermlink = explicitPermlink ? String(explicitPermlink).trim() : '';
+
+      if (!targetAuthor) {
+        var idx = appState.currentReaderIndex;
+        if (idx === null || idx === undefined) return;
+        var item = appState.results[idx];
+        if (!item || !item.post) return;
+        targetAuthor = item.post.author;
+        targetPermlink = item.post.permlink;
+      }
 
       currentTipConfig = {
         type: type,
-        author: recipient,
-        postAuthor: post.author,
-        permlink: post.permlink,
-        symbol: type === 'HE' ? '' : type
+        author: targetAuthor,
+        permlink: targetPermlink,
+        symbol: type
       };
 
       var modal = document.getElementById('tipModal');
-      var titleEl = document.getElementById('tipModalTitle');
+      var title = document.getElementById('tipModalTitle');
       var balEl = document.getElementById('tipModalBalance');
       var symSec = document.getElementById('tipSymbolSection');
-      var symInput = document.getElementById('tipSymbolInput');
       var amtLabel = document.getElementById('tipAmountLabel');
       var amtInput = document.getElementById('tipAmountInput');
       var memoInput = document.getElementById('tipMemoInput');
-      var memoGroup = document.getElementById('tipMemoGroup');
-      var submitBtn = document.getElementById('tipSubmitBtn');
+      var symInput = document.getElementById('tipSymbolInput');
 
-      if (memoGroup) memoGroup.style.display = 'block';
-      if (submitBtn) submitBtn.textContent = 'Send Tip';
+      amtInput.value = '';
+      memoInput.value = targetPermlink ? ('Tip for @' + targetAuthor + '/' + targetPermlink) : ('Tip for @' + targetAuthor);
+      balEl.textContent = 'Available Balance: Loading...';
 
-      if (type === 'HSBI') {
-        if (titleEl) titleEl.textContent = 'Sponsor HSBI for @' + post.author;
-        if (symSec) symSec.style.display = 'none';
-        if (amtLabel) amtLabel.textContent = 'Whole HIVE Units (1 HIVE = 1 HSBI share):';
-        if (amtInput) { amtInput.step = '1'; amtInput.value = '1'; }
-        if (memoInput) memoInput.value = post.author;
-        if (balEl) balEl.textContent = 'Checking HIVE balance for @' + user + '...';
-        hiveCall('condenser_api.get_accounts', [[user]]).then(function (accs) {
-          var hBal = accs && accs[0] ? accs[0].balance : '0.000 HIVE';
-          if (balEl) balEl.textContent = 'Available HIVE Balance: ' + hBal;
-        }).catch(function () {
-          if (balEl) balEl.textContent = 'Available HIVE Balance: Unknown';
-        });
+      if (type === 'HIVE') {
+        title.textContent = 'Tip HIVE to @' + targetAuthor;
+        symSec.style.display = 'none';
+        amtLabel.textContent = 'Amount (HIVE):';
+        amtInput.step = '0.001';
+        amtInput.placeholder = '1.000';
+      } else if (type === 'HBD') {
+        title.textContent = 'Tip HBD to @' + targetAuthor;
+        symSec.style.display = 'none';
+        amtLabel.textContent = 'Amount (HBD):';
+        amtInput.step = '0.001';
+        amtInput.placeholder = '1.000';
+      } else if (type === 'HSBI') {
+        title.textContent = 'Sponsor HSBI Units for @' + targetAuthor;
+        symSec.style.display = 'none';
+        amtLabel.textContent = 'Whole HIVE Amount (1 HIVE = 1 Unit):';
+        amtInput.step = '1';
+        amtInput.placeholder = '1';
+        memoInput.value = targetAuthor;
       } else if (type === 'HE') {
-        if (titleEl) titleEl.textContent = 'Tip Hive-Engine Token to @' + post.author;
-        if (symSec) symSec.style.display = 'block';
-        if (symInput) symInput.value = '';
-        if (amtLabel) amtLabel.textContent = 'Token Amount:';
-        if (amtInput) { amtInput.step = 'any'; amtInput.value = ''; }
-        if (memoInput) memoInput.value = 'Tip for @' + post.author + '/' + post.permlink + ' via NectarSeeker';
-        if (balEl) balEl.textContent = 'Enter a token symbol and click Load Balance.';
-      } else {
-        if (titleEl) titleEl.textContent = 'Tip ' + type + ' to @' + post.author;
-        if (symSec) symSec.style.display = 'none';
-        if (amtLabel) amtLabel.textContent = type + ' Amount:';
-        if (amtInput) { amtInput.step = '0.001'; amtInput.value = '0.100'; }
-        if (memoInput) memoInput.value = 'Tip for @' + post.author + '/' + post.permlink + ' via NectarSeeker';
-        if (balEl) balEl.textContent = 'Checking ' + type + ' balance for @' + user + '...';
-        hiveCall('condenser_api.get_accounts', [[user]]).then(function (accs) {
-          var acc = accs && accs[0];
-          var val = type === 'HBD' ? (acc ? acc.hbd_balance : '0.000 HBD') : (acc ? acc.balance : '0.000 HIVE');
-          if (balEl) balEl.textContent = 'Available ' + type + ' Balance: ' + val;
-        }).catch(function () {
-          if (balEl) balEl.textContent = 'Available ' + type + ' Balance: Unknown';
-        });
+        title.textContent = 'Tip Hive-Engine Token to @' + targetAuthor;
+        symSec.style.display = 'block';
+        symInput.value = '';
+        amtLabel.textContent = 'Token Amount:';
+        amtInput.step = 'any';
+        amtInput.placeholder = '10';
       }
 
-      if (modal) modal.style.display = 'flex';
-    }
+      modal.style.display = 'flex';
 
-    function closeTipModal() {
-      var modal = document.getElementById('tipModal');
-      if (modal) modal.style.display = 'none';
+      if (type === 'HIVE' || type === 'HBD' || type === 'HSBI') {
+        hiveCall('condenser_api.get_accounts', [[connectedUser]]).then(function(accs) {
+          if (accs && accs[0]) {
+            var acc = accs[0];
+            if (type === 'HIVE' || type === 'HSBI') {
+              balEl.textContent = 'Available Balance: ' + acc.balance;
+            } else {
+              balEl.textContent = 'Available Balance: ' + acc.hbd_balance;
+            }
+          } else {
+            balEl.textContent = 'Available Balance: Unavailable';
+          }
+        }).catch(function() {
+          balEl.textContent = 'Available Balance: Error fetching';
+        });
+      } else {
+        balEl.textContent = 'Enter token symbol above & click Load Balance';
+      }
     }
 
     function loadTokenBalanceForModal() {
-      var user = getConnectedUser();
-      var symInput = document.getElementById('tipSymbolInput');
+      var sym = document.getElementById('tipSymbolInput').value.trim().toUpperCase();
+      var connectedUser = getConnectedUser();
       var balEl = document.getElementById('tipModalBalance');
-      var sym = symInput ? symInput.value.trim().toUpperCase() : '';
-      if (!user || !sym) return;
-      if (balEl) balEl.textContent = 'Loading ' + sym + ' balance...';
+      if (!sym) {
+        balEl.textContent = 'Please enter a valid token symbol first.';
+        return;
+      }
+      balEl.textContent = 'Loading ' + sym + ' balance...';
 
       var payload = JSON.stringify({
         jsonrpc: '2.0',
@@ -5368,7 +5263,7 @@
         params: {
           contract: 'tokens',
           table: 'balances',
-          query: { account: user, symbol: sym }
+          query: { account: connectedUser, symbol: sym }
         },
         id: 1
       });
@@ -5378,196 +5273,95 @@
         headers: { 'Content-Type': 'application/json' },
         body: payload
       })
-        .then(function (res) { return res.json(); })
-        .then(function (data) {
-          var row = data && Array.isArray(data.result) && data.result[0] ? data.result[0] : null;
-          var bal = row ? row.balance : '0';
-          if (balEl) balEl.textContent = 'Available ' + sym + ' Balance: ' + bal + ' ' + sym;
-        })
-        .catch(function () {
-          if (balEl) balEl.textContent = 'Could not load ' + sym + ' balance.';
-        });
+      .then(function(res) { return res.json(); })
+      .then(function(data) {
+        if (data && data.result && data.result.length > 0) {
+          balEl.textContent = 'Available Balance: ' + data.result[0].balance + ' ' + sym;
+        } else {
+          balEl.textContent = 'Available Balance: 0 ' + sym;
+        }
+      })
+      .catch(function() {
+        balEl.textContent = 'Could not load balance for ' + sym;
+      });
+    }
+
+    function closeTipModal() {
+      var modal = document.getElementById('tipModal');
+      if (modal) modal.style.display = 'none';
     }
 
     function confirmTip() {
-      if (!window.hive_keychain) {
-        alert('Hive Keychain extension or app browser was not detected.');
-        return;
-      }
-      var user = getConnectedUser();
-      if (!user) {
-        alert('Please connect Hive Keychain first.');
+      var connectedUser = getConnectedUser();
+      var type = currentTipConfig.type;
+      var author = currentTipConfig.author;
+      var amtRaw = document.getElementById('tipAmountInput').value.trim();
+      var memo = document.getElementById('tipMemoInput').value.trim();
+
+      if (!amtRaw || isNaN(amtRaw) || Number(amtRaw) <= 0) {
+        alert('Please enter a valid amount greater than 0.');
         return;
       }
 
-      var cfg = currentTipConfig;
-      var amtInput = document.getElementById('tipAmountInput');
-      var memoInput = document.getElementById('tipMemoInput');
-      var symInput = document.getElementById('tipSymbolInput');
-      var memo = memoInput ? memoInput.value.trim() : '';
-
-      if (cfg.type === 'HSBI') {
-        var units = parseInt(amtInput ? amtInput.value : '1', 10);
-        if (!units || units < 1) {
-          alert('Please enter at least 1 whole HIVE unit.');
-          return;
-        }
-        var hsbiRecipient = stripLeadingAt(memo || cfg.postAuthor || '');
-        if (!hsbiRecipient) {
-          alert('Please enter the recipient Hive username in the memo field.');
-          return;
-        }
-        var amountStr = units.toFixed(3);
-        window.hive_keychain.requestTransfer(
-          user,
-          'haejin',
-          amountStr,
-          hsbiRecipient,
-          'HIVE',
-          function (res) {
-            if (res && res.success) {
-              closeTipModal();
-              setStatus('Sponsored ' + units + ' HSBI share(s) for @' + hsbiRecipient + '!', false);
-            } else {
-              setStatus('HSBI sponsorship was cancelled or failed.', true);
-            }
+      if (type === 'HIVE' || type === 'HBD') {
+        var amountFormatted = parseFloat(amtRaw).toFixed(3);
+        window.hive_keychain.requestTransfer(connectedUser, author, amountFormatted, memo, type, function (res) {
+          if (res && res.success) {
+            closeTipModal();
+            setStatus('Successfully sent ' + amountFormatted + ' ' + type + ' tip to @' + author + '!', false);
+          } else {
+            setStatus(type + ' tip cancelled or failed.', true);
           }
-        );
-      } else if (cfg.type === 'HE') {
-        var sym = symInput ? symInput.value.trim().toUpperCase() : '';
-        var qty = parseFloat(amtInput ? amtInput.value : '0');
+        });
+      } else if (type === 'HSBI') {
+        var wholeHive = parseInt(amtRaw, 10);
+        if (isNaN(wholeHive) || wholeHive < 1 || wholeHive != parseFloat(amtRaw)) {
+          alert('HSBI requires a whole number of HIVE (e.g., 1, 2, 5).');
+          return;
+        }
+        var hsbiAmount = wholeHive.toFixed(3);
+        var sponsorMemo = memo || author;
+        window.hive_keychain.requestTransfer(connectedUser, 'steembasicincome', hsbiAmount, sponsorMemo, 'HIVE', function (res) {
+          if (res && res.success) {
+            closeTipModal();
+            setStatus('Sponsored ' + wholeHive + ' HSBI unit(s) for @' + author + '!', false);
+          } else {
+            setStatus('HSBI sponsorship cancelled or failed.', true);
+          }
+        });
+      } else if (type === 'HE') {
+        var sym = document.getElementById('tipSymbolInput').value.trim().toUpperCase();
         if (!sym) {
-          alert('Please enter a token symbol.');
+          alert('Please enter a Hive-Engine token symbol.');
           return;
         }
-        if (!qty || qty <= 0) {
-          alert('Please enter a valid token amount.');
-          return;
-        }
-        var heJson = JSON.stringify({
+        var qtyStr = String(parseFloat(amtRaw));
+        var payloadObj = {
           contractName: 'tokens',
           contractAction: 'transfer',
           contractPayload: {
             symbol: sym,
-            to: cfg.postAuthor,
-            quantity: String(qty),
+            to: author,
+            quantity: qtyStr,
             memo: memo
           }
-        });
+        };
+
         window.hive_keychain.requestCustomJson(
-          user,
+          connectedUser,
           'ssc-mainnet-hive',
           'Active',
-          heJson,
-          'Tip ' + qty + ' ' + sym + ' to @' + cfg.postAuthor,
+          JSON.stringify(payloadObj),
+          'Tip ' + qtyStr + ' ' + sym + ' to @' + author,
           function (res) {
             if (res && res.success) {
               closeTipModal();
-              setStatus('Sent ' + qty + ' ' + sym + ' to @' + cfg.postAuthor + '!', false);
+              setStatus('Successfully tipped ' + qtyStr + ' ' + sym + ' to @' + author + '!', false);
             } else {
-              setStatus('Token tip was cancelled or failed.', true);
+              setStatus('Hive-Engine token tip cancelled or failed.', true);
             }
           }
         );
-      } else {
-        var amt = parseFloat(amtInput ? amtInput.value : '0');
-        if (!amt || amt <= 0) {
-          alert('Please enter a valid amount.');
-          return;
-        }
-        var formattedAmt = amt.toFixed(3);
-        window.hive_keychain.requestTransfer(
-          user,
-          cfg.postAuthor,
-          formattedAmt,
-          memo,
-          cfg.type,
-          function (res) {
-            if (res && res.success) {
-              closeTipModal();
-              setStatus('Sent ' + formattedAmt + ' ' + cfg.type + ' to @' + cfg.postAuthor + '!', false);
-            } else {
-              setStatus('Tip transfer was cancelled or failed.', true);
-            }
-          }
-        );
-      }
-    }
-
-    function submitComment() {
-      if (appState.isSubmittingComment) return;
-      if (!window.hive_keychain) {
-        alert('Hive Keychain extension or app browser was not detected.');
-        return;
-      }
-      var user = getConnectedUser();
-      if (!user) {
-        alert('Please connect Hive Keychain first.');
-        return;
-      }
-      var idx = appState.currentReaderIndex;
-      if (idx === null || idx === undefined || !appState.results[idx]) return;
-      var post = appState.results[idx].post;
-
-      var bodyEl = document.getElementById('commentBodyInput');
-      var body = bodyEl ? bodyEl.value.trim() : '';
-      if (!body) {
-        alert('Please write a comment before posting.');
-        return;
-      }
-
-      var replyTarget = appState.activeReplyTarget;
-      var parentAuthor = replyTarget && replyTarget.author ? replyTarget.author : post.author;
-      var parentPermlink = replyTarget && replyTarget.permlink ? replyTarget.permlink : post.permlink;
-      var permlink = 're-' + stripLeadingAt(parentAuthor).replace(/[^a-z0-9-]/g, '') + '-' + Date.now().toString(36);
-      var jsonMeta = JSON.stringify({
-        tags: [post.category || 'hive'],
-        app: 'nectarseeker/1.0'
-      });
-
-      appState.isSubmittingComment = true;
-      var btn = document.getElementById('submitCommentBtn');
-      if (btn) btn.disabled = true;
-
-      window.hive_keychain.requestPost(
-        user,
-        '',
-        body,
-        parentPermlink,
-        parentAuthor,
-        jsonMeta,
-        permlink,
-        '',
-        function (res) {
-          appState.isSubmittingComment = false;
-          if (btn) btn.disabled = false;
-          if (res && res.success) {
-            if (bodyEl) bodyEl.value = '';
-            cancelReplyTarget();
-            setStatus(replyTarget ? ('Reply posted to @' + parentAuthor + '!') : 'Comment posted!', false);
-            setTimeout(function () {
-              loadPostComments(post.author, post.permlink);
-            }, 2000);
-          } else {
-            setStatus('Comment broadcast was cancelled or failed.', true);
-          }
-        }
-      );
-    }
-
-    function collectRepliesFromDiscussionMap(mapObj, parentAuthor, parentPermlink, depth, outList, visited) {
-      if (!mapObj || typeof mapObj !== 'object') return;
-      for (var k in mapObj) {
-        if (!Object.prototype.hasOwnProperty.call(mapObj, k)) continue;
-        var entry = mapObj[k];
-        if (!entry || typeof entry !== 'object') continue;
-        var key = (entry.author || '') + '/' + (entry.permlink || '');
-        if (visited[key]) continue;
-        if (entry.parent_author === parentAuthor && entry.parent_permlink === parentPermlink) {
-          visited[key] = true;
-          outList.push({ comment: entry, depth: depth });
-          collectRepliesFromDiscussionMap(mapObj, entry.author, entry.permlink, depth + 1, outList, visited);
-        }
       }
     }
 
@@ -5575,410 +5369,287 @@
       var listEl = document.getElementById('readerCommentsList');
       var headerEl = document.getElementById('readerCommentsHeader');
       if (!listEl) return;
+
       listEl.innerHTML = 'Loading comments...';
+      if (headerEl) headerEl.textContent = 'Comments';
 
-      hiveCall('condenser_api.get_content_replies', [author, permlink])
-        .then(function (replies) {
-          var flatItems = [];
-          var visited = {};
-
-          function appendTree(commentObj, depth) {
-            if (!commentObj || !commentObj.author || !commentObj.permlink) return;
-            var cKey = commentObj.author + '/' + commentObj.permlink;
-            if (visited[cKey]) return;
-            visited[cKey] = true;
-            if (isUserMuted(commentObj.author)) return;
-            flatItems.push({ comment: commentObj, depth: depth });
+      function normalizeDiscussionList(discResult, rootAuthor, rootPermlink) {
+        if (!discResult) return [];
+        var rawItems = Array.isArray(discResult)
+          ? discResult
+          : Object.keys(discResult).map(function (k) { return discResult[k]; });
+        var byKey = {};
+        var comments = [];
+        for (var i = 0; i < rawItems.length; i++) {
+          var item = rawItems[i];
+          if (!item || !item.author || !item.permlink) continue;
+          if (item.author === rootAuthor && item.permlink === rootPermlink) continue;
+          if (isUserMuted(item.author)) continue;
+          var key = item.author + '/' + item.permlink;
+          byKey[key] = item;
+          comments.push(item);
+        }
+        var rootKey = rootAuthor + '/' + rootPermlink;
+        function computeDepth(c) {
+          var depth = 0;
+          var seen = {};
+          var curr = c;
+          while (curr && curr.parent_author && curr.parent_permlink) {
+            var pKey = curr.parent_author + '/' + curr.parent_permlink;
+            if (pKey === rootKey || seen[pKey]) break;
+            seen[pKey] = true;
+            depth++;
+            curr = byKey[pKey];
           }
+          return depth;
+        }
+        for (var j = 0; j < comments.length; j++) {
+          comments[j]._replyDepth = computeDepth(comments[j]);
+        }
+        comments.sort(function (a, b) {
+          return Date.parse(String(a.created || '') + 'Z') - Date.parse(String(b.created || '') + 'Z');
+        });
+        return comments;
+      }
 
-          function fetchChildren(commentObj, depth) {
-            var childCount = Number(commentObj.children || 0);
-            if (!childCount || depth >= 5) return Promise.resolve();
-            return hiveCall('condenser_api.get_content_replies', [commentObj.author, commentObj.permlink])
-              .then(function (subReplies) {
-                if (!Array.isArray(subReplies) || subReplies.length === 0) return;
-                return Promise.all(subReplies.map(function (sr) {
-                  appendTree(sr, depth + 1);
-                  return fetchChildren(sr, depth + 1);
-                }));
-              })
-              .catch(function () {});
-          }
-
-          var topList = Array.isArray(replies) ? replies : [];
-          return Promise.all(topList.map(function (r) {
-            appendTree(r, 0);
-            return fetchChildren(r, 0);
-          })).then(function () {
-            if (flatItems.length === 0) {
-              return hiveCall('bridge.get_discussion', { author: author, permlink: permlink })
-                .then(function (disc) {
-                  var discList = [];
-                  collectRepliesFromDiscussionMap(disc, author, permlink, 0, discList, {});
-                  for (var d = 0; d < discList.length; d++) {
-                    if (!isUserMuted(discList[d].comment.author)) {
-                      flatItems.push(discList[d]);
-                    }
-                  }
-                  return flatItems;
-                })
-                .catch(function () { return flatItems; });
-            }
-            return flatItems;
-          });
+      hiveCall('bridge.get_discussion', { author: author, permlink: permlink })
+        .catch(function () {
+          return hiveCall('condenser_api.get_content_replies', [author, permlink]);
         })
-        .then(function (items) {
+        .then(function (discResult) {
+          var comments = normalizeDiscussionList(discResult, author, permlink);
           commentsByKey = {};
-          if (headerEl) {
-            headerEl.textContent = 'Comments (' + (items ? items.length : 0) + ')';
-          }
-          if (!items || items.length === 0) {
-            listEl.innerHTML = '<div style="color:var(--text-muted); font-style:italic;">No comments yet. Be the first to comment!</div>';
+          if (!comments || comments.length === 0) {
+            listEl.innerHTML = '<div style="color:var(--text-muted); font-style:italic;">No comments yet. Be the first to reply!</div>';
+            if (headerEl) headerEl.textContent = 'Comments (0)';
             return;
           }
 
-          var html = '';
-          for (var i = 0; i < items.length; i++) {
-            var wrap = items[i];
-            var c = wrap.comment;
-            var depth = wrap.depth || 0;
-            var commentKey = (c.author || 'anon') + '_' + (c.permlink || i);
-            commentsByKey[commentKey] = c;
+          if (headerEl) headerEl.textContent = 'Comments (' + comments.length + ')';
 
-            var cAge = formatAge(c.created);
-            var indentPx = Math.min(depth, 5) * 18;
+          var connectedUser = getConnectedUser();
+          var html = '';
+          for (var i = 0; i < comments.length; i++) {
+            var c = comments[i];
+            var commentKey = c.author + '/' + c.permlink;
+            commentsByKey[commentKey] = c;
+            var age = formatAge(c.created);
+            var cBodyHtml = renderHiveBodyHtml(c.body, c);
+            var cVoteBadge = connectedUser ? renderVoteStatusBadge(c, connectedUser) : '';
+            var indentPx = Math.min((c._replyDepth || 0) * 18, 90);
             var indentStyle = indentPx > 0
-              ? 'margin-left:' + indentPx + 'px; border-left:2px solid var(--accent-cyan);'
+              ? ' style="margin-left:' + indentPx + 'px; border-left:2px solid var(--accent-cyan);"'
+              : '';
+            var replyingLabel = c._replyDepth > 0 && c.parent_author
+              ? ' &rarr; <span style="color:var(--accent-cyan);">@' + escapeHtml(c.parent_author) + '</span>'
               : '';
 
-            html += '<div class="comment-item" data-comment-key="' + escapeHtml(commentKey) + '" style="' + indentStyle + '">' +
+            html += '<div class="comment-item" data-comment-key="' + escapeHtml(commentKey) + '"' + indentStyle + '>' +
               '<div class="comment-header">' +
-                '<span><strong style="cursor:pointer; color:var(--accent-cyan);" onclick="openUserProfile(\'' + escapeHtml(c.author) + '\')">@' + escapeHtml(c.author) + '</strong>' +
-                (cAge ? ' &middot; ' + escapeHtml(cAge) : '') + '</span>' +
+                '<span><strong style="cursor:pointer; color:var(--accent-cyan);" onclick="openUserProfile(\'' + escapeHtml(c.author) + '\')">@' + escapeHtml(c.author) + '</strong>' + replyingLabel + (cVoteBadge ? ' ' + cVoteBadge : '') + '</span>' +
                 '<span class="comment-actions">' +
-                  '<button type="button" class="kc-btn" style="padding:2px 8px; font-size:11px; border-color:var(--accent-cyan);" onclick="startReplyToComment(\'' + escapeHtml(commentKey) + '\')">↩ Reply</button>' +
-                  '<button type="button" class="report-phishing-link" onclick="openReportPhishingModal(\'' + escapeHtml(commentKey) + '\')">🚨 Report</button>' +
+                  '<span>' + escapeHtml(age) + '</span>' +
+                  '<button type="button" class="vote-btn up" style="padding:2px 7px; font-size:11px;" onclick="castVote(\'' + escapeHtml(c.author) + '\', \'' + escapeHtml(c.permlink) + '\', 10000)" title="Upvote Comment (100%)">&#9650;</button>' +
+                  '<button type="button" class="vote-btn down" style="padding:2px 7px; font-size:11px;" onclick="castVote(\'' + escapeHtml(c.author) + '\', \'' + escapeHtml(c.permlink) + '\', -10000)" title="Downvote Comment (100%)">&#9660;</button>' +
+                  '<button type="button" class="kc-btn" style="padding:2px 7px; font-size:11px; background:rgba(244,63,94,0.15); border-color:var(--hive-red);" onclick="tipAuthor(\'HIVE\', \'' + escapeHtml(c.author) + '\', \'' + escapeHtml(c.permlink) + '\')" title="Tip HIVE">HIVE</button>' +
+                  '<button type="button" class="kc-btn" style="padding:2px 7px; font-size:11px; background:rgba(56,189,248,0.15); border-color:var(--accent-cyan);" onclick="tipAuthor(\'HBD\', \'' + escapeHtml(c.author) + '\', \'' + escapeHtml(c.permlink) + '\')" title="Tip HBD">HBD</button>' +
+                  '<button type="button" class="kc-btn" style="padding:2px 7px; font-size:11px; background:rgba(52,211,153,0.15); border-color:var(--accent-green);" onclick="tipAuthor(\'HSBI\', \'' + escapeHtml(c.author) + '\', \'' + escapeHtml(c.permlink) + '\')" title="Sponsor HSBI">HSBI</button>' +
+                  '<button type="button" class="kc-btn" style="padding:2px 7px; font-size:11px;" onclick="tipAuthor(\'HE\', \'' + escapeHtml(c.author) + '\', \'' + escapeHtml(c.permlink) + '\')" title="Tip Hive-Engine Token">Token</button>' +
+                  '<button type="button" class="kc-btn" style="padding:2px 8px; font-size:11px;" onclick="setReplyTarget(\'' + escapeHtml(c.author) + '\', \'' + escapeHtml(c.permlink) + '\')">Reply</button>' +
+                  '<button type="button" class="report-phishing-link" style="font-size:11px;" onclick="openReportPhishingModal(\'' + escapeHtml(commentKey) + '\')">🚨 Report phishing/scam</button>' +
                 '</span>' +
               '</div>' +
-              '<div class="comment-body">' + renderHiveBodyHtml(c.body || '', c) + '</div>' +
+              '<div class="comment-body">' + cBodyHtml + '</div>' +
             '</div>';
           }
           listEl.innerHTML = html;
         })
         .catch(function () {
-          if (headerEl) headerEl.textContent = 'Comments';
-          listEl.innerHTML = '<div style="color:var(--accent-danger);">Could not load comments for this post.</div>';
+          listEl.innerHTML = '<div style="color:var(--accent-danger);">Could not load comments at this time.</div>';
         });
     }
 
-    function tokenize(text) {
-      var clean = String(text || '')
-        .toLowerCase()
-        .replace(/https?:\/\/\S+/g, ' ')
-        .replace(/[^a-z0-9\s-]/g, ' ');
-      var parts = clean.split(/[\s-]+/);
-      var out = [];
-      for (var i = 0; i < parts.length; i++) {
-        var w = parts[i];
-        if (!w || w.length < 2) continue;
-        if (STOP_WORDS[w]) continue;
-        out.push(w);
-      }
-      return out;
+    function openKeychainLoginModal() {
+      var modal = document.getElementById('keychainLoginModal');
+      var input = document.getElementById('keychainLoginUsernameInput');
+      if (!modal || !input) return;
+      var qVal = stripLeadingAt(document.getElementById('queryInput').value);
+      var existing = getConnectedUser();
+      input.value = existing || qVal || '';
+      modal.style.display = 'flex';
+      setTimeout(function () {
+        input.focus();
+        input.select();
+      }, 30);
     }
 
-    function extractPostTokens(post) {
-      var titleTokens = tokenize(post.title || '');
-      var bodyTokens = tokenize((post.body || '').slice(0, 1200));
-      var catTokens = tokenize(post.category || '');
-      var authorTokens = [stripLeadingAt(post.author || '')].filter(Boolean);
-
-      var tags = [];
-      try {
-        var meta = typeof post.json_metadata === 'string' ? JSON.parse(post.json_metadata) : post.json_metadata;
-        if (meta && Array.isArray(meta.tags)) {
-          for (var i = 0; i < meta.tags.length; i++) {
-            var tParts = tokenize(String(meta.tags[i] || ''));
-            for (var j = 0; j < tParts.length; j++) tags.push(tParts[j]);
-          }
-        }
-      } catch (e) {}
-
-      var all = [];
-      var seen = {};
-      function addList(arr, mult) {
-        for (var k = 0; k < arr.length; k++) {
-          var tok = arr[k];
-          if (!seen[tok]) {
-            seen[tok] = 0;
-            all.push(tok);
-          }
-          seen[tok] += mult;
-        }
-      }
-      addList(titleTokens, 3);
-      addList(tags, 2.5);
-      addList(catTokens, 2);
-      addList(bodyTokens, 1);
-      addList(authorTokens, 1.5);
-
-      return { tokens: all, weights: seen };
+    function closeKeychainLoginModal() {
+      var modal = document.getElementById('keychainLoginModal');
+      if (modal) modal.style.display = 'none';
     }
 
-    function scorePostAgainstTaste(post, taste, queryTerms) {
-      var extracted = extractPostTokens(post);
-      var tokenWeights = extracted.weights;
-      var score = 0;
-      var matched = [];
+    function confirmKeychainLoginModal() {
+      var input = document.getElementById('keychainLoginUsernameInput');
+      var user = stripLeadingAt(input ? input.value : '');
+      if (!user) {
+        if (input) input.focus();
+        return;
+      }
+      closeKeychainLoginModal();
+      executeKeychainLogin(user);
+    }
 
-      for (var term in tokenWeights) {
-        if (!Object.prototype.hasOwnProperty.call(tokenWeights, term)) continue;
-        var tw = tokenWeights[term];
-        var uw = taste.weights[term] || 0;
-        if (uw !== 0) {
-          score += uw * tw;
-          if (uw > 0.5 && matched.indexOf(term) === -1) {
-            matched.push(term);
+    function loginKeychain() {
+      if (!window.hive_keychain) {
+        setStatus('Hive Keychain extension or app browser was not detected.', true);
+        return;
+      }
+      openKeychainLoginModal();
+    }
+
+    function executeKeychainLogin(user) {
+      if (!window.hive_keychain) {
+        setStatus('Hive Keychain extension or app browser was not detected.', true);
+        return;
+      }
+      var cleanUser = stripLeadingAt(user);
+      if (!cleanUser) return;
+
+      var msg = 'NectarSeeker login verification ' + Date.now();
+      window.hive_keychain.requestSignBuffer(cleanUser, msg, 'Posting', function (res) {
+        if (res && res.success) {
+          appState.kcUser = cleanUser;
+          appState.userVotesCache = {};
+          try { localStorage.setItem(KC_USER_KEY, cleanUser); } catch (e) {}
+          updateKeychainUI();
+          var qInput = document.getElementById('queryInput');
+          if (qInput && !qInput.value.trim()) {
+            qInput.value = cleanUser;
           }
+          setStatus('Connected Hive Keychain as @' + cleanUser, false);
+          if (appState.results.length > 0) {
+            renderCards(appState.results.slice(0, appState.visibleCount));
+            syncVotesForRenderedPosts(appState.results);
+          }
+        } else {
+          setStatus('Hive Keychain authentication failed or was cancelled.', true);
         }
-      }
-
-      var ctx = getPostSourceContext(post);
-      if (ctx.appKey && taste.appWeights && Object.prototype.hasOwnProperty.call(taste.appWeights, ctx.appKey)) {
-        score += taste.appWeights[ctx.appKey] * 4;
-      }
-      if (ctx.category && taste.categoryWeights && Object.prototype.hasOwnProperty.call(taste.categoryWeights, ctx.category)) {
-        score += taste.categoryWeights[ctx.category] * 2;
-      }
-      if (ctx.author && taste.authorWeights && Object.prototype.hasOwnProperty.call(taste.authorWeights, ctx.author)) {
-        score += taste.authorWeights[ctx.author] * 2.5;
-      }
-
-      if (queryTerms && queryTerms.length > 0) {
-        var titleLower = String(post.title || '').toLowerCase();
-        var bodyLower = String(post.body || '').slice(0, 1800).toLowerCase();
-        var catLower = String(post.category || '').toLowerCase();
-        var authorLower = stripLeadingAt(post.author || '');
-        var tagsLower = ctx.tags.join(' ');
-        var haystack = titleLower + ' ' + bodyLower + ' ' + catLower + ' ' + authorLower + ' ' + tagsLower;
-
-        for (var q = 0; q < queryTerms.length; q++) {
-          var qt = queryTerms[q];
-          var inTitle = hasWholeWordMatch(titleLower, qt);
-          var inTags = hasWholeWordMatch(tagsLower, qt) || catLower === qt;
-          var inAuthor = authorLower === qt || authorLower.indexOf(qt) !== -1;
-          var inBody = hasWholeWordMatch(bodyLower, qt);
-          var inAny = hasWholeWordMatch(haystack, qt);
-
-          if (inTitle) score += 16;
-          if (inTags) score += 12;
-          if (inAuthor) score += 8;
-          if (inBody) score += 6;
-          if (inAny && matched.indexOf(qt) === -1) matched.push(qt);
-        }
-      }
-
-      matched.sort(function (a, b) {
-        return (taste.weights[b] || 0) - (taste.weights[a] || 0);
       });
-
-      var key = post.author + '/' + post.permlink;
-      return {
-        tokens: extracted.tokens,
-        matched: matched.slice(0, 5),
-        score: score,
-        isLiked: !!taste.liked[key],
-        isDisliked: !!taste.disliked[key]
-      };
     }
 
-    function applyPreference(index, direction) {
-      var item = appState.results[index];
-      if (!item) return;
-      var post = item.post;
-      var key = post.author + '/' + post.permlink;
-      var taste = loadTaste();
-      var extracted = extractPostTokens(post);
-      var ctx = getPostSourceContext(post);
-
-      var delta = direction === 'more' ? 1.2 : -1.4;
-      for (var i = 0; i < extracted.tokens.length; i++) {
-        var tok = extracted.tokens[i];
-        if (STOP_WORDS[tok]) continue;
-        var prev = taste.weights[tok] || 0;
-        var next = prev + delta * Math.min(2.5, extracted.weights[tok] || 1);
-        if (next > 8) next = 8;
-        if (next < -8) next = -8;
-        taste.weights[tok] = Math.round(next * 100) / 100;
+    function castVote(author, permlink, weight) {
+      if (!window.hive_keychain) {
+        setStatus('Hive Keychain extension or app browser was not detected.', true);
+        return;
       }
-
-      if (ctx.appKey) {
-        var prevApp = taste.appWeights[ctx.appKey] || 0;
-        var appDelta = direction === 'more' ? 1.0 : -2.5;
-        var nextApp = Math.max(-8, Math.min(8, prevApp + appDelta));
-        taste.appWeights[ctx.appKey] = Math.round(nextApp * 100) / 100;
-      }
-      if (ctx.category) {
-        var prevCat = taste.categoryWeights[ctx.category] || 0;
-        var nextCat = Math.max(-8, Math.min(8, prevCat + (direction === 'more' ? 0.8 : -1.2)));
-        taste.categoryWeights[ctx.category] = Math.round(nextCat * 100) / 100;
-      }
-      if (ctx.author) {
-        var prevAuth = taste.authorWeights[ctx.author] || 0;
-        var nextAuth = Math.max(-8, Math.min(8, prevAuth + (direction === 'more' ? 1.0 : -1.4)));
-        taste.authorWeights[ctx.author] = Math.round(nextAuth * 100) / 100;
-      }
-
-      if (direction === 'more') {
-        taste.liked[key] = true;
-        delete taste.disliked[key];
-      } else {
-        taste.disliked[key] = true;
-        delete taste.liked[key];
-      }
-
-      saveTaste(taste);
-      rerankAndRender();
-    }
-
-    function rerankAndRender() {
-      var taste = loadTaste();
-      var qInput = document.getElementById('queryInput');
-      var rawQ = qInput ? qInput.value.trim().toLowerCase() : '';
-      var queryTerms = (appState.mode === 'search' || appState.mode === 'newusers') ? tokenize(rawQ) : [];
-
-      var visibleItems = [];
-      for (var i = 0; i < appState.results.length; i++) {
-        var entry = appState.results[i];
-        var p = entry.post;
-        if (!p || isUserMuted(p.author)) continue;
-        var key = p.author + '/' + p.permlink;
-        if (taste.disliked[key]) continue;
-
-        var ctx = getPostSourceContext(p);
-        var appWeight = (ctx.appKey && taste.appWeights && taste.appWeights[ctx.appKey]) || 0;
-        if (appState.hideDownvotedApps && appWeight <= -2.0) {
-          continue;
-        }
-        if (appWeight <= -2.0 && isBoilerplateAppPost(p, ctx)) {
-          continue;
-        }
-
-        var evalRes = scorePostAgainstTaste(p, taste, queryTerms);
-        entry.tokens = evalRes.tokens;
-        entry.matched = evalRes.matched;
-        entry.isLiked = evalRes.isLiked;
-        entry.finalScore = entry.baseScore + evalRes.score;
-        visibleItems.push(entry);
-      }
-
-      if (appState.sort === 'newest') {
-        visibleItems.sort(function (a, b) { return b.timestamp - a.timestamp; });
-      } else if (appState.sort === 'oldest') {
-        visibleItems.sort(function (a, b) { return a.timestamp - b.timestamp; });
-      } else {
-        visibleItems.sort(function (a, b) {
-          if (b.finalScore !== a.finalScore) return b.finalScore - a.finalScore;
-          return b.timestamp - a.timestamp;
-        });
-      }
-
-      var slice = visibleItems.slice(0, appState.visibleCount);
-      renderCards(slice);
-      syncVotesForRenderedPosts(slice);
-    }
-
-    function applyCardThumbnailFallback(imgEl, candidatesJson) {
-      if (!imgEl) return;
-      var candidates = [];
-      try {
-        candidates = JSON.parse(decodeURIComponent(candidatesJson || '[]')) || [];
-      } catch (e) {
-        candidates = [];
-      }
-      var nextIdx = (parseInt(imgEl.getAttribute('data-cand-idx') || '0', 10) || 0) + 1;
-      while (nextIdx < candidates.length && (!candidates[nextIdx] || candidates[nextIdx] === imgEl.currentSrc || candidates[nextIdx] === imgEl.src)) {
-        nextIdx++;
-      }
-      if (nextIdx < candidates.length) {
-        imgEl.setAttribute('data-cand-idx', String(nextIdx));
-        imgEl.src = candidates[nextIdx];
-      } else {
-        var wrap = imgEl.closest ? imgEl.closest('.card-media') : imgEl.parentNode;
-        if (wrap && wrap.parentNode) {
-          wrap.parentNode.removeChild(wrap);
-        } else if (imgEl.parentNode) {
-          imgEl.parentNode.removeChild(imgEl);
-        }
-      }
-    }
-
-    function renderCards(items) {
-      var feedEl = document.getElementById('feed');
-      if (!feedEl) return;
-
-      if (!items || items.length === 0) {
-        feedEl.innerHTML = '<div class="card"><div class="snippet">No matching posts to display right now. Try another search term, username, or reset hidden posts.</div></div>';
+      var user = getConnectedUser();
+      if (!user) {
+        setStatus('Please connect Hive Keychain first before voting.', true);
         return;
       }
 
-      var connectedUser = getConnectedUser();
-      var html = '';
-      for (var i = 0; i < items.length; i++) {
-        var it = items[i];
-        var p = it.post;
-        var originalIdx = appState.results.indexOf(it);
-        if (originalIdx === -1) originalIdx = i;
-
-        var age = formatAge(p.created);
-        var dapp = detectFrontend(p);
-        var snippet = formatPreviewSnippet(p.body || '', 210);
-        var kwText = it.matched && it.matched.length > 0 ? ('Topics: ' + it.matched.join(', ')) : (p.category ? ('Tag: ' + p.category) : 'Hive Post');
-        var voteBadgeHtml = connectedUser ? renderVoteStatusBadge(p, connectedUser) : '';
-        var thumbCandidates = getAllPostImageCandidates(p);
-        var thumbUrl = thumbCandidates.length > 0 ? thumbCandidates[0] : '';
-        var mediaHtml = '';
-        if (thumbUrl) {
-          var encodedCandidates = encodeURIComponent(JSON.stringify(thumbCandidates));
-          mediaHtml = '<div class="card-media"><a class="card-media-link" onclick="openPostReader(' + originalIdx + '); return false;" href="#read-' + originalIdx + '">' +
-            '<img src="' + escapeHtml(thumbUrl) + '" data-cand-idx="0" alt="' + escapeHtml(p.title || 'Post image') + '" loading="lazy" decoding="async" referrerpolicy="no-referrer" onerror="applyCardThumbnailFallback(this, \'' + encodedCandidates + '\')" />' +
-            '</a></div>';
+      var targetKey = author + '/' + permlink;
+      var targetItem = null;
+      for (var i = 0; i < appState.results.length; i++) {
+        var r = appState.results[i];
+        if (r && r.post && (r.post.author + '/' + r.post.permlink) === targetKey) {
+          targetItem = r;
+          break;
         }
-
-        html += '<article class="card' + (it.isLiked ? ' liked' : '') + '">' +
-          '<div class="card-top">' +
-            '<h3><a onclick="openPostReader(' + originalIdx + '); return false;" href="#read-' + originalIdx + '">' + escapeHtml(p.title || '(Untitled)') + '</a></h3>' +
-            '<div class="badge-group">' +
-              (voteBadgeHtml ? voteBadgeHtml : '') +
-              '<span class="dapp-tag">' + escapeHtml(dapp) + '</span>' +
-            '</div>' +
-          '</div>' +
-          '<div class="meta">by <strong style="cursor:pointer; color:var(--accent-cyan);" onclick="openUserProfile(\'' + escapeHtml(p.author) + '\')">@' + escapeHtml(p.author) + '</strong>' + (age ? ' &middot; ' + escapeHtml(age) : '') + '</div>' +
-          mediaHtml +
-          '<div class="snippet">' + escapeHtml(snippet) + '</div>' +
-          '<div class="card-footer">' +
-            '<span class="keywords">' + escapeHtml(kwText) + '</span>' +
-            '<div class="actions-right">' +
-              '<button type="button" class="nominate-btn" onclick="recommendCardForNectarbytes(' + originalIdx + ')" title="Recommend for curation">🌟 Recommend for curation</button>' +
-              '<button type="button" class="vote-btn up' + (it.isLiked ? ' active' : '') + '" onclick="applyPreference(' + originalIdx + ', \'more\')">&#9650; More</button>' +
-              '<button type="button" class="vote-btn down" onclick="applyPreference(' + originalIdx + ', \'less\')">&#9660; Less</button>' +
-            '</div>' +
-          '</div>' +
-        '</article>';
       }
 
-      if (appState.results.length > items.length) {
-        html += '<div style="text-align:center; margin-top:14px;">' +
-          '<button type="button" class="kc-btn" onclick="showMoreResults()">Show More (' + (appState.results.length - items.length) + ' more available)</button>' +
-          '</div>';
+      if (weight > 0 && targetItem) {
+        learnFeedback(targetItem, 1.0, false);
+      } else if (weight < 0 && targetItem) {
+        learnFeedback(targetItem, -1.0, false);
       }
 
-      feedEl.innerHTML = html;
+      window.hive_keychain.requestVote(user, permlink, author, weight, function (res) {
+        if (res && res.success) {
+          var pct = Math.round(weight / 100);
+          var cacheKey = stripLeadingAt(user) + ':' + targetKey;
+          appState.userVotesCache[cacheKey] = { voted: true, percent: pct };
+          fetchUserMana(user);
+
+          if (targetItem && targetItem.post) {
+            if (!Array.isArray(targetItem.post.active_votes)) {
+              targetItem.post.active_votes = [];
+            }
+            var updatedExisting = false;
+            for (var vIdx = 0; vIdx < targetItem.post.active_votes.length; vIdx++) {
+              if (stripLeadingAt(targetItem.post.active_votes[vIdx].voter) === stripLeadingAt(user)) {
+                targetItem.post.active_votes[vIdx].percent = weight;
+                updatedExisting = true;
+                break;
+              }
+            }
+            if (!updatedExisting) {
+              targetItem.post.active_votes.push({ voter: user, percent: weight });
+            }
+          }
+
+          if (appState.currentReaderIndex !== null && appState.results[appState.currentReaderIndex]) {
+            var curPost = appState.results[appState.currentReaderIndex].post;
+            if (curPost && curPost.author === author && curPost.permlink === permlink) {
+              var metaEl = document.getElementById('readerMeta');
+              var age = formatAge(curPost.created);
+              var dapp = detectFrontend(curPost);
+              var voteBadge = renderVoteStatusBadge(curPost, user);
+              metaEl.innerHTML = '<div>by <strong style="cursor:pointer; color:var(--accent-cyan);" onclick="openUserProfile(\'' + escapeHtml(curPost.author) + '\')">@' + escapeHtml(curPost.author) + '</strong>' + (age ? ' &middot; ' + escapeHtml(age) : '') + ' &middot; <span class="dapp-tag">' + escapeHtml(dapp) + '</span> ' + voteBadge + '</div>';
+            }
+          }
+
+          var label = weight > 0 ? 'Upvote (' + pct + '%)' : 'Downvote (' + pct + '%)';
+          setStatus(label + ' broadcast for @' + author + '/' + permlink, false);
+          if (appState.results.length > 0) {
+            rerankAndRender();
+          }
+        } else {
+          setStatus('Vote broadcast was cancelled or failed.', true);
+        }
+      });
     }
 
-    function showMoreResults() {
-      appState.visibleCount += 25;
-      rerankAndRender();
+    function setMode(mode) {
+      appState.mode = mode;
+      var btns = document.querySelectorAll('#modeGroup .seg-btn');
+      for (var i = 0; i < btns.length; i++) {
+        btns[i].classList.toggle('active', btns[i].getAttribute('data-mode') === mode);
+      }
+
+      var input = document.getElementById('queryInput');
+      var searchOptionsRow = document.getElementById('searchOptionsRow');
+      var kcUser = getConnectedUser();
+
+      if (mode === 'feed') {
+        input.placeholder = 'Enter your Hive username for personal feed';
+        if (!input.value.trim() && kcUser) {
+          input.value = kcUser;
+        }
+        if (searchOptionsRow) searchOptionsRow.style.display = 'none';
+      } else if (mode === 'user') {
+        input.placeholder = 'Enter Hive username (e.g. alice)';
+        if (searchOptionsRow) searchOptionsRow.style.display = 'none';
+      } else if (mode === 'newusers') {
+        input.placeholder = 'Optional filter keyword or leave blank for all new Hive users';
+        if (searchOptionsRow) searchOptionsRow.style.display = 'none';
+      } else {
+        input.placeholder = 'Enter topic or keyword (e.g. photography, silver, travel)';
+        if (searchOptionsRow) searchOptionsRow.style.display = 'flex';
+        updateSearchVotingHistoryUI();
+      }
+    }
+
+    function setSort(sort) {
+      appState.sort = sort;
+      var btns = document.querySelectorAll('#sortGroup .seg-btn');
+      for (var i = 0; i < btns.length; i++) {
+        btns[i].classList.toggle('active', btns[i].getAttribute('data-sort') === sort);
+      }
+
+      if (appState.results.length > 0) {
+        rerankAndRender();
+      }
     }
 
     function hiveCallUncached(method, params) {
@@ -5988,668 +5659,1316 @@
         params: params,
         id: 1
       });
-
-      var rankedNodes = HIVE_NODES.slice().sort(function (a, b) {
-        var ha = nsNodeHealth[a] || { fails: 0, latency: 9999 };
-        var hb = nsNodeHealth[b] || { fails: 0, latency: 9999 };
-        if (ha.fails !== hb.fails) return ha.fails - hb.fails;
-        return ha.latency - hb.latency;
+      var now = Date.now();
+      var orderedNodes = HIVE_NODES.slice().sort(function (a, b) {
+        var ha = nsNodeHealth[a] || { failures: 0, cooldownUntil: 0, latencyMs: 300 };
+        var hb = nsNodeHealth[b] || { failures: 0, cooldownUntil: 0, latencyMs: 300 };
+        var aDown = ha.cooldownUntil > now ? 1 : 0;
+        var bDown = hb.cooldownUntil > now ? 1 : 0;
+        if (aDown !== bDown) return aDown - bDown;
+        if (ha.failures !== hb.failures) return ha.failures - hb.failures;
+        return ha.latencyMs - hb.latencyMs;
       });
+      var index = 0;
+      var lastErr = null;
 
-      var attempt = 0;
-
-      function tryNext() {
-        if (attempt >= rankedNodes.length) {
-          return Promise.reject(new Error('All Hive RPC nodes failed for ' + method));
+      function tryNextNode() {
+        if (index >= orderedNodes.length) {
+          return Promise.reject(lastErr || new Error('All Hive API nodes failed'));
         }
-        var url = rankedNodes[attempt++];
+        var nodeUrl = orderedNodes[index++];
         var startedAt = Date.now();
         var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-        var timer = setTimeout(function () {
+        var timeoutId = setTimeout(function () {
           if (controller) controller.abort();
-        }, 5500);
+        }, 7500);
 
-        return fetch(url, {
+        return fetch(nodeUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: payload,
           signal: controller ? controller.signal : undefined
         })
           .then(function (res) {
-            clearTimeout(timer);
-            if (!res.ok) throw new Error('HTTP ' + res.status);
+            clearTimeout(timeoutId);
+            if (!res.ok) throw new Error('HTTP ' + res.status + ' from ' + nodeUrl);
             return res.json();
           })
           .then(function (data) {
-            var elapsed = Date.now() - startedAt;
-            var prev = nsNodeHealth[url] || { fails: 0, latency: elapsed };
-            nsNodeHealth[url] = { fails: Math.max(0, prev.fails - 1), latency: Math.round(prev.latency * 0.5 + elapsed * 0.5) };
             if (data && data.error) {
-              throw new Error(data.error.message || 'RPC error');
+              throw new Error(data.error.message || 'RPC error from ' + nodeUrl);
             }
-            return data ? data.result : null;
+            var prev = nsNodeHealth[nodeUrl] || { latencyMs: 300 };
+            var elapsed = Date.now() - startedAt;
+            nsNodeHealth[nodeUrl] = {
+              failures: 0,
+              cooldownUntil: 0,
+              latencyMs: Math.round(prev.latencyMs * 0.7 + elapsed * 0.3)
+            };
+            return data.result;
           })
           .catch(function (err) {
-            clearTimeout(timer);
-            var prev = nsNodeHealth[url] || { fails: 0, latency: 5000 };
-            nsNodeHealth[url] = { fails: prev.fails + 1, latency: Math.min(15000, prev.latency + 1500) };
-            if (attempt < rankedNodes.length) return tryNext();
-            throw err;
+            clearTimeout(timeoutId);
+            lastErr = err;
+            var prev = nsNodeHealth[nodeUrl] || { failures: 0, latencyMs: 500 };
+            var failures = prev.failures + 1;
+            nsNodeHealth[nodeUrl] = {
+              failures: failures,
+              cooldownUntil: Date.now() + Math.min(45000, failures * 8000),
+              latencyMs: prev.latencyMs
+            };
+            return tryNextNode();
           });
       }
 
-      return tryNext();
+      return tryNextNode();
     }
 
-    function getAccountCreationDate(username) {
-      var clean = stripLeadingAt(username);
-      if (!clean) return Promise.resolve(0);
-      if (Object.prototype.hasOwnProperty.call(accountCreatedCache, clean)) {
-        return Promise.resolve(accountCreatedCache[clean]);
+    function tokenize(text) {
+      if (!text) return [];
+      var clean = String(text)
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/https?:\/\/[^\s)]+/g, ' ')
+        .replace(/[^a-zA-Z0-9\u00C0-\u017F\s-]/g, ' ')
+        .toLowerCase();
+
+      var parts = clean.split(/\s+/);
+      var out = [];
+      for (var i = 0; i < parts.length; i++) {
+        var w = parts[i].replace(/^-+|-+$/g, '');
+        if (w.length >= 3 && !STOP_WORDS[w] && !/^\d+$/.test(w)) {
+          out.push(w);
+        }
       }
-      return hiveCall('condenser_api.get_accounts', [[clean]])
-        .then(function (accs) {
-          var acc = accs && accs[0] ? accs[0] : null;
-          var createdTs = 0;
-          if (acc && acc.created) {
-            createdTs = Date.parse(String(acc.created).replace(/Z$/, '') + 'Z') || 0;
-          }
-          accountCreatedCache[clean] = createdTs;
-          return createdTs;
-        })
-        .catch(function () {
-          accountCreatedCache[clean] = 0;
-          return 0;
-        });
+      return out;
     }
 
-    function fetchNewUsersPosts(filterQuery) {
-      var obs = getConnectedUser();
-      var twelveMonthsMs = 365 * 24 * 60 * 60 * 1000;
-      var cutoffCreatedTs = Date.now() - twelveMonthsMs;
-      var terms = tokenize(filterQuery || '');
+    function extractPostTokens(post) {
+      var tokens = [];
+      var seen = {};
 
-      return loadNectarCached('new_users_12m_v1', 10 * 60 * 1000, 30 * 60 * 1000, function () {
-        var tagsToPull = ['', 'hive', 'photography', 'art', 'travel', 'lifestyle'];
-        return Promise.all(tagsToPull.map(function (tg) {
-          return hiveCall('bridge.get_ranked_posts', { sort: 'created', tag: tg, limit: 20, observer: obs || '' })
-            .catch(function () { return []; });
-        })).then(function (groups) {
-          var candidates = [];
-          var seenKeys = {};
-          var authorsToCheck = [];
+      function add(word, weight) {
+        if (!word || STOP_WORDS[word]) return;
+        if (!seen[word]) {
+          seen[word] = true;
+          for (var c = 0; c < weight; c++) {
+            tokens.push(word);
+          }
+        }
+      }
 
-          for (var g = 0; g < groups.length; g++) {
-            var arr = groups[g] || [];
-            for (var i = 0; i < arr.length; i++) {
-              var p = arr[i];
-              if (!p || !p.author || !p.permlink || p.parent_author) continue;
-              if (isUserMuted(p.author)) continue;
-              var key = p.author + '/' + p.permlink;
-              if (seenKeys[key]) continue;
-              seenKeys[key] = true;
-              candidates.push(p);
-              var aClean = stripLeadingAt(p.author);
-              if (aClean && authorsToCheck.indexOf(aClean) === -1 && !Object.prototype.hasOwnProperty.call(accountCreatedCache, aClean)) {
-                authorsToCheck.push(aClean);
+      if (post.category) add(String(post.category).toLowerCase(), 3);
+
+      try {
+        var meta = typeof post.json_metadata === 'string'
+          ? JSON.parse(post.json_metadata)
+          : post.json_metadata;
+        if (meta && Array.isArray(meta.tags)) {
+          for (var i = 0; i < meta.tags.length; i++) {
+            add(String(meta.tags[i]).toLowerCase(), 3);
+          }
+        }
+      } catch (e) {}
+
+      var titleTokens = tokenize(post.title || '');
+      for (var t = 0; t < titleTokens.length; t++) {
+        add(titleTokens[t], 2);
+      }
+
+      var bodySnippet = (post.body || '').slice(0, 750);
+      var bodyTokens = tokenize(bodySnippet);
+      for (var b = 0; b < bodyTokens.length; b++) {
+        add(bodyTokens[b], 1);
+      }
+
+      return tokens;
+    }
+
+    function detectFrontend(post) {
+      if (post && post.isThreeSpeakVideo) return '3Speak';
+      try {
+        var meta = typeof post.json_metadata === 'string'
+          ? JSON.parse(post.json_metadata)
+          : post.json_metadata;
+        if (meta && meta.app) {
+          var appStr = String(meta.app).toLowerCase();
+          if (appStr.indexOf('peakd') !== -1) return 'PeakD';
+          if (appStr.indexOf('ecency') !== -1) return 'Ecency';
+          if (appStr.indexOf('hiveblog') !== -1) return 'Hive.blog';
+          if (appStr.indexOf('leo') !== -1 || appStr.indexOf('inleo') !== -1) return 'InLeo';
+          if (appStr.indexOf('liketu') !== -1) return 'Liketu';
+          if (appStr.indexOf('3speak') !== -1) return '3Speak';
+          if (appStr.indexOf('actifit') !== -1) return 'Actifit';
+          if (appStr.indexOf('splinterlands') !== -1) return 'Splinterlands';
+          if (appStr.indexOf('travelfeed') !== -1) return 'TravelFeed';
+          if (appStr.indexOf('dbuzz') !== -1) return 'D.Buzz';
+          if (appStr.indexOf('snaps') !== -1) return 'Snaps';
+          if (appStr.indexOf('waves') !== -1) return 'Waves';
+          return String(meta.app).split('/')[0];
+        }
+      } catch (e) {}
+      var srcCtx = getPostSourceContext(post);
+      if (srcCtx.appKey === 'actifit') return 'Actifit';
+      if (srcCtx.appKey === 'splinterlands') return 'Splinterlands';
+      if (srcCtx.appKey === '3speak') return '3Speak';
+      if (srcCtx.appKey === 'inleo') return 'InLeo';
+      if (srcCtx.appKey === 'liketu') return 'Liketu';
+      return 'Hive';
+    }
+
+    function getOriginalPostUrl(post) {
+      var permlink = post.permlink || '';
+      var author = post.author || '';
+      var dapp = detectFrontend(post);
+
+      if (post.url && post.url.indexOf('http') === 0) {
+        return post.url;
+      }
+
+      if (dapp === '3Speak' || post.isThreeSpeakVideo) {
+        return '[https://3speak.tv/watch?v=](https://3speak.tv/watch?v=)' + encodeURIComponent(author + '/' + permlink);
+      }
+
+      if (dapp === 'InLeo' || post.category === 'hive-167922') {
+        return '[https://inleo.io/](https://inleo.io/)@' + encodeURIComponent(author) + '/' + encodeURIComponent(permlink);
+      }
+      if (dapp === 'Ecency') {
+        return '[https://ecency.com/](https://ecency.com/)@' + encodeURIComponent(author) + '/' + encodeURIComponent(permlink);
+      }
+      if (dapp === 'Liketu') {
+        return '[https://liketu.com/](https://liketu.com/)@' + encodeURIComponent(author) + '/' + encodeURIComponent(permlink);
+      }
+
+      if (post.url && post.url.charAt(0) === '/') {
+        return '[https://peakd.com](https://peakd.com)' + post.url;
+      }
+
+      return '[https://peakd.com/](https://peakd.com/)@' + encodeURIComponent(author) + '/' + encodeURIComponent(permlink);
+    }
+
+    function learnFeedback(item, delta, rerankNow) {
+      var shouldRerank = rerankNow !== false;
+      var taste = loadTaste();
+      var key = item.post.author + '/' + item.post.permlink;
+      var srcCtx = getPostSourceContext(item.post);
+      var isGenericApp = srcCtx.appKey === 'actifit' || srcCtx.appKey === 'splinterlands' || isBoilerplateAppPost(item.post, srcCtx);
+      var appTermPenalties = {
+        actifit: 1,
+        steps: 1,
+        step: 1,
+        activity: 1,
+        walking: 1,
+        jogging: 1,
+        splinterlands: 1,
+        battle: 1,
+        brawl: 1,
+        gladius: 1,
+        summoner: 1,
+        mana: 1,
+        ranked: 1
+      };
+
+      if (delta > 0) {
+        taste.liked[key] = true;
+        delete taste.disliked[key];
+      } else {
+        taste.disliked[key] = true;
+        delete taste.liked[key];
+      }
+
+      if (srcCtx.appKey && srcCtx.appKey !== 'peakd' && srcCtx.appKey !== 'ecency' && srcCtx.appKey !== 'hive' && srcCtx.appKey !== 'hiveblog') {
+        var prevAppW = taste.appWeights[srcCtx.appKey] || 0;
+        var appDelta = delta < 0 ? (isGenericApp ? delta * 6.0 : delta * 3.0) : delta * 1.2;
+        taste.appWeights[srcCtx.appKey] = Math.max(-18, Math.min(12, prevAppW + appDelta));
+      }
+
+      if (srcCtx.category && srcCtx.category.indexOf('hive-') !== 0) {
+        var prevCatW = taste.categoryWeights[srcCtx.category] || 0;
+        taste.categoryWeights[srcCtx.category] = Math.max(-12, Math.min(12, prevCatW + (delta * 1.8)));
+      }
+
+      if (srcCtx.author) {
+        var prevAuthW = taste.authorWeights[srcCtx.author] || 0;
+        taste.authorWeights[srcCtx.author] = Math.max(-12, Math.min(12, prevAuthW + (delta * 1.5)));
+      }
+
+      var unique = {};
+      for (var i = 0; i < item.tokens.length; i++) {
+        var tk = item.tokens[i];
+        if (STOP_WORDS[tk]) continue;
+        unique[tk] = true;
+      }
+
+      for (var term in unique) {
+        if (!Object.prototype.hasOwnProperty.call(unique, term)) continue;
+        var prev = taste.weights[term] || 0;
+        var termDelta = delta * 0.6;
+        if (delta < 0 && appTermPenalties[term]) {
+          termDelta = delta * 2.4;
+        }
+        taste.weights[term] = Math.max(-12, Math.min(12, prev + termDelta));
+      }
+
+      saveTaste(taste);
+      if (shouldRerank) {
+        rerankAndRender();
+      }
+    }
+
+    function applyTasteAdjustment(baseScore, tokens, postKey, post) {
+      var taste = loadTaste();
+      if (postKey && taste.disliked[postKey]) {
+        return { score: -9999, hiddenByApp: false };
+      }
+
+      var adj = 0;
+      if (post) {
+        var srcCtx = getPostSourceContext(post);
+        var appW = srcCtx.appKey ? (taste.appWeights[srcCtx.appKey] || 0) : 0;
+        if (appW < 0) {
+          if (appState.hideDownvotedApps && appW <= -2.5) {
+            return { score: -9999, hiddenByApp: true };
+          }
+          adj += appW * 2.5;
+        } else if (appW > 0) {
+          adj += appW * 1.1;
+        }
+
+        if (srcCtx.category && taste.categoryWeights[srcCtx.category]) {
+          adj += taste.categoryWeights[srcCtx.category] * 1.4;
+        }
+        if (srcCtx.author && taste.authorWeights[srcCtx.author]) {
+          adj += taste.authorWeights[srcCtx.author] * 1.3;
+        }
+      }
+
+      var seen = {};
+      for (var i = 0; i < tokens.length; i++) {
+        var t = tokens[i];
+        if (seen[t]) continue;
+        seen[t] = true;
+        if (taste.weights[t]) {
+          adj += taste.weights[t];
+        }
+      }
+
+      if (postKey && taste.liked[postKey]) {
+        adj += 2.5;
+      }
+
+      return { score: Math.max(0, baseScore + adj), hiddenByApp: false };
+    }
+
+    function fetchUserActivityVectors(username, months, options) {
+      var opts = options || {};
+      var includeVotes = opts.includeVotes !== false;
+      var windowMonths = months || 24;
+      var windowMs = windowMonths * 30.5 * 24 * 60 * 60 * 1000;
+      var cutoff = Date.now() - windowMs;
+      var cleanUser = stripLeadingAt(username);
+      var key = 'taste_vectors_' + cleanUser + '_' + windowMonths + 'm_v' + (includeVotes ? '1' : '0');
+
+      return loadNectarCached(key, 30 * 60 * 1000, 120 * 60 * 1000, function () {
+        var termWeights = {};
+        var engagedRefs = [];
+        var seenPostRefs = {};
+        var maxPages = 15;
+        var pageSize = 500;
+        var startSeq = -1;
+        var pagesFetched = 0;
+        var reachedCutoff = false;
+
+        function addTermWeight(term, w) {
+          if (!term || STOP_WORDS[term]) return;
+          termWeights[term] = (termWeights[term] || 0) + w;
+        }
+
+        function registerRef(author, permlink, weight) {
+          if (!author || !permlink) return;
+          var refKey = author + '/' + permlink;
+          if (!seenPostRefs[refKey]) {
+            seenPostRefs[refKey] = true;
+            engagedRefs.push({ author: author, permlink: permlink, weight: weight });
+          }
+        }
+
+        function fetchPage() {
+          if (pagesFetched >= maxPages || reachedCutoff) {
+            return Promise.resolve();
+          }
+          pagesFetched++;
+          setStatus('Scanning ' + windowMonths + '-month history for @' + username + ' (batch ' + pagesFetched + ')...', false);
+
+          return hiveCall('condenser_api.get_account_history', [username, startSeq, pageSize]).then(function (entries) {
+            if (!Array.isArray(entries) || entries.length === 0) {
+              return;
+            }
+
+            var oldestSeq = entries[0][0];
+            for (var i = entries.length - 1; i >= 0; i--) {
+              var item = entries[i];
+              var tx = item[1];
+              var ts = Date.parse(tx.timestamp + 'Z');
+              if (!isNaN(ts) && ts < cutoff) {
+                reachedCutoff = true;
+                break;
+              }
+
+              var op = tx.op;
+              var opType = op[0];
+              var opData = op[1];
+
+              if (opType === 'vote' && opData.voter === username) {
+                if (!includeVotes) continue;
+                var pct = (opData.weight || 0) / 10000;
+                if (pct > 0) {
+                  registerRef(opData.author, opData.permlink, 1.5 * pct);
+                } else if (pct < 0) {
+                  var downKey = opData.author + '/' + opData.permlink;
+                  seenPostRefs[downKey] = true;
+                }
+              } else if (opType === 'comment') {
+                if (opData.author === username) {
+                  if (!opData.parent_author) {
+                    var ownTokens = tokenize((opData.title || '') + ' ' + (opData.body || '').slice(0, 600));
+                    for (var o = 0; o < ownTokens.length; o++) {
+                      addTermWeight(ownTokens[o], 2.5);
+                    }
+                    seenPostRefs[username + '/' + opData.permlink] = true;
+                  } else {
+                    registerRef(opData.parent_author, opData.parent_permlink, 2.2);
+                    var replyTokens = tokenize((opData.body || '').slice(0, 400));
+                    for (var r = 0; r < replyTokens.length; r++) {
+                      addTermWeight(replyTokens[r], 1.2);
+                    }
+                  }
+                } else if (opData.parent_author === username) {
+                  registerRef(opData.author, opData.permlink, 1.4);
+                }
+              } else if (opType === 'custom_json' && opData.id === 'follow') {
+                try {
+                  var parsed = JSON.parse(opData.json);
+                  if (Array.isArray(parsed) && parsed[0] === 'reblog' && parsed[1]) {
+                    var rb = parsed[1];
+                    if (rb.account === username && rb.author && rb.permlink) {
+                      registerRef(rb.author, rb.permlink, 3.0);
+                    }
+                  }
+                } catch (e) {}
               }
             }
-          }
 
-          var batchSize = 25;
-          var batches = [];
-          for (var b = 0; b < authorsToCheck.length; b += batchSize) {
-            batches.push(authorsToCheck.slice(b, b + batchSize));
-          }
+            if (oldestSeq <= 0 || reachedCutoff || entries.length < pageSize) {
+              return;
+            }
+            startSeq = oldestSeq - 1;
+            return fetchPage();
+          });
+        }
 
-          return Promise.all(batches.map(function (batch) {
-            return hiveCall('condenser_api.get_accounts', [batch])
-              .then(function (accs) {
-                for (var k = 0; k < (accs || []).length; k++) {
-                  var acc = accs[k];
-                  if (acc && acc.name) {
-                    var cTs = acc.created ? (Date.parse(String(acc.created).replace(/Z$/, '') + 'Z') || 0) : 0;
-                    accountCreatedCache[stripLeadingAt(acc.name)] = cTs;
+        return fetchPage().then(function () {
+          var sample = engagedRefs.slice(0, 35);
+          if (sample.length === 0) {
+            return { termWeights: termWeights, seenPostRefs: seenPostRefs };
+          }
+          setStatus('Extracting interests from ' + sample.length + ' engaged posts...', false);
+
+          return Promise.all(sample.map(function (ref) {
+            return hiveCall('condenser_api.get_content', [ref.author, ref.permlink])
+              .then(function (post) {
+                if (!post || !post.author) return;
+                var pTokens = extractPostTokens(post);
+                var unique = {};
+                for (var j = 0; j < pTokens.length; j++) {
+                  unique[pTokens[j]] = true;
+                }
+                for (var tk in unique) {
+                  if (Object.prototype.hasOwnProperty.call(unique, tk)) {
+                    addTermWeight(tk, ref.weight);
                   }
                 }
               })
               .catch(function () {});
           })).then(function () {
+            return { termWeights: termWeights, seenPostRefs: seenPostRefs };
+          });
+        });
+      });
+    }
+
+    function fetchCandidatePosts(months) {
+      var windowMonths = months || 24;
+      var obs = getConnectedUser();
+      var cacheKey = 'candidate_posts_' + windowMonths + 'm_' + (obs || 'guest');
+
+      return loadNectarCached(cacheKey, 15 * 60 * 1000, 60 * 60 * 1000, function () {
+        var windowMs = windowMonths * 30.5 * 24 * 60 * 60 * 1000;
+        var cutoff = Date.now() - windowMs;
+        var merged = [];
+        var seen = {};
+        var calls = [
+          hiveCall('bridge.get_ranked_posts', { sort: 'trending', tag: '', limit: 20, observer: obs || '' }).catch(function () { return []; }),
+          hiveCall('bridge.get_ranked_posts', { sort: 'hot', tag: '', limit: 20, observer: obs || '' }).catch(function () { return []; }),
+          hiveCall('bridge.get_ranked_posts', { sort: 'created', tag: '', limit: 20, observer: obs || '' }).catch(function () { return []; }),
+          hiveCall('bridge.get_ranked_posts', { sort: 'payout', tag: '', limit: 20, observer: obs || '' }).catch(function () { return []; })
+        ];
+
+        return Promise.all(calls).then(function (groups) {
+          for (var g = 0; g < groups.length; g++) {
+            var list = groups[g] || [];
+            for (var i = 0; i < list.length; i++) {
+              var p = list[i];
+              if (!p || !p.author || !p.permlink) continue;
+              if (isUserMuted(p.author)) continue;
+              var createdMs = Date.parse(p.created + 'Z');
+              if (!isNaN(createdMs) && createdMs < cutoff) continue;
+              var key = p.author + '/' + p.permlink;
+              if (!seen[key]) {
+                seen[key] = true;
+                merged.push(p);
+              }
+            }
+          }
+          return merged;
+        });
+      });
+    }
+
+    function fetchAccountCreatedDates(authors) {
+      var unique = [];
+      var uncached = [];
+      var out = {};
+      for (var i = 0; i < authors.length; i++) {
+        var u = stripLeadingAt(authors[i]);
+        if (!u) continue;
+        if (unique.indexOf(u) === -1) unique.push(u);
+        if (typeof accountCreatedCache[u] === 'number') {
+          out[u] = accountCreatedCache[u];
+        } else if (uncached.indexOf(u) === -1) {
+          uncached.push(u);
+        }
+      }
+      if (!uncached.length) return Promise.resolve(out);
+
+      var batches = [];
+      for (var b = 0; b < uncached.length; b += 40) {
+        batches.push(uncached.slice(b, b + 40));
+      }
+
+      return Promise.all(batches.map(function (batch) {
+        return hiveCall('condenser_api.get_accounts', [batch])
+          .then(function (accs) {
+            for (var j = 0; j < (accs || []).length; j++) {
+              var acc = accs[j];
+              if (!acc || !acc.name) continue;
+              var createdMs = Date.parse(String(acc.created || '').replace(/Z$/, '') + 'Z');
+              if (!isNaN(createdMs) && createdMs > 0) {
+                accountCreatedCache[acc.name] = createdMs;
+                out[acc.name] = createdMs;
+              }
+            }
+          })
+          .catch(function () {});
+      })).then(function () {
+        return out;
+      });
+    }
+
+    function fetchNewUserPosts(months, filterQuery) {
+      var windowMonths = months || 12;
+      var obs = getConnectedUser();
+      var cacheKey = 'new_user_posts_v1_' + windowMonths + 'm_' + (obs || 'guest');
+
+      return loadNectarCached(cacheKey, 15 * 60 * 1000, 60 * 60 * 1000, function () {
+        var windowMs = windowMonths * 30.5 * 24 * 60 * 60 * 1000;
+        var cutoff = Date.now() - windowMs;
+        var merged = [];
+        var seen = {};
+        var calls = [
+          hiveCall('bridge.get_ranked_posts', { sort: 'created', tag: '', limit: 20, observer: obs || '' }).catch(function () { return []; }),
+          hiveCall('bridge.get_ranked_posts', { sort: 'created', tag: 'introduceyourself', limit: 20, observer: obs || '' }).catch(function () { return []; }),
+          hiveCall('bridge.get_ranked_posts', { sort: 'created', tag: 'newbie', limit: 20, observer: obs || '' }).catch(function () { return []; }),
+          hiveCall('bridge.get_ranked_posts', { sort: 'created', tag: 'hive', limit: 20, observer: obs || '' }).catch(function () { return []; }),
+          hiveCall('bridge.get_ranked_posts', { sort: 'hot', tag: 'introduceyourself', limit: 20, observer: obs || '' }).catch(function () { return []; })
+        ];
+
+        return Promise.all(calls).then(function (groups) {
+          var authors = [];
+          for (var g = 0; g < groups.length; g++) {
+            var list = groups[g] || [];
+            for (var i = 0; i < list.length; i++) {
+              var p = list[i];
+              if (!p || !p.author || !p.permlink || p.parent_author) continue;
+              if (isUserMuted(p.author)) continue;
+              var key = p.author + '/' + p.permlink;
+              if (!seen[key]) {
+                seen[key] = true;
+                merged.push(p);
+                if (authors.indexOf(p.author) === -1) authors.push(p.author);
+              }
+            }
+          }
+          return fetchAccountCreatedDates(authors).then(function (createdMap) {
             var newUserPosts = [];
-            for (var c = 0; c < candidates.length; c++) {
-              var post = candidates[c];
-              var aKey = stripLeadingAt(post.author);
-              var createdTs = accountCreatedCache[aKey] || 0;
-              if (createdTs >= cutoffCreatedTs) {
+            for (var j = 0; j < merged.length; j++) {
+              var post = merged[j];
+              var accCreated = createdMap[stripLeadingAt(post.author)];
+              if (accCreated && accCreated >= cutoff) {
+                post._authorJoinedMs = accCreated;
                 newUserPosts.push(post);
               }
             }
             return newUserPosts;
           });
         });
-      }).then(function (pool) {
-        var taste = loadTaste();
-        var scored = [];
-        for (var i = 0; i < pool.length; i++) {
-          var p = pool[i];
-          if (!p || isUserMuted(p.author)) continue;
-          var key = p.author + '/' + p.permlink;
-          if (taste.disliked[key]) continue;
-
-          if (terms.length > 0) {
-            var hay = (String(p.title || '') + ' ' + String(p.body || '').slice(0, 1500) + ' ' + String(p.category || '') + ' ' + String(p.author || '')).toLowerCase();
-            var matchedAny = false;
-            for (var t = 0; t < terms.length; t++) {
-              if (hasWholeWordMatch(hay, terms[t])) {
-                matchedAny = true;
-                break;
-              }
-            }
-            if (!matchedAny) continue;
+      }).then(function (posts) {
+        var q = String(filterQuery || '').trim().toLowerCase();
+        if (!q) return posts;
+        var qTokens = tokenize(q);
+        return (posts || []).filter(function (p) {
+          var hay = ((p.title || '') + ' ' + (p.body || '').slice(0, 1200) + ' ' + (p.category || '') + ' ' + (p.author || '')).toLowerCase();
+          if (qTokens.length === 0) return hay.indexOf(q) !== -1;
+          for (var k = 0; k < qTokens.length; k++) {
+            if (hay.indexOf(qTokens[k]) !== -1) return true;
           }
-
-          var ts = Date.parse(String(p.created || '').replace(/Z$/, '') + 'Z') || 0;
-          var ageDays = Math.max(0, (Date.now() - ts) / 86400000);
-          var recencyBoost = Math.max(0, 12 - ageDays * 0.5);
-          var ev = scorePostAgainstTaste(p, taste, terms);
-
-          scored.push({
-            post: p,
-            tokens: ev.tokens,
-            matched: ev.matched,
-            baseScore: recencyBoost + 6,
-            finalScore: recencyBoost + 6 + ev.score,
-            timestamp: ts,
-            isLiked: ev.isLiked,
-            personalized: true
-          });
-        }
-        return scored;
+          return false;
+        });
       });
     }
 
-    function fetchUserActivityPosts(username, months) {
-      var cleanUser = stripLeadingAt(username);
-      var windowMonths = months || 24;
-      var windowMs = windowMonths * 30.5 * 24 * 60 * 60 * 1000;
-      var cutoff = Date.now() - windowMs;
+    function runNewUsersDiscovery(filterQuery) {
+      var windowMonths = 12;
+      var q = String(filterQuery || '').trim();
+      setStatus('Finding articles written by Hive accounts created in the past 12 months...', false);
 
-      return loadNectarCached('user_activity_v1_' + cleanUser + '_' + windowMonths + 'm', 10 * 60 * 1000, 30 * 60 * 1000, function () {
-        return Promise.all([
-          hiveCall('condenser_api.get_account_history', [cleanUser, -1, 400, 3]).catch(function () { return []; }),
-          hiveCall('bridge.get_account_posts', { sort: 'blog', account: cleanUser, limit: 25 }).catch(function () { return []; }),
-          hiveCall('bridge.get_account_posts', { sort: 'comments', account: cleanUser, limit: 25 }).catch(function () { return []; })
-        ]).then(function (res) {
-          var hist = Array.isArray(res[0]) ? res[0] : [];
-          var blogPosts = Array.isArray(res[1]) ? res[1] : [];
-          var commentPosts = Array.isArray(res[2]) ? res[2] : [];
+      return fetchNewUserPosts(windowMonths, q).then(function (posts) {
+        var taste = loadTaste();
+        var scored = [];
+        for (var i = 0; i < posts.length; i++) {
+          var p = posts[i];
+          if (isUserMuted(p.author)) continue;
+          var key = p.author + '/' + p.permlink;
+          var pTokens = extractPostTokens(p);
+          var joinedDaysAgo = p._authorJoinedMs
+            ? Math.max(0, Math.floor((Date.now() - p._authorJoinedMs) / (1000 * 60 * 60 * 24)))
+            : 180;
+          var freshnessBonus = Math.max(0.5, 4 - (joinedDaysAgo / 100));
+          var adjusted = applyTasteAdjustment(freshnessBonus, pTokens, key, p);
+          if (adjusted.score < 0) continue;
 
-          var refs = [];
-          var seenRef = {};
-          var votedKeys = {};
-          var rebloggedKeys = {};
-          var commentedKeys = {};
-          var authoredKeys = {};
+          scored.push({
+            post: p,
+            tokens: pTokens,
+            matched: ['newcomer (' + joinedDaysAgo + 'd old)'],
+            baseScore: freshnessBonus,
+            finalScore: adjusted.score,
+            timestamp: Date.parse(p.created + 'Z') || 0,
+            isLiked: !!taste.liked[key],
+            personalized: false
+          });
+        }
 
-          function addRef(a, p, sourceType, weightBoost) {
-            var auth = stripLeadingAt(a);
-            var perm = String(p || '').trim();
-            if (!auth || !perm) return;
-            var k = auth + '/' + perm;
-            if (sourceType === 'vote') votedKeys[k] = true;
-            if (sourceType === 'reblog') rebloggedKeys[k] = true;
-            if (sourceType === 'comment') commentedKeys[k] = true;
-            if (sourceType === 'author') authoredKeys[k] = true;
+        appState.results = scored;
+        appState.visibleCount = 25;
+        rerankAndRender();
 
-            if (!seenRef[k]) {
-              seenRef[k] = { author: auth, permlink: perm, boost: weightBoost || 2 };
-              refs.push(seenRef[k]);
-            } else {
-              seenRef[k].boost += (weightBoost || 1);
+        if (scored.length === 0) {
+          setStatus(
+            q
+              ? 'No recent posts found from new Hive users (<12 months) matching "' + q + '".'
+              : 'No recent posts found from new Hive users (<12 months) right now.',
+            false
+          );
+        } else {
+          setStatus(
+            'Found ' + scored.length + ' articles by Hive users who joined within the past 12 months' + (q ? ' matching "' + q + '"' : '') + '.',
+            false
+          );
+          syncVotesForRenderedPosts(appState.results);
+        }
+      });
+    }
+
+    function buildPersonalFeed(username) {
+      var windowMonths = 24;
+      setStatus('Building 24-month personalized feed for @' + username + '...', false);
+
+      return Promise.all([
+        fetchUserActivityVectors(username, windowMonths, { includeVotes: true }),
+        fetchCandidatePosts(windowMonths)
+      ]).then(function (results) {
+        var profile = results[0];
+        var candidates = results[1];
+        var termWeights = profile.termWeights;
+        var seenPostRefs = profile.seenPostRefs;
+        var taste = loadTaste();
+        var scored = [];
+
+        for (var i = 0; i < candidates.length; i++) {
+          var p = candidates[i];
+          if (isUserMuted(p.author)) continue;
+          var key = p.author + '/' + p.permlink;
+          if (seenPostRefs[key] || p.author === username) continue;
+
+          var pTokens = extractPostTokens(p);
+          var score = 0;
+          var matched = [];
+          var seenTerm = {};
+
+          for (var j = 0; j < pTokens.length; j++) {
+            var tk = pTokens[j];
+            if (seenTerm[tk]) continue;
+            seenTerm[tk] = true;
+            if (termWeights[tk]) {
+              score += termWeights[tk];
+              matched.push(tk);
             }
           }
 
-          for (var i = hist.length - 1; i >= 0; i--) {
-            var item = hist[i];
-            if (!Array.isArray(item) || item.length < 2) continue;
-            var tx = item[1] || {};
-            var ts = tx.timestamp ? (Date.parse(String(tx.timestamp).replace(/Z$/, '') + 'Z') || 0) : 0;
-            if (ts && ts < cutoff) continue;
-            var op = tx.op;
-            if (!op) continue;
-            var opType = Array.isArray(op) ? op[0] : op.type;
-            var opData = Array.isArray(op) ? op[1] : op.value;
-            if (!opData) continue;
+          if (score === 0) score = 0.25;
+          var adjusted = applyTasteAdjustment(score, pTokens, key, p);
+          if (adjusted.score < 0) continue;
 
-            if (opType === 'vote' || opType === 'vote_operation') {
-              if (stripLeadingAt(opData.voter) === cleanUser && Number(opData.weight || 0) > 0) {
-                addRef(opData.author, opData.permlink, 'vote', 3);
-              }
-            } else if (opType === 'comment' || opType === 'comment_operation') {
-              if (stripLeadingAt(opData.author) === cleanUser) {
-                if (!opData.parent_author) {
-                  addRef(opData.author, opData.permlink, 'author', 2.5);
-                } else {
-                  addRef(opData.parent_author, opData.permlink, 'comment', 2.5);
-                }
-              }
-            } else if (opType === 'custom_json' || opType === 'custom_json_operation') {
-              if (opData.id === 'follow') {
+          scored.push({
+            post: p,
+            tokens: pTokens,
+            matched: matched.slice(0, 6),
+            baseScore: score,
+            finalScore: adjusted.score,
+            timestamp: Date.parse(p.created + 'Z') || 0,
+            isLiked: !!taste.liked[key],
+            personalized: true
+          });
+        }
+
+        appState.results = scored;
+        appState.visibleCount = 25;
+        rerankAndRender();
+        setStatus('Loaded ' + scored.length + ' personalized recommendations from the past 24 months for @' + username + '.', false);
+        syncVotesForRenderedPosts(appState.results);
+      });
+    }
+
+    function fetchUserRecommendations(username) {
+      var maxPages = 10;
+      var pageSize = 500;
+      var startSeq = -1;
+      var pagesFetched = 0;
+      var interactions = {};
+      var orderedKeys = [];
+      var target = stripLeadingAt(username);
+
+      function addInteraction(author, permlink, actionLabel, weight, timestamp) {
+        if (!author || !permlink) return;
+        if (isUserMuted(author)) return;
+        var key = author + '/' + permlink;
+        if (!interactions[key]) {
+          interactions[key] = {
+            author: author,
+            permlink: permlink,
+            actions: {},
+            weight: 0,
+            timestamp: timestamp || ''
+          };
+          orderedKeys.push(key);
+        }
+        interactions[key].actions[actionLabel] = true;
+        interactions[key].weight += weight;
+        if (timestamp && (!interactions[key].timestamp || timestamp > interactions[key].timestamp)) {
+          interactions[key].timestamp = timestamp;
+        }
+      }
+
+      function fetchPage() {
+        if (pagesFetched >= maxPages || orderedKeys.length >= 60) {
+          return Promise.resolve();
+        }
+        pagesFetched++;
+        setStatus('Scanning @' + target + ' activity (batch ' + pagesFetched + ')...', false);
+
+        return hiveCall('condenser_api.get_account_history', [target, startSeq, pageSize])
+          .then(function (entries) {
+            if (!Array.isArray(entries) || entries.length === 0) return;
+
+            var oldestSeq = entries[0][0];
+            for (var i = entries.length - 1; i >= 0; i--) {
+              var item = entries[i];
+              var tx = item[1];
+              var op = tx.op;
+              var opType = op[0];
+              var opData = op[1];
+              var ts = tx.timestamp || '';
+
+              if (opType === 'vote' && opData.voter === target && (opData.weight || 0) > 0) {
+                var pct = Math.round((opData.weight || 0) / 100);
+                addInteraction(opData.author, opData.permlink, 'Upvoted (' + pct + '%)', 2.0, ts);
+              } else if (opType === 'comment' && opData.author === target && opData.parent_author) {
+                addInteraction(opData.parent_author, opData.parent_permlink, 'Commented', 2.5, ts);
+              } else if (opType === 'custom_json' && opData.id === 'follow') {
                 try {
-                  var parsed = typeof opData.json === 'string' ? JSON.parse(opData.json) : opData.json;
+                  var parsed = JSON.parse(opData.json);
                   if (Array.isArray(parsed) && parsed[0] === 'reblog' && parsed[1]) {
-                    addRef(parsed[1].author, parsed[1].permlink, 'reblog', 3.5);
+                    var rb = parsed[1];
+                    if (rb.account === target && rb.author && rb.permlink) {
+                      addInteraction(rb.author, rb.permlink, 'Reblogged', 3.0, ts);
+                    }
                   }
                 } catch (e) {}
               }
             }
-          }
 
-          for (var b = 0; b < blogPosts.length; b++) {
-            var bp = blogPosts[b];
-            if (bp && bp.author && bp.permlink && !bp.parent_author) {
-              var isReblog = stripLeadingAt(bp.author) !== cleanUser;
-              addRef(bp.author, bp.permlink, isReblog ? 'reblog' : 'author', isReblog ? 3.5 : 2.5);
-            }
-          }
-
-          for (var c = 0; c < commentPosts.length; c++) {
-            var cp = commentPosts[c];
-            if (cp && cp.author && cp.permlink) {
-              addRef(cp.parent_author || cp.author, cp.permlink, 'comment', 2.5);
-            }
-          }
-
-          refs.sort(function (a, b) { return b.boost - a.boost; });
-          var topRefs = refs.slice(0, 35);
-
-          return Promise.all(topRefs.map(function (r) {
-            return hiveCall('bridge.get_post', { author: r.author, permlink: r.permlink })
-              .catch(function () { return hiveCall('condenser_api.get_content', [r.author, r.permlink]); })
-              .then(function (p) {
-                if (!p || !p.author || !p.permlink) return null;
-                if (p.parent_author) {
-                  return hiveCall('bridge.get_post', { author: p.root_author || p.parent_author, permlink: p.root_permlink || p.parent_permlink })
-                    .catch(function () { return p; });
-                }
-                return p;
-              })
-              .catch(function () { return null; });
-          })).then(function (hydrated) {
-            var posts = [];
-            var seenP = {};
-            for (var h = 0; h < hydrated.length; h++) {
-              var hp = hydrated[h];
-              if (!hp || !hp.author || !hp.permlink || hp.parent_author) continue;
-              if (isUserMuted(hp.author)) continue;
-              var hk = hp.author + '/' + hp.permlink;
-              if (seenP[hk]) continue;
-              seenP[hk] = true;
-              posts.push(hp);
-            }
-            return {
-              posts: posts,
-              votedKeys: votedKeys,
-              rebloggedKeys: rebloggedKeys,
-              commentedKeys: commentedKeys,
-              authoredKeys: authoredKeys
-            };
+            if (oldestSeq <= 0 || orderedKeys.length >= 60 || entries.length < pageSize) return;
+            startSeq = oldestSeq - 1;
+            return fetchPage();
           });
-        });
-      });
-    }
-
-    function fetchSearchCandidatePosts(query, months) {
-      var windowMonths = months || 24;
-      var obs = getConnectedUser();
-      var terms = tokenize(query);
-      var primaryTag = terms[0] || '';
-      var cacheKey = 'search_pool_v1_' + windowMonths + 'm_' + (primaryTag || 'general');
-
-      return loadNectarCached(cacheKey, 10 * 60 * 1000, 30 * 60 * 1000, function () {
-        var calls = [
-          hiveCall('bridge.get_ranked_posts', { sort: 'trending', tag: primaryTag, limit: 20, observer: obs || '' }).catch(function () { return []; }),
-          hiveCall('bridge.get_ranked_posts', { sort: 'hot', tag: primaryTag, limit: 20, observer: obs || '' }).catch(function () { return []; }),
-          hiveCall('bridge.get_ranked_posts', { sort: 'created', tag: primaryTag, limit: 20, observer: obs || '' }).catch(function () { return []; })
-        ];
-        if (primaryTag) {
-          calls.push(hiveCall('bridge.get_ranked_posts', { sort: 'trending', tag: '', limit: 20, observer: obs || '' }).catch(function () { return []; }));
-        }
-        return Promise.all(calls).then(function (groups) {
-          var out = [];
-          var seen = {};
-          for (var g = 0; g < groups.length; g++) {
-            var arr = groups[g] || [];
-            for (var i = 0; i < arr.length; i++) {
-              var p = arr[i];
-              if (!p || !p.author || !p.permlink || p.parent_author) continue;
-              if (isUserMuted(p.author)) continue;
-              var k = p.author + '/' + p.permlink;
-              if (seen[k]) continue;
-              seen[k] = true;
-              out.push(p);
-            }
-          }
-          return out;
-        });
-      });
-    }
-
-    function runSearchTermMode(query) {
-      var terms = tokenize(query);
-      if (terms.length === 0) {
-        resetDiscoverButtonState();
-        setStatus('Please enter a search term.', true);
-        return;
       }
 
-      var monthsWindow = appState.sort === 'newest' ? 6 : 24;
-      var windowMs = monthsWindow * 30.5 * 24 * 60 * 60 * 1000;
-      var cutoffTs = Date.now() - windowMs;
-      var obs = getConnectedUser();
-      var taste = loadTaste();
+      return fetchPage().then(function () {
+        var sampleKeys = orderedKeys.slice(0, 45);
+        if (sampleKeys.length === 0) {
+          appState.results = [];
+          renderCards([]);
+          setStatus('No recent upvotes, reblogs, or comments found for @' + target + '.', false);
+          return;
+        }
 
-      var activityPromise = obs
-        ? fetchUserActivityPosts(obs, monthsWindow).catch(function () {
-            return { posts: [], votedKeys: {}, rebloggedKeys: {}, commentedKeys: {}, authoredKeys: {} };
+        setStatus('Loading ' + sampleKeys.length + ' posts recommended by @' + target + '...', false);
+
+        return Promise.all(sampleKeys.map(function (key) {
+          var rec = interactions[key];
+          return hiveCall('condenser_api.get_content', [rec.author, rec.permlink])
+            .then(function (post) {
+              if (!post || !post.author || post.parent_author) return null;
+              return { post: post, rec: rec };
+            })
+            .catch(function () { return null; });
+        })).then(function (loaded) {
+          var taste = loadTaste();
+          var items = [];
+          for (var i = 0; i < loaded.length; i++) {
+            var entry = loaded[i];
+            if (!entry) continue;
+            var p = entry.post;
+            if (isUserMuted(p.author)) continue;
+            var rec = entry.rec;
+            var pKey = p.author + '/' + p.permlink;
+            var pTokens = extractPostTokens(p);
+            var actionLabels = Object.keys(rec.actions);
+            var adjusted = applyTasteAdjustment(rec.weight, pTokens, pKey, p);
+            if (adjusted.score < 0) continue;
+
+            items.push({
+              post: p,
+              tokens: pTokens,
+              matched: actionLabels,
+              baseScore: rec.weight,
+              finalScore: adjusted.score,
+              timestamp: Date.parse(p.created + 'Z') || 0,
+              isLiked: !!taste.liked[pKey],
+              personalized: false
+            });
+          }
+
+          appState.results = items;
+          appState.visibleCount = 25;
+          rerankAndRender();
+          setStatus('Loaded ' + items.length + ' posts upvoted, reblogged, or commented on by @' + target + '.', false);
+          syncVotesForRenderedPosts(appState.results);
+        });
+      });
+    }
+
+    function queryHiveSearchApi(searchString, maxItems) {
+      var endpoint = '[https://api.hive.blog](https://api.hive.blog)';
+      var collected = [];
+      var seen = {};
+      var scrollId = null;
+      var maxPages = 3;
+      var pages = 0;
+
+      function fetchNext() {
+        if (pages >= maxPages || collected.length >= maxItems) {
+          return Promise.resolve(collected);
+        }
+        pages++;
+
+        var paramsObj = { q: searchString };
+        if (scrollId) paramsObj.scroll_id = scrollId;
+
+        var payload = JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'search-api.find_text',
+          params: paramsObj,
+          id: pages
+        });
+
+        var controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        var timeoutId = setTimeout(function () {
+          if (controller) controller.abort();
+        }, 7000);
+
+        return fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+          signal: controller ? controller.signal : undefined
+        })
+          .then(function (res) {
+            clearTimeout(timeoutId);
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            return res.json();
           })
-        : Promise.resolve({ posts: [], votedKeys: {}, rebloggedKeys: {}, commentedKeys: {}, authoredKeys: {} });
-
-      Promise.all([
-        fetchSearchCandidatePosts(query, monthsWindow),
-        fetchThreeSpeakSearchPosts(monthsWindow, query),
-        activityPromise
-      ]).then(function (res) {
-        var hivePool = Array.isArray(res[0]) ? res[0] : [];
-        var speakPool = Array.isArray(res[1]) ? res[1] : [];
-        var act = res[2] || { posts: [], votedKeys: {}, rebloggedKeys: {}, commentedKeys: {}, authoredKeys: {} };
-
-        var combined = [];
-        var seen = {};
-        function addPost(p) {
-          if (!p || !p.author || !p.permlink || p.parent_author) return;
-          if (isUserMuted(p.author)) return;
-          var key = p.author + '/' + p.permlink;
-          if (seen[key]) return;
-          if (p.created) {
-            var pTs = Date.parse(String(p.created).replace(/Z$/, '') + 'Z');
-            if (!isNaN(pTs) && pTs < cutoffTs) return;
-          }
-          seen[key] = true;
-          combined.push(p);
-        }
-
-        for (var i = 0; i < hivePool.length; i++) addPost(hivePool[i]);
-        for (var s = 0; s < speakPool.length; s++) addPost(speakPool[s]);
-        for (var a = 0; a < (act.posts || []).length; a++) addPost(act.posts[a]);
-
-        var scored = [];
-        for (var c = 0; c < combined.length; c++) {
-          var post = combined[c];
-          var key = post.author + '/' + post.permlink;
-          var ctx = getPostSourceContext(post);
-          var hay = (String(post.title || '') + ' ' + String(post.body || '').slice(0, 2000) + ' ' + String(post.category || '') + ' ' + String(post.author || '') + ' ' + ctx.tags.join(' ')).toLowerCase();
-
-          var matchCount = 0;
-          for (var t = 0; t < terms.length; t++) {
-            if (hasWholeWordMatch(hay, terms[t])) matchCount++;
-          }
-
-          var isBoostedByHistory = !!(
-            act.rebloggedKeys[key] ||
-            act.commentedKeys[key] ||
-            act.authoredKeys[key] ||
-            (appState.useVotingHistoryInSearch && act.votedKeys[key])
-          );
-
-          if (matchCount === 0 && !isBoostedByHistory) continue;
-
-          var ev = scorePostAgainstTaste(post, taste, terms);
-          var historyBoost = 0;
-          if (act.rebloggedKeys[key]) historyBoost += 8;
-          if (act.commentedKeys[key]) historyBoost += 6;
-          if (act.authoredKeys[key]) historyBoost += 5;
-          if (appState.useVotingHistoryInSearch && act.votedKeys[key]) historyBoost += 5;
-
-          var baseScore = matchCount * 10 + historyBoost;
-          var ts = Date.parse(String(post.created || '').replace(/Z$/, '') + 'Z') || 0;
-
-          scored.push({
-            post: post,
-            tokens: ev.tokens,
-            matched: ev.matched,
-            baseScore: baseScore,
-            finalScore: baseScore + ev.score,
-            timestamp: ts,
-            isLiked: ev.isLiked,
-            personalized: isBoostedByHistory
+          .then(function (data) {
+            if (!data || data.error || !data.result) return collected;
+            var hits = Array.isArray(data.result.results) ? data.result.results : [];
+            for (var i = 0; i < hits.length; i++) {
+              var hit = hits[i];
+              if (!hit || !hit.author || !hit.permlink) continue;
+              if (isUserMuted(hit.author)) continue;
+              var key = hit.author + '/' + hit.permlink;
+              if (!seen[key]) {
+                seen[key] = true;
+                collected.push(hit);
+              }
+            }
+            if (!data.result.scroll_id || hits.length === 0) {
+              return collected;
+            }
+            scrollId = data.result.scroll_id;
+            return fetchNext();
+          })
+          .catch(function () {
+            clearTimeout(timeoutId);
+            return collected;
           });
-        }
-
-        appState.results = scored;
-        appState.visibleCount = 25;
-        resetDiscoverButtonState();
-        rerankAndRender();
-        setStatus('Found ' + scored.length + ' result(s) for "' + query + '" (window: ' + monthsWindow + ' months).', false);
-      }).catch(function (err) {
-        resetDiscoverButtonState();
-        setStatus('Search failed: ' + (err && err.message ? err.message : 'Network error'), true);
-      });
-    }
-
-    function runUsernameMode(username) {
-      var cleanUser = stripLeadingAt(username);
-      if (!cleanUser) {
-        resetDiscoverButtonState();
-        setStatus('Please enter a Hive username.', true);
-        return;
       }
 
-      fetchUserActivityPosts(cleanUser, 24).then(function (act) {
-        var posts = act.posts || [];
+      return fetchNext();
+    }
+
+    function runSearchTerm(query) {
+      var qLower = query.toLowerCase();
+      var qTokens = tokenize(query);
+      if (qTokens.length === 0 && qLower.length >= 2) {
+        qTokens = [qLower];
+      }
+
+      var searchMonths = appState.sort === 'newest' ? 6 : 24;
+      var cutoff = Date.now() - (searchMonths * 30.5 * 24 * 60 * 60 * 1000);
+      var rawTag = qLower.replace(/[^a-z0-9-]/g, '');
+      var connectedUser = getConnectedUser();
+      var useVotingHistory = !!appState.useVotingHistoryInSearch;
+
+      var cacheKey = qLower + '|' + searchMonths + '|' + (connectedUser || 'guest') + '|vh:' + (useVotingHistory ? '1' : '0');
+
+      setStatus('Searching Hive posts & 3Speak videos (' + searchMonths + '-month window) for "' + query + '"...', false);
+
+      var personalProfilePromise = connectedUser
+        ? fetchUserActivityVectors(connectedUser, searchMonths, { includeVotes: useVotingHistory }).catch(function () {
+            return { termWeights: {}, seenPostRefs: {} };
+          })
+        : Promise.resolve({ termWeights: {}, seenPostRefs: {} });
+
+      var searchFetchPromise = searchCache[cacheKey]
+        ? Promise.resolve(searchCache[cacheKey])
+        : Promise.all([
+            queryHiveSearchApi(query, 90),
+            rawTag ? hiveCall('bridge.get_ranked_posts', { sort: 'created', tag: rawTag, limit: 20, observer: connectedUser || '' }).catch(function () { return []; }) : Promise.resolve([]),
+            rawTag ? hiveCall('bridge.get_ranked_posts', { sort: 'trending', tag: rawTag, limit: 20, observer: connectedUser || '' }).catch(function () { return []; }) : Promise.resolve([]),
+            fetchThreeSpeakSearchPosts(searchMonths, query),
+            fetchCandidatePosts(searchMonths)
+          ]).then(function (groups) {
+            var searchHits = groups[0] || [];
+            var tagCreated = groups[1] || [];
+            var tagTrending = groups[2] || [];
+            var threeSpeakPosts = groups[3] || [];
+            var fallbackPosts = groups[4] || [];
+
+            var merged = [];
+            var seen = {};
+
+            function addList(arr) {
+              for (var i = 0; i < arr.length; i++) {
+                var p = arr[i];
+                if (!p || !p.author || !p.permlink || p.parent_author) continue;
+                if (isUserMuted(p.author)) continue;
+                var key = p.author + '/' + p.permlink;
+                if (!seen[key]) {
+                  seen[key] = true;
+                  merged.push(p);
+                }
+              }
+            }
+
+            addList(searchHits);
+            addList(tagCreated);
+            addList(tagTrending);
+            addList(threeSpeakPosts);
+            addList(fallbackPosts);
+
+            searchCache[cacheKey] = merged;
+            return merged;
+          });
+
+      return Promise.all([searchFetchPromise, personalProfilePromise]).then(function (combined) {
+        var candidates = combined[0];
+        var profile = combined[1] || { termWeights: {}, seenPostRefs: {} };
+        var termWeights = profile.termWeights || {};
         var taste = loadTaste();
         var scored = [];
 
-        for (var i = 0; i < posts.length; i++) {
-          var p = posts[i];
-          var ev = scorePostAgainstTaste(p, taste, []);
-          var ts = Date.parse(String(p.created || '').replace(/Z$/, '') + 'Z') || 0;
-          var base = 10 + (posts.length - i) * 0.2;
+        for (var i = 0; i < candidates.length; i++) {
+          var p = candidates[i];
+          if (isUserMuted(p.author)) continue;
+          var key = p.author + '/' + p.permlink;
+          var createdMs = Date.parse(String(p.created || '').replace(/Z$/, '') + 'Z');
+          if (!isNaN(createdMs) && createdMs < cutoff) continue;
+
+          var titleLower = (p.title || '').toLowerCase();
+          var bodyLower = (p.body || '').toLowerCase();
+          var pTokens = extractPostTokens(p);
+
+          var matchScore = 0;
+          var matched = [];
+
+          if (hasWholeWordMatch(titleLower, qLower)) {
+            matchScore += 10;
+            matched.push(query);
+          } else if (hasWholeWordMatch(bodyLower, qLower)) {
+            matchScore += 5;
+            matched.push(query);
+          }
+
+          var tagList = [];
+          try {
+            var meta = typeof p.json_metadata === 'string' ? JSON.parse(p.json_metadata) : p.json_metadata;
+            if (meta && Array.isArray(meta.tags)) tagList = meta.tags;
+          } catch (e) {}
+
+          for (var tg = 0; tg < tagList.length; tg++) {
+            var tagVal = String(tagList[tg]).toLowerCase();
+            if (tagVal === qLower || (rawTag && tagVal === rawTag)) {
+              matchScore += 6;
+              if (matched.indexOf('#' + tagVal) === -1) matched.push('#' + tagVal);
+            }
+          }
+
+          for (var t = 0; t < qTokens.length; t++) {
+            var qt = qTokens[t];
+            if (hasWholeWordMatch(titleLower, qt)) {
+              matchScore += 4;
+              if (matched.indexOf(qt) === -1) matched.push(qt);
+            }
+            if (pTokens.indexOf(qt) !== -1) {
+              matchScore += 2.5;
+              if (matched.indexOf(qt) === -1) matched.push(qt);
+            }
+            if (hasWholeWordMatch(bodyLower, qt)) {
+              matchScore += 1.5;
+              if (matched.indexOf(qt) === -1) matched.push(qt);
+            }
+          }
+
+          if (matchScore === 0) continue;
+
+          var interestBoost = 0;
+          var seenTerm = {};
+          for (var j = 0; j < pTokens.length; j++) {
+            var tk = pTokens[j];
+            if (seenTerm[tk]) continue;
+            seenTerm[tk] = true;
+            if (termWeights[tk]) {
+              interestBoost += Math.min(termWeights[tk], 3.0) * 0.45;
+            }
+          }
+
+          var baseWithInterest = matchScore + interestBoost;
+          var adjusted = applyTasteAdjustment(baseWithInterest, pTokens, key, p);
+          if (adjusted.score < 0) continue;
+
           scored.push({
             post: p,
-            tokens: ev.tokens,
-            matched: ev.matched,
-            baseScore: base,
-            finalScore: base + ev.score,
-            timestamp: ts,
-            isLiked: ev.isLiked,
-            personalized: true
+            tokens: pTokens,
+            matched: matched.slice(0, 6),
+            baseScore: baseWithInterest,
+            finalScore: adjusted.score,
+            timestamp: isNaN(createdMs) ? 0 : createdMs,
+            isLiked: !!taste.liked[key],
+            personalized: interestBoost > 0
           });
         }
 
         appState.results = scored;
         appState.visibleCount = 25;
-        resetDiscoverButtonState();
         rerankAndRender();
-        setStatus('Loaded ' + scored.length + ' recent posts from @' + cleanUser + '\'s activity.', false);
-      }).catch(function (err) {
-        resetDiscoverButtonState();
-        setStatus('Failed to load @' + cleanUser + '\'s activity: ' + (err && err.message ? err.message : 'Error'), true);
+
+        var scopeNote = connectedUser
+          ? (useVotingHistory ? ' (boosted with @' + connectedUser + ' voting history, reblogs & comments)' : ' (boosted with @' + connectedUser + ' reblogs & comments)')
+          : '';
+        setStatus('Found ' + scored.length + ' matching posts & 3Speak videos from the past ' + searchMonths + ' months for "' + query + '"' + scopeNote + '.', false);
+        syncVotesForRenderedPosts(appState.results);
       });
     }
 
-    function runFeedMode(username) {
-      var cleanUser = stripLeadingAt(username);
+    function rerankAndRender() {
       var taste = loadTaste();
-      var obs = cleanUser || getConnectedUser();
+      var activeItems = [];
 
-      var historyPromise = cleanUser
-        ? fetchUserActivityPosts(cleanUser, 24).catch(function () {
-            return { posts: [], votedKeys: {}, rebloggedKeys: {}, commentedKeys: {}, authoredKeys: {} };
-          })
-        : Promise.resolve({ posts: [], votedKeys: {}, rebloggedKeys: {}, commentedKeys: {}, authoredKeys: {} });
+      for (var i = 0; i < appState.results.length; i++) {
+        var item = appState.results[i];
+        if (!item || !item.post || isUserMuted(item.post.author)) continue;
+        var key = item.post.author + '/' + item.post.permlink;
+        var adjusted = applyTasteAdjustment(item.baseScore, item.tokens, key, item.post);
+        if (adjusted.score < 0) continue;
 
-      Promise.all([
-        historyPromise,
-        hiveCall('bridge.get_ranked_posts', { sort: 'trending', tag: '', limit: 25, observer: obs || '' }).catch(function () { return []; }),
-        hiveCall('bridge.get_ranked_posts', { sort: 'hot', tag: '', limit: 25, observer: obs || '' }).catch(function () { return []; }),
-        hiveCall('bridge.get_ranked_posts', { sort: 'created', tag: '', limit: 20, observer: obs || '' }).catch(function () { return []; })
-      ]).then(function (res) {
-        var act = res[0] || { posts: [], votedKeys: {}, rebloggedKeys: {}, commentedKeys: {}, authoredKeys: {} };
-        var dynamicTaste = {
-          weights: Object.assign({}, taste.weights),
-          appWeights: Object.assign({}, taste.appWeights),
-          categoryWeights: Object.assign({}, taste.categoryWeights),
-          authorWeights: Object.assign({}, taste.authorWeights),
-          liked: Object.assign({}, taste.liked),
-          disliked: Object.assign({}, taste.disliked)
-        };
+        item.finalScore = adjusted.score;
+        item.isLiked = !!taste.liked[key];
+        activeItems.push(item);
+      }
 
-        var seedPosts = act.posts || [];
-        for (var s = 0; s < seedPosts.length; s++) {
-          var sp = seedPosts[s];
-          var ext = extractPostTokens(sp);
-          for (var t = 0; t < ext.tokens.length; t++) {
-            var tok = ext.tokens[t];
-            if (STOP_WORDS[tok]) continue;
-            dynamicTaste.weights[tok] = (dynamicTaste.weights[tok] || 0) + 0.35;
-          }
-          var sCtx = getPostSourceContext(sp);
-          if (sCtx.category) {
-            dynamicTaste.categoryWeights[sCtx.category] = (dynamicTaste.categoryWeights[sCtx.category] || 0) + 0.5;
-          }
+      appState.results = activeItems;
+
+      appState.results.sort(function (a, b) {
+        if (appState.sort === 'newest') {
+          return b.timestamp - a.timestamp;
         }
-
-        var candidatePosts = [];
-        var seen = {};
-        var feedGroups = [res[1], res[2], res[3]];
-        for (var g = 0; g < feedGroups.length; g++) {
-          var arr = feedGroups[g] || [];
-          for (var i = 0; i < arr.length; i++) {
-            var p = arr[i];
-            if (!p || !p.author || !p.permlink || p.parent_author) continue;
-            if (isUserMuted(p.author)) continue;
-            var k = p.author + '/' + p.permlink;
-            if (seen[k]) continue;
-            seen[k] = true;
-            candidatePosts.push(p);
-          }
+        if (appState.sort === 'oldest') {
+          return a.timestamp - b.timestamp;
         }
-
-        var scored = [];
-        for (var c = 0; c < candidatePosts.length; c++) {
-          var post = candidatePosts[c];
-          var ev = scorePostAgainstTaste(post, dynamicTaste, []);
-          var ts = Date.parse(String(post.created || '').replace(/Z$/, '') + 'Z') || 0;
-          var base = 5 + (candidatePosts.length - c) * 0.15;
-          scored.push({
-            post: post,
-            tokens: ev.tokens,
-            matched: ev.matched,
-            baseScore: base,
-            finalScore: base + ev.score,
-            timestamp: ts,
-            isLiked: ev.isLiked,
-            personalized: !!cleanUser
-          });
+        if (b.finalScore !== a.finalScore) {
+          return b.finalScore - a.finalScore;
         }
-
-        appState.results = scored;
-        appState.visibleCount = 25;
-        resetDiscoverButtonState();
-        rerankAndRender();
-        setStatus(
-          cleanUser
-            ? ('Personalized feed for @' + cleanUser + ' (' + scored.length + ' posts ranked).')
-            : ('Loaded ' + scored.length + ' Hive posts. Enter a username or use More/Less to personalize.'),
-          false
-        );
-      }).catch(function (err) {
-        resetDiscoverButtonState();
-        setStatus('Failed to load feed: ' + (err && err.message ? err.message : 'Network error'), true);
+        return b.timestamp - a.timestamp;
       });
+
+      renderCards(appState.results.slice(0, appState.visibleCount));
     }
 
-    function runNewUsersMode(filterQuery) {
-      fetchNewUsersPosts(filterQuery).then(function (scored) {
-        appState.results = scored;
-        appState.visibleCount = 25;
-        resetDiscoverButtonState();
-        rerankAndRender();
-        setStatus('Found ' + scored.length + ' recent post(s) from Hive accounts under 12 months old.', false);
-      }).catch(function (err) {
-        resetDiscoverButtonState();
-        setStatus('Failed to load new users: ' + (err && err.message ? err.message : 'Network error'), true);
-      });
+    function formatAge(isoStr) {
+      if (!isoStr) return '';
+      var ms = Date.now() - Date.parse(isoStr + 'Z');
+      if (isNaN(ms) || ms < 0) return 'just now';
+      var mins = Math.floor(ms / 60000);
+      if (mins < 60) return mins + 'm ago';
+      var hrs = Math.floor(mins / 60);
+      if (hrs < 24) return hrs + 'h ago';
+      var days = Math.floor(hrs / 24);
+      if (days < 30) return days + 'd ago';
+      var months = Math.floor(days / 30);
+      if (months < 12) return months + 'mo ago';
+      return Math.floor(months / 12) + 'y ago';
+    }
+
+    function formatPreviewSnippet(rawBody, maxLen) {
+      var limit = maxLen || 220;
+      var text = String(rawBody || '');
+
+      for (var pass = 0; pass < 3 && /&(?:lt|gt|quot|#39|#x27|amp);/i.test(text); pass++) {
+        var dec = document.createElement('textarea');
+        dec.innerHTML = text;
+        var next = dec.value;
+        if (next === text) break;
+        text = next;
+      }
+
+      text = text.replace(/<\s*(?:script|style|iframe|object|embed|svg|math)\b[^>]*>[\s\S]*?<\s*\/\s*(?:script|style|iframe|object|embed|svg|math)\s*>/gi, ' ');
+      text = text.replace(/<[^>]+>/g, ' ');
+      text = text.replace(/!\s*\[[^\]]*\]\s*\([^)]*\)/g, ' ');
+      text = text.replace(/\[([^\]]+)\]\s*\([^)]*\)/g, '$1');
+      text = text.replace(/!image(?:\[\d+\])?/gi, ' ');
+      text = text.replace(/![A-Za-z0-9._-]+\.(?:png|jpe?g|gif|webp|avif)(?:[?#][^\s)]*)?/gi, ' ');
+      text = text.replace(/https?:\/\/[^\s)]+/gi, ' ');
+      text = text.replace(/```[\s\S]*?```/g, ' ');
+      text = text.replace(/`([^`]*)`/g, '$1');
+      text = text.replace(/^\s{0,3}#{1,6}\s*/gm, '');
+      text = text.replace(/^\s*>\s*/gm, '');
+      text = text.replace(/[*_~]+/g, '');
+      text = text.replace(/\u00A0/g, ' ').replace(/\s+/g, ' ').trim();
+
+      if (text.length > limit) {
+        return text.slice(0, limit).trim() + '...';
+      }
+      return text;
+    }
+
+    function handleCardImageError(imgEl) {
+      if (!imgEl) return;
+      var rawList = imgEl.getAttribute('data-fallbacks') || '';
+      var list = rawList ? rawList.split('|') : [];
+      var nextIdx = parseInt(imgEl.getAttribute('data-fb-idx') || '0', 10) + 1;
+      if (nextIdx < list.length && list[nextIdx]) {
+        imgEl.setAttribute('data-fb-idx', String(nextIdx));
+        imgEl.src = list[nextIdx];
+        return;
+      }
+      var wrapper = imgEl.closest('.card-media');
+      if (wrapper) {
+        wrapper.style.display = 'none';
+      } else {
+        imgEl.style.display = 'none';
+      }
+    }
+
+    function renderCards(items) {
+      var feedEl = document.getElementById('feed');
+      if (!feedEl) return;
+
+      if (!items || items.length === 0) {
+        feedEl.innerHTML = '';
+        return;
+      }
+
+      var connectedUser = getConnectedUser();
+      var html = '';
+      for (var i = 0; i < items.length; i++) {
+        var item = items[i];
+        var p = item.post;
+        var safeTitle = escapeHtml(p.title || '(Untitled)');
+        var safeAuthor = escapeHtml(p.author || 'unknown');
+        var safePermlink = escapeHtml(p.permlink || '');
+        var safeCategory = escapeHtml(p.category || 'hive');
+        var dapp = detectFrontend(p);
+        var age = formatAge(p.created);
+
+        var cleanSnippet = formatPreviewSnippet(p.body || '', 220);
+
+        var imgCandidates = getAllPostImageCandidates(p);
+        var postImgUrl = imgCandidates.length > 0 ? imgCandidates[0] : '';
+        var mediaHtml = '';
+        if (postImgUrl) {
+          var encodedFallbacks = escapeHtml(imgCandidates.slice(0, 6).join('|'));
+          mediaHtml = '<div class="card-media"><a class="card-media-link" onclick="openPostReader(' + i + ')" title="Read ' + safeTitle + '"><img src="' + escapeHtml(postImgUrl) + '" data-fallbacks="' + encodedFallbacks + '" data-fb-idx="0" alt="' + safeTitle + '" loading="lazy" onerror="handleCardImageError(this)" /></a></div>';
+        }
+
+        var kwHtml = item.matched && item.matched.length > 0
+          ? '<span class="keywords">Matches: ' + escapeHtml(item.matched.join(', ')) + '</span>'
+          : '<span class="keywords">Score: ' + item.finalScore.toFixed(1) + '</span>';
+
+        var voteStatusHtml = connectedUser ? renderVoteStatusBadge(p, connectedUser) : '';
+
+        html += '<div class="card' + (item.isLiked ? ' liked' : '') + '">' +
+          '<div class="card-top">' +
+            '<h3><a onclick="openPostReader(' + i + ')">' + safeTitle + '</a></h3>' +
+            '<div class="badge-group">' +
+              voteStatusHtml +
+              '<span class="dapp-tag">' + escapeHtml(dapp) + '</span>' +
+            '</div>' +
+          '</div>' +
+          '<div class="meta">by <strong style="cursor:pointer; color:var(--accent-cyan);" onclick="openUserProfile(\'' + safeAuthor + '\')">@' + safeAuthor + '</strong> in #' + safeCategory + (age ? ' &middot; ' + age : '') + '</div>' +
+          mediaHtml +
+          '<div class="snippet">' + escapeHtml(cleanSnippet) + '</div>' +
+          '<div class="card-footer">' +
+            kwHtml +
+            '<div class="actions-right">' +
+              '<button type="button" class="nominate-btn" onclick="recommendCardForNectarbytes(' + i + ')" title="Recommend for curation">&#127775; Recommend for curation</button>' +
+              '<button type="button" class="vote-btn up' + (item.isLiked ? ' active' : '') + '" onclick="feedbackCard(' + i + ', 1)" title="Show more like this">&#9650; More</button>' +
+              '<button type="button" class="vote-btn down" onclick="feedbackCard(' + i + ', -1)" title="Show less like this">&#9660; Less</button>' +
+              '<button type="button" class="vote-btn up" onclick="castVote(\'' + safeAuthor + '\', \'' + safePermlink + '\', 10000)" title="Hive Keychain Upvote (100%)">&#128273; Upvote</button>' +
+            '</div>' +
+          '</div>' +
+        '</div>';
+      }
+
+      if (appState.results.length > appState.visibleCount) {
+        var remaining = appState.results.length - appState.visibleCount;
+        html += '<button type="button" class="primary-btn" style="width:100%;margin-top:6px;" onclick="loadMoreResults()">Load More (' + remaining + ' remaining)</button>';
+      }
+
+      feedEl.innerHTML = html;
+    }
+
+    function feedbackCard(index, direction) {
+      var item = appState.results[index];
+      if (!item) return;
+      learnFeedback(item, direction);
+    }
+
+    function loadMoreResults() {
+      appState.visibleCount += 25;
+      renderCards(appState.results.slice(0, appState.visibleCount));
+      syncVotesForRenderedPosts(appState.results);
     }
 
     function startApp() {
       if (appState.isRunning) return;
-      appState.isRunning = true;
 
+      var input = document.getElementById('queryInput');
+      var raw = input ? input.value.trim() : '';
+
+      if (!raw && (appState.mode === 'feed' || appState.mode === 'user')) {
+        var connected = getConnectedUser();
+        if (connected) {
+          raw = connected;
+          if (input) input.value = connected;
+        }
+      }
+
+      if (!raw && appState.mode !== 'newusers') {
+        var promptMsg = appState.mode === 'feed'
+          ? 'Please enter your Hive username or connect Hive Keychain for Feed mode.'
+          : (appState.mode === 'user'
+            ? 'Please enter a Hive username to inspect.'
+            : 'Please enter a search term or keyword.');
+        setStatus(promptMsg, true);
+        return;
+      }
+
+      appState.isRunning = true;
       var btn = document.getElementById('runBtn');
       if (btn) btn.disabled = true;
 
       if (discoverWatchdogTimer) clearTimeout(discoverWatchdogTimer);
       discoverWatchdogTimer = setTimeout(function () {
-        resetDiscoverButtonState();
-      }, 20000);
+        if (appState.isRunning) {
+          resetDiscoverButtonState();
+          setStatus('Discovery timed out. Please try again.', true);
+        }
+      }, 25000);
 
-      var qInput = document.getElementById('queryInput');
-      var query = qInput ? qInput.value.trim() : '';
+      var cleanUser = stripLeadingAt(raw);
+      var task;
 
-      setStatus('Loading from Hive blockchain...', false);
-
-      if (appState.mode === 'user') {
-        runUsernameMode(query);
-      } else if (appState.mode === 'search') {
-        runSearchTermMode(query);
+      if (appState.mode === 'feed') {
+        task = buildPersonalFeed(cleanUser);
+      } else if (appState.mode === 'user') {
+        task = fetchUserRecommendations(cleanUser);
       } else if (appState.mode === 'newusers') {
-        runNewUsersMode(query);
+        task = runNewUsersDiscovery(raw);
       } else {
-        runFeedMode(query);
+        task = runSearchTerm(raw);
       }
+
+      Promise.resolve(task)
+        .catch(function (err) {
+          setStatus('Error: ' + (err && err.message ? err.message : 'Unable to fetch Hive data.'), true);
+        })
+        .finally(function () {
+          resetDiscoverButtonState();
+        });
     }
 
-    document.addEventListener('click', function (ev) {
-      if (!appState.phishingShieldEnabled) return;
-      var anchor = ev.target && ev.target.closest ? ev.target.closest('a[href]') : null;
-      if (!anchor) return;
-      if (anchor.classList && anchor.classList.contains('hive-user-pill')) return;
-      if (anchor.closest && anchor.closest('#phishingWarningModal, #reportPhishingModal')) return;
-
-      var href = anchor.getAttribute('href') || '';
-      if (!/^https?:\/\//i.test(href)) return;
-
-      var host = normalizeHostFromUrl(href);
-      if (!host || isSafeDomain(host)) return;
-
-      ev.preventDefault();
-      ev.stopPropagation();
-
-      evaluateUrlPhishingRisk(href).then(function (risk) {
-        if (risk && risk.flagged) {
-          openPhishingWarningModal(href, risk);
-        } else {
-          window.open(href, '_blank', 'noopener,noreferrer');
-        }
-      }).catch(function () {
-        window.open(href, '_blank', 'noopener,noreferrer');
-      });
-    }, true);
-
-    (function init() {
+    document.addEventListener('DOMContentLoaded', function () {
       var savedTheme = document.documentElement.getAttribute('data-theme') || 'dark';
       updateThemeButton(savedTheme);
       updateSearchVotingHistoryUI();
       updatePhishingShieldUI();
       updateHideDownvotedAppsUI();
-      updateKeychainUI();
       updateTasteBanner();
+      updateKeychainUI();
+      setMode('feed');
 
-      var qInput = document.getElementById('queryInput');
-      if (qInput) {
-        qInput.addEventListener('keydown', function (e) {
+      if (!window.hive_keychain) {
+        setTimeout(updateKeychainUI, 600);
+        setTimeout(updateKeychainUI, 1800);
+      }
+
+      var input = document.getElementById('queryInput');
+      if (input) {
+        var connected = getConnectedUser();
+        if (connected) {
+          input.value = connected;
+        }
+        input.addEventListener('keydown', function (e) {
           if (e.key === 'Enter') {
             e.preventDefault();
             startApp();
@@ -6663,13 +6982,110 @@
           if (e.key === 'Enter') {
             e.preventDefault();
             confirmKeychainLoginModal();
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            closeKeychainLoginModal();
           }
         });
       }
 
-      setMode('feed');
-      runFeedMode('');
-    })();
+      document.addEventListener('click', function (e) {
+        var anchor = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+        if (!anchor) return;
+        var container = anchor.closest('#readerContent, .comment-body');
+        if (!container) return;
+
+        var href = anchor.getAttribute('href') || '';
+        if (anchor.classList && anchor.classList.contains('hive-user-pill')) {
+          var mentionUser = stripLeadingAt(anchor.textContent || '');
+          if (mentionUser) {
+            e.preventDefault();
+            openUserProfile(mentionUser);
+          }
+          return;
+        }
+
+        if (/^https?:\/\/(?:www\.)?(?:peakd\.com|hive\.blog|ecency\.com|inleo\.io)\/@([a-z][a-z0-9.-]{2,15})\/?$/i.test(href)) {
+          var profileMatch = href.match(/@([a-z][a-z0-9.-]{2,15})/i);
+          if (profileMatch && profileMatch[1]) {
+            e.preventDefault();
+            openUserProfile(profileMatch[1]);
+            return;
+          }
+        }
+
+        if (!appState.phishingShieldEnabled) return;
+        if (!/^https?:\/\//i.test(href)) return;
+
+        var host = normalizeHostFromUrl(href);
+        if (!host || isSafeDomain(host)) return;
+
+        e.preventDefault();
+        evaluateUrlPhishingRisk(href).then(function (riskInfo) {
+          if (riskInfo && riskInfo.flagged) {
+            openPhishingWarningModal(href, riskInfo);
+          } else {
+            window.open(href, '_blank', 'noopener,noreferrer');
+          }
+        }).catch(function () {
+          window.open(href, '_blank', 'noopener,noreferrer');
+        });
+      });
+
+      document.getElementById('postReaderModal').addEventListener('click', function (e) {
+        if (e.target === this) {
+          closePostReader();
+        }
+      });
+
+      document.getElementById('tipModal').addEventListener('click', function (e) {
+        if (e.target === this) {
+          closeTipModal();
+        }
+      });
+
+      document.getElementById('userProfileModal').addEventListener('click', function (e) {
+        if (e.target === this) {
+          closeUserProfileModal();
+        }
+      });
+
+      document.getElementById('walletModal').addEventListener('click', function (e) {
+        if (e.target === this) {
+          closeWalletModal();
+        }
+      });
+
+      document.getElementById('phishingWarningModal').addEventListener('click', function (e) {
+        if (e.target === this) {
+          closePhishingWarningModal();
+        }
+      });
+
+      document.getElementById('reportPhishingModal').addEventListener('click', function (e) {
+        if (e.target === this) {
+          closeReportPhishingModal();
+        }
+      });
+
+      document.getElementById('createPostModal').addEventListener('click', function (e) {
+        if (e.target === this) {
+          closeCreatePostModal();
+        }
+      });
+
+      document.getElementById('nectarNoticeModal').addEventListener('click', function (e) {
+        if (e.target === this) {
+          closeNectarNoticeModal();
+        }
+      });
+
+      document.getElementById('keychainLoginModal').addEventListener('click', function (e) {
+        if (e.target === this) {
+          closeKeychainLoginModal();
+        }
+      });
+    });
   </script>
 </body>
 </html>
