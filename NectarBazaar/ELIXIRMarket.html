@@ -372,6 +372,7 @@
           <input id="accountInput" type="text" placeholder="Hive username" style="width:170px;" />
           <button id="lookupBtn" type="button">Load Account</button>
           <button id="keychainBtn" class="btn-primary" type="button">Keychain Login</button>
+          <button id="switchAccountBtn" class="btn-sm" type="button" style="display:none;">Switch Account</button>
         </div>
         <div class="row" style="gap:16px; font-size:0.84rem;">
           <span>Liquid HIVE: <strong id="topHiveBal" style="font-family:var(--mono);">0.000</strong></span>
@@ -834,6 +835,7 @@
 
       const SIGN_LOCK_BUTTON_IDS = [
         "keychainBtn",
+        "switchAccountBtn",
         "execDeskBuyBtn",
         "execDeskSellBtn",
         "postP2pOrderBtn",
@@ -852,14 +854,6 @@
           .replace(/>/g, "&gt;")
           .replace(/"/g, "&quot;")
           .replace(/'/g, "&#39;");
-      }
-
-      function csvCell(val) {
-        let s = String(val ?? "");
-        if (/^[=+\-@\t\r]/.test(s)) {
-          s = "'" + s;
-        }
-        return `"${s.replace(/"/g, '""')}"`;
       }
 
       function toast(msg, isErr = false) {
@@ -929,6 +923,21 @@
 
       function activeUserToRefresh() {
         return state.viewedUser || state.loggedInUser || "";
+      }
+
+      function syncAuthButtons() {
+        const btn = $("keychainBtn");
+        const switchBtn = $("switchAccountBtn");
+        if (!btn || !switchBtn) return;
+        if (state.loggedInUser) {
+          btn.textContent = `@${state.loggedInUser}`;
+          btn.title = `Logged in as @${state.loggedInUser} — click to switch account`;
+          switchBtn.style.display = "inline-block";
+        } else {
+          btn.textContent = "Keychain Login";
+          btn.title = "Sign in with Hive Keychain";
+          switchBtn.style.display = "none";
+        }
       }
 
       function syncPendingUnstakeLock() {
@@ -1284,7 +1293,7 @@
                     if (num(json.bid_hive) > 0) state.marketConfig.bid_hive = num(json.bid_hive);
                     if (json.treasury) state.marketConfig.treasury = String(json.treasury).toLowerCase();
                   } else if (json.op === "order" && (json.side === "ask" || json.side === "bid")) {
-                    const txId = (entry.trx_id || "").toLowerCase();
+                    const txId = String(entry.trx_id || "").toLowerCase();
                     if (!txId) continue;
                     const ts = Date.parse(entry.timestamp + "Z");
                     const isNectarBytesAsk = signer === "nectarbytes" && json.side === "ask";
@@ -1343,7 +1352,11 @@
 
         const asks = state.orders
           .filter(o => o.side === "ask")
-          .filter(o => !liquidLookup.size || (liquidLookup.get(o.maker) ?? 0) >= o.qty)
+          .filter(o => {
+            if (CO_ADMINS.includes(o.maker)) return true;
+            if (!liquidLookup.size) return true;
+            return (liquidLookup.get(o.maker) ?? 0) >= o.qty;
+          })
           .sort((a, b) => a.priceHive - b.priceHive);
 
         const bids = state.orders
@@ -1591,6 +1604,44 @@
         return user;
       }
 
+      function startKeychainLogin(forceDifferent = false) {
+        if (state.signingInFlight) return toast("Hive Keychain prompt already in progress.", true);
+        if (!window.hive_keychain) return toast("Hive Keychain not detected.", true);
+
+        let candidate = "";
+        if (forceDifferent) {
+          const typed = $("accountInput").value.trim().toLowerCase().replace(/^@/, "");
+          if (typed && typed !== state.loggedInUser) {
+            candidate = typed;
+          } else {
+            $("accountInput").value = "";
+            $("accountInput").focus();
+            toast("Enter the Hive account you want to log in with, then click Keychain Login.");
+            return;
+          }
+        } else {
+          candidate = $("accountInput").value.trim().toLowerCase().replace(/^@/, "");
+        }
+
+        const token = beginSigning();
+        window.hive_keychain.requestSignBuffer(candidate || null, `ELIXIR Native HIVE Market Login ${Date.now()}`, "Posting", (res) => {
+          if (!finishSigning(token)) return;
+          if (res && res.success) {
+            const user = String(res.data?.username || candidate || "").trim().toLowerCase().replace(/^@/, "");
+            if (!user) {
+              return toast("Keychain login returned no username; enter a Hive account first.", true);
+            }
+            state.loggedInUser = user;
+            syncAuthButtons();
+            fetchAccountState(user);
+            renderOrderBook();
+            toast(`Logged in as @${user}`);
+          } else {
+            toast(res?.message || "Login cancelled.", true);
+          }
+        });
+      }
+
       function sendNativeHive(to, hiveAmount, memo, onSuccess) {
         const user = requireSigner();
         if (!user) return;
@@ -1644,146 +1695,13 @@
           (res) => {
             if (!finishSigning(token)) return;
             if (res && res.success) {
-              toast(`${displayMsg} published to Hive L1!`);
-              scheduleRefresh(onSuccess, 3500, "market-json");
+              toast(`${displayMsg} published to Hive L1! Refreshing book in ~5s...`);
+              scheduleRefresh(onSuccess, 5000, "market-json");
             } else {
               toast(res?.message || "Broadcast cancelled.", true);
             }
           }
         );
-      }
-
-      function renderAdminQueue() {
-        const hideSettled = $("hideSettledChk").checked;
-        const rows = state.queueRows.filter(r => !hideSettled || !r.settled);
-        $("adminQueueBody").innerHTML = rows.length
-          ? rows.map(r => `
-              <tr>
-                <td>${escapeHtml(r.timestamp)}</td>
-                <td><strong>@${escapeHtml(r.user)}</strong></td>
-                <td class="${r.typeClass}">${escapeHtml(r.typeLabel)}</td>
-                <td class="num">${escapeHtml(r.receivedText)}</td>
-                <td>${r.statusBadge}</td>
-                <td><code>${escapeHtml(r.memo)}</code></td>
-                <td>${r.actionHtml}</td>
-              </tr>
-            `).join("")
-          : `<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:18px;">No unsettled incoming orders found.</td></tr>`;
-      }
-
-      async function scanIncomingTreasuryDeposits() {
-        if (state.queueScanPromise) return state.queueScanPromise;
-        const btn = $("refreshQueueBtn");
-        if (btn) btn.disabled = true;
-
-        state.queueScanPromise = (async () => {
-          const tAcc = (state.marketConfig.treasury || "nectarbytes").toLowerCase();
-          const p = getPrecision();
-          const askPrice = num(state.marketConfig.ask_hive);
-          const bidPrice = num(state.marketConfig.bid_hive);
-          try {
-            const hist = await hiveRpcCall("condenser_api.get_account_history", [tAcc, -1, QUEUE_HISTORY_LIMIT]);
-            if (Array.isArray(hist) && hist.length >= QUEUE_HISTORY_LIMIT) {
-              toast(`Queue scan hit ${QUEUE_HISTORY_LIMIT}-op cap; older deposits may be omitted.`, true);
-            }
-            const settledTxIds = new Set();
-
-            for (const [, entry] of hist) {
-              const [opType, opData] = entry.op;
-              const fromLower = String(opData?.from || "").toLowerCase();
-              if (opType === "transfer" && fromLower === tAcc && opData.memo) {
-                const m = opData.memo.match(/^ELIXIR:PAID:([a-f0-9]+)/i);
-                if (m) settledTxIds.add(m[1].toLowerCase());
-              } else if (opType === "custom_json" && opData.id === "ssc-mainnet-hive") {
-                try {
-                  const j = JSON.parse(opData.json);
-                  const memo = j?.contractPayload?.memo || "";
-                  const m = memo.match(/^ELIXIR:FILLED:([a-f0-9]+)/i);
-                  if (m) settledTxIds.add(m[1].toLowerCase());
-                } catch (_) {}
-              }
-            }
-
-            const rows = [];
-            for (const [, entry] of [...hist].reverse()) {
-              const [opType, opData] = entry.op;
-              const txLower = String(entry.trx_id || "").toLowerCase();
-              const settled = settledTxIds.has(txLower);
-
-              if (opType === "transfer") {
-                const toLower = String(opData?.to || "").toLowerCase();
-                const fromLower = String(opData?.from || "").toLowerCase();
-                if (toLower === tAcc && String(opData?.amount || "").endsWith(" HIVE")) {
-                  const memo = String(opData.memo || "");
-                  if (!memo.toUpperCase().startsWith("ELIXIR:BUY")) continue;
-                  const hiveIn = num(opData.amount.split(" ")[0]);
-                  const estElx = askPrice > 0 ? floorToPrecision(hiveIn / askPrice, p).toFixed(p) : null;
-
-                  const atIdx = memo.indexOf("@");
-                  const statedPrice = atIdx >= 0 ? num(memo.slice(atIdx + 1)) : null;
-                  const priceMismatch = askPrice <= 0 || (statedPrice !== null && Math.abs(statedPrice - askPrice) > 0.001);
-
-                  rows.push({
-                    timestamp: entry.timestamp,
-                    user: fromLower,
-                    typeClass: "badge-bid",
-                    typeLabel: "BUY ELIXIR",
-                    receivedText: opData.amount,
-                    settled,
-                    statusBadge: settled
-                      ? '<span class="badge-settled">Settled</span>'
-                      : (priceMismatch ? '<span class="badge-warn">Price Drift</span>' : '<span class="badge-gtc">Pending</span>'),
-                    memo,
-                    actionHtml: settled
-                      ? '<span class="subtitle">Done</span>'
-                      : (estElx && num(estElx) > 0
-                          ? `<button class="btn-green btn-sm" type="button" data-action="fulfill-buy" data-buyer="${escapeHtml(fromLower)}" data-qty="${escapeHtml(estElx)}" data-tx="${escapeHtml(txLower)}">Send ${escapeHtml(estElx)} ELIXIR</button>`
-                          : '<span class="badge-warn">Invalid Ask Price</span>')
-                  });
-                }
-              } else if (opType === "custom_json" && opData.id === "ssc-mainnet-hive") {
-                let j;
-                try { j = JSON.parse(opData.json); } catch (_) { continue; }
-                const toLower = String(j?.contractPayload?.to || "").toLowerCase();
-                if (
-                  j?.contractAction === "transfer" &&
-                  j?.contractPayload?.symbol === TOKEN_SYMBOL &&
-                  toLower === tAcc &&
-                  String(j?.contractPayload?.memo || "").toUpperCase().startsWith("ELIXIR:SELL")
-                ) {
-                  const sender = String(opData.required_auths?.[0] || opData.required_posting_auths?.[0] || "").toLowerCase();
-                  const elxIn = num(j.contractPayload.quantity);
-                  const estHive = bidPrice > 0 ? floorToPrecision(elxIn * bidPrice, 3).toFixed(3) : null;
-                  rows.push({
-                    timestamp: entry.timestamp,
-                    user: sender,
-                    typeClass: "badge-ask",
-                    typeLabel: "SELL ELIXIR",
-                    receivedText: `${fmt(elxIn, p)} ELIXIR`,
-                    settled,
-                    statusBadge: settled ? '<span class="badge-settled">Settled</span>' : '<span class="badge-gtc">Pending</span>',
-                    memo: String(j.contractPayload.memo || ""),
-                    actionHtml: settled
-                      ? '<span class="subtitle">Done</span>'
-                      : (estHive && num(estHive) > 0
-                          ? `<button class="btn-amber btn-sm" type="button" data-action="fulfill-sell" data-seller="${escapeHtml(sender)}" data-qty="${escapeHtml(estHive)}" data-tx="${escapeHtml(txLower)}">Send ${escapeHtml(estHive)} HIVE</button>`
-                          : '<span class="badge-warn">Invalid Bid Price</span>')
-                  });
-                }
-              }
-            }
-
-            state.queueRows = rows;
-            renderAdminQueue();
-          } catch (err) {
-            toast("Queue scan failed: " + err.message, true);
-          } finally {
-            state.queueScanPromise = null;
-            if (btn) btn.disabled = false;
-          }
-        })();
-
-        return state.queueScanPromise;
       }
 
       async function handleFillAsk(txId) {
@@ -1864,33 +1782,6 @@
         if (tr?.dataset.account) fetchAccountState(tr.dataset.account);
       });
 
-      $("adminQueueBody").addEventListener("click", (e) => {
-        const btn = e.target.closest("button[data-action]");
-        if (!btn || state.signingInFlight) return;
-        const txId = String(btn.dataset.tx || "").trim().toLowerCase();
-        const qty = String(btn.dataset.qty || "").trim();
-        if (btn.dataset.action === "fulfill-buy") {
-          const buyer = String(btn.dataset.buyer || "").trim().toLowerCase();
-          if (!buyer || !qty || !txId) return;
-          broadcastEngineAction(
-            "transfer",
-            { to: buyer, symbol: TOKEN_SYMBOL, quantity: qty, memo: `ELIXIR:FILLED:${txId}` },
-            `Deliver ${qty} ELIXIR to @${buyer}`,
-            () => {
-              refreshTreasuryBalances();
-              scanIncomingTreasuryDeposits();
-            }
-          );
-        } else if (btn.dataset.action === "fulfill-sell") {
-          const seller = String(btn.dataset.seller || "").trim().toLowerCase();
-          if (!seller || !qty || !txId) return;
-          sendNativeHive(seller, qty, `ELIXIR:PAID:${txId}`, () => {
-            refreshTreasuryBalances();
-            scanIncomingTreasuryDeposits();
-          });
-        }
-      });
-
       // UI Wiring
       $("themeBtn").addEventListener("click", () => {
         document.documentElement.dataset.theme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
@@ -1900,7 +1791,6 @@
         document.body.classList.toggle("show-del-cols", next);
         $("toggleDelColsBtn").textContent = next ? "Hide Delegation Cols" : "Show Delegation Cols";
       });
-      $("hideSettledChk").addEventListener("change", renderAdminQueue);
 
       document.querySelectorAll(".nav-tab").forEach(btn => {
         btn.addEventListener("click", () => {
@@ -1924,93 +1814,24 @@
       $("accountInput").addEventListener("keydown", (e) => { if (e.key === "Enter") fetchAccountState($("accountInput").value); });
 
       $("keychainBtn").addEventListener("click", () => {
-        if (state.signingInFlight) return toast("Hive Keychain prompt already in progress.", true);
-        if (!window.hive_keychain) return toast("Hive Keychain not detected.", true);
-        const candidate = $("accountInput").value.trim().toLowerCase().replace(/^@/, "");
-        const token = beginSigning();
-        window.hive_keychain.requestSignBuffer(candidate || null, `ELIXIR Native HIVE Market Login ${Date.now()}`, "Posting", (res) => {
-          if (!finishSigning(token)) return;
-          if (res && res.success) {
-            const user = String(res.data?.username || candidate || "").trim().toLowerCase().replace(/^@/, "");
-            if (!user) {
-              return toast("Keychain login returned no username; enter a Hive account first.", true);
-            }
-            state.loggedInUser = user;
-            $("keychainBtn").textContent = `@${user}`;
-            fetchAccountState(user);
-            toast(`Logged in as @${user}`);
-          } else {
-            toast(res?.message || "Login cancelled.", true);
-          }
-        });
-      });
-
-      ["deskBuyQty", "deskSellQty", "p2pQty", "p2pPrice"].forEach(id => $(id).addEventListener("input", updateDeskTotals));
-
-      $("execDeskBuyBtn").addEventListener("click", async () => {
-        if (state.signingInFlight) return toast("Hive Keychain prompt already in progress.", true);
-        const p = getPrecision();
-        const qty = roundToPrecision(num($("deskBuyQty").value), p);
-        const treasury = (state.marketConfig.treasury || "nectarbytes").toLowerCase();
-
-        if (qty <= 0) return toast("Enter ELIXIR quantity to buy.", true);
-
-        const buyBtn = $("execDeskBuyBtn");
-        buyBtn.disabled = true;
-        let handedOffToSigning = false;
-        try {
-          const { prevAsk, nextAsk } = await refreshMarketConfigOnly();
-          if (nextAsk <= 0) return toast("Desk ask price is unavailable; refresh order book first.", true);
-          if (prevAsk > 0 && nextAsk > prevAsk + 0.0001) {
-            const ok = window.confirm(
-              `@${treasury} ask price increased from ${prevAsk.toFixed(3)} to ${nextAsk.toFixed(3)} HIVE per ELIXIR. Continue?`
-            );
-            if (!ok) return;
-          }
-
-          const liveBal = await heContractCall("findOne", {
-            contract: "tokens",
-            table: "balances",
-            query: { account: treasury, symbol: TOKEN_SYMBOL }
-          });
-          const treasuryLiquid = num(liveBal?.balance);
-          $("treasuryElxAvail").textContent = fmt(treasuryLiquid, p);
-          if (treasuryLiquid < qty) {
-            toast(`@${treasury} only has ${fmt(treasuryLiquid, p)} liquid ELIXIR available.`, true);
-            return;
-          }
-
-          const hiveCost = (qty * nextAsk).toFixed(3);
-          handedOffToSigning = true;
-          sendNativeHive(
-            treasury,
-            hiveCost,
-            `ELIXIR:BUY:${qty.toFixed(p)}@${nextAsk.toFixed(3)}`,
-            () => {
-              fetchAccountState(activeUserToRefresh());
-              refreshTreasuryBalances();
-            }
-          );
-        } catch (err) {
-          toast("Unable to verify @nectarbytes liquid ELIXIR balance: " + err.message, true);
-        } finally {
-          if (!handedOffToSigning && !state.signingInFlight) buyBtn.disabled = false;
+        if (state.loggedInUser) {
+          startKeychainLogin(true);
+        } else {
+          startKeychainLogin(false);
         }
       });
 
-      $("execDeskSellBtn").addEventListener("click", () => {
-        const p = getPrecision();
-        const qty = roundToPrecision(num($("deskSellQty").value), p);
-        const bidPrice = num(state.marketConfig.bid_hive);
-        if (qty <= 0) return toast("Enter ELIXIR quantity to sell.", true);
-        if (bidPrice <= 0) return toast("Desk bid price is unavailable; refresh order book first.", true);
-        broadcastEngineAction(
-          "transfer",
-          { to: state.marketConfig.treasury, symbol: TOKEN_SYMBOL, quantity: qty.toFixed(p), memo: `ELIXIR:SELL:${qty.toFixed(p)}@${bidPrice.toFixed(3)}` },
-          `Sell ${qty.toFixed(p)} ELIXIR for Native HIVE`,
-          () => fetchAccountState(activeUserToRefresh())
-        );
+      $("switchAccountBtn").addEventListener("click", () => {
+        state.loggedInUser = null;
+        syncAuthButtons();
+        updateAdminVisibility();
+        renderOrderBook();
+        $("accountInput").value = "";
+        $("accountInput").focus();
+        toast("Signed out. Enter a Hive username and click Keychain Login.");
       });
+
+      ["deskBuyQty", "deskSellQty", "p2pQty", "p2pPrice"].forEach(id => $(id).addEventListener("input", updateDeskTotals));
 
       $("postP2pOrderBtn").addEventListener("click", () => {
         const user = requireSigner();
@@ -2024,129 +1845,13 @@
         broadcastMarketJson({ op: "order", side, qty: qty.toFixed(p), price_hive: price.toFixed(3), expires_in: expiry }, `Post ${side.toUpperCase()} Order`, syncOnChainMarket);
       });
 
-      $("stakeMaxBtn").addEventListener("click", () => { if (state.currentBalance) $("stakeAmtInput").value = state.currentBalance.liquid; });
-      $("unstakeMaxBtn").addEventListener("click", () => { if (state.currentBalance) $("unstakeAmtInput").value = state.currentBalance.staked; });
-
-      $("execStakeBtn").addEventListener("click", () => {
-        if (!state.tokenInfo?.stakingEnabled) return toast("Staking is disabled for ELIXIR.", true);
-        const user = requireSigner();
-        if (!user) return;
-        const p = getPrecision();
-        const amt = roundToPrecision(num($("stakeAmtInput").value), p);
-        if (amt <= 0) return toast("Enter valid stake amount.", true);
-        const to = ($("stakeToInput").value.trim().toLowerCase().replace(/^@/, "")) || user;
-        broadcastEngineAction("stake", { to, symbol: TOKEN_SYMBOL, quantity: amt.toFixed(p) }, `Stake ${amt.toFixed(p)} ELIXIR`, () => fetchAccountState(user));
-      });
-
-      $("execUnstakeBtn").addEventListener("click", () => {
-        if (!state.tokenInfo?.stakingEnabled) return toast("Unstaking is disabled for ELIXIR.", true);
-        const user = requireSigner();
-        if (!user) return;
-        const p = getPrecision();
-        const amt = roundToPrecision(num($("unstakeAmtInput").value), p);
-        if (amt <= 0) return toast("Enter valid unstake amount.", true);
-        broadcastEngineAction("unstake", { symbol: TOKEN_SYMBOL, quantity: amt.toFixed(p) }, `Unstake ${amt.toFixed(p)} ELIXIR`, () => fetchAccountState(user));
-      });
-
-      $("execTxBtn").addEventListener("click", () => {
-        const user = requireSigner();
-        if (!user) return;
-        const p = getPrecision();
-        const to = $("txToInput").value.trim().toLowerCase().replace(/^@/, "");
-        const amt = roundToPrecision(num($("txAmtInput").value), p);
-        const memo = $("txMemoInput").value.trim();
-        if (!to || amt <= 0) return toast("Enter recipient and valid amount.", true);
-        broadcastEngineAction("transfer", { to, symbol: TOKEN_SYMBOL, quantity: amt.toFixed(p), memo }, `Transfer ${amt.toFixed(p)} ELIXIR to @${to}`, () => fetchAccountState(user));
-      });
-
-      $("saveAdminConfigBtn").addEventListener("click", () => {
-        const user = requireSigner();
-        if (!user || !CO_ADMINS.includes(user)) return toast("Only @nectarbytes or @bulliontools can update market config.", true);
-        const ask = num($("adminAskInput").value);
-        const bid = num($("adminBidInput").value);
-        const treasury = $("adminTreasuryInput").value.trim().toLowerCase().replace(/^@/, "") || "nectarbytes";
-        if (ask <= 0 || bid <= 0) return toast("Enter valid Ask and Bid HIVE prices.", true);
-        broadcastMarketJson({ op: "config", treasury, ask_hive: ask.toFixed(3), bid_hive: bid.toFixed(3) }, "Update ELIXIR HIVE Desk Prices", syncOnChainMarket);
-      });
-
-      $("refreshQueueBtn").addEventListener("click", scanIncomingTreasuryDeposits);
       $("refreshBookBtn").addEventListener("click", syncOnChainMarket);
       $("takeSnapshotBtn").addEventListener("click", () => buildFullSnapshot(false));
       $("filterHolderInput").addEventListener("input", renderLedgerTable);
       $("sortSelect").addEventListener("change", renderLedgerTable);
 
-      function downloadFile(filename, content, mime) {
-        const blob = new Blob([content], { type: mime });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 1500);
-      }
-
-      $("exportJsonBtn").addEventListener("click", () => {
-        if (!state.snapshot) return;
-        const blk = state.snapshot.hive_l1_head?.hive_block || Date.now();
-        downloadFile(`elixir-snapshot-block-${blk}.json`, JSON.stringify(state.snapshot, null, 2), "application/json");
-      });
-
-      $("exportCsvBtn").addEventListener("click", () => {
-        if (!state.snapshot) return;
-        const blk = state.snapshot.hive_l1_head?.hive_block || Date.now();
-        const header = "account,liquid,staked,unstaking,delegationsIn,delegationsOut,total";
-        const lines = state.snapshot.holders.map(h =>
-          [h.account, h.liquid, h.staked, h.unstaking, h.delegationsIn, h.delegationsOut, h.total]
-            .map(csvCell)
-            .join(",")
-        );
-        downloadFile(`elixir-snapshot-block-${blk}.csv`, [header, ...lines].join("\n"), "text/csv");
-      });
-
-      $("importFileInput").addEventListener("change", (e) => {
-        const file = e.target.files?.[0];
-        e.target.value = "";
-        if (!file) return;
-        if (file.size > MAX_SNAPSHOT_IMPORT_BYTES) {
-          return toast("Import failed: file exceeds the 5 MB snapshot limit.", true);
-        }
-        const reader = new FileReader();
-        reader.onload = () => {
-          try {
-            const parsed = JSON.parse(reader.result);
-            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-              throw new Error("Snapshot must be a JSON object");
-            }
-            if (parsed.symbol !== TOKEN_SYMBOL || !Array.isArray(parsed.holders)) {
-              throw new Error("Invalid ELIXIR snapshot JSON");
-            }
-            if (parsed.schema && parsed.schema !== SNAPSHOT_SCHEMA) {
-              throw new Error("Unsupported snapshot schema");
-            }
-            const p = Number.isInteger(parsed.token_rules?.precision) ? parsed.token_rules.precision : getPrecision();
-            const cleanHolders = normalizeHolders(parsed.holders, p);
-            const normalized = { ...parsed, schema: SNAPSHOT_SCHEMA, holders: cleanHolders };
-
-            state.snapshotEpoch += 1;
-            state.snapshot = normalized;
-            safeStorageSet(STORAGE_KEY, JSON.stringify(normalized), true);
-            if (normalized.token_rules) applyTokenMetadata(normalized.token_rules, "Imported Snapshot");
-            renderSnapshot(normalized);
-            renderOrderBook();
-            toast(`Imported snapshot (${cleanHolders.length} holders).`);
-          } catch (err) {
-            toast("Import failed: " + err.message, true);
-          }
-        };
-        reader.onerror = () => {
-          toast("Import failed: could not read selected file.", true);
-        };
-        reader.readAsText(file);
-      });
-
       (async () => {
+        syncAuthButtons();
         applyTokenMetadata(DEFAULT_ELIXIR_RULES, "Fallback Defaults");
         const cached = safeStorageGet(STORAGE_KEY);
         if (cached) {
