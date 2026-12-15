@@ -396,7 +396,7 @@
         <div class="card">
           <div class="card-header">
             <h2 class="card-title">@nectarbytes Direct HIVE Desk</h2>
-            <span class="badge-gtc">Perpetual / Never Expires</span>
+            <span class="badge-gtc">Tranche Locked</span>
           </div>
 
           <div class="stats-grid">
@@ -410,11 +410,11 @@
             </div>
             <div class="stat-box">
               <div class="stat-label">@nectarbytes Liquid</div>
-              <div id="treasuryElxAvail" class="stat-val">0.000</div>
+              <div id="treasuryElxAvail" class="stat-val">—</div>
             </div>
             <div class="stat-box">
               <div class="stat-label">@nectarbytes HIVE</div>
-              <div id="treasuryHiveAvail" class="stat-val">0.000</div>
+              <div id="treasuryHiveAvail" class="stat-val">—</div>
             </div>
           </div>
 
@@ -434,8 +434,8 @@
                 <input id="deskBuyHiveTotal" class="mono" type="text" readonly placeholder="0.000 HIVE" />
               </div>
             </div>
-            <div class="info-box">
-              Sends native L1 <strong>HIVE</strong> directly to <strong>@nectarbytes</strong> with memo <code>ELIXIR:BUY:&lt;qty&gt;@&lt;price&gt;</code>. No SWAP.HIVE used.
+            <div id="deskBuySourceHint" class="info-box">
+              Locked to @nectarbytes tranche ask unless a lower P2P ask exists. Direct desk buys require manual co-admin fulfillment in Co-Admin Desk.
             </div>
             <button id="execDeskBuyBtn" class="btn-green" type="button" style="width:100%;">Buy ELIXIR with Native HIVE</button>
           </div>
@@ -783,7 +783,7 @@
       const MAX_SNAPSHOT_IMPORT_BYTES = 5 * 1024 * 1024;
       const HISTORY_PAGE_SIZE = 1000;
       const MAX_HISTORY_PAGES = 3;
-      const QUEUE_HISTORY_LIMIT = 400;
+      const QUEUE_HISTORY_LIMITS = [100, 50, 25];
       const SIGNING_TIMEOUT_MS = 90000;
 
       const DEFAULT_ELIXIR_RULES = Object.freeze({
@@ -1042,6 +1042,23 @@
         return num(val).toLocaleString("en-US", { minimumFractionDigits: p, maximumFractionDigits: p });
       }
 
+      function getEffectiveAskHive() {
+        const treasury = (state.marketConfig.treasury || "nectarbytes").toLowerCase();
+        const trancheAsk = num(state.marketConfig.ask_hive);
+        const betterExternalAsks = state.orders
+          .filter(o => o.side === "ask" && o.maker !== treasury && num(o.priceHive) > 0 && num(o.priceHive) < trancheAsk)
+          .sort((a, b) => a.priceHive - b.priceHive);
+
+        if (betterExternalAsks.length) {
+          return {
+            price: num(betterExternalAsks[0].priceHive),
+            source: `P2P @${betterExternalAsks[0].maker}`,
+            order: betterExternalAsks[0]
+          };
+        }
+        return { price: trancheAsk, source: `Desk Tranche @${treasury}`, order: null };
+      }
+
       function applyTokenMetadata(meta, source = null) {
         const merged = { ...DEFAULT_ELIXIR_RULES, ...(meta || {}) };
         if (merged.stakingEnabled === undefined) merged.stakingEnabled = true;
@@ -1142,6 +1159,34 @@
           }
         }
         throw lastErr || new Error("Hive L1 RPC unreachable");
+      }
+
+      async function fetchQueueHistory(account) {
+        const cleanAcc = String(account || "").trim().toLowerCase().replace(/^@/, "");
+        let lastErr = null;
+        for (const limit of QUEUE_HISTORY_LIMITS) {
+          for (const node of HIVE_NODES) {
+            try {
+              const data = await fetchWithTimeout(node, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: Date.now(),
+                  method: "condenser_api.get_account_history",
+                  params: [cleanAcc, -1, limit]
+                })
+              }, 6000);
+              if (Array.isArray(data?.result)) {
+                state.activeHiveNode = node;
+                return { hist: data.result, limitUsed: limit };
+              }
+            } catch (err) {
+              lastErr = err;
+            }
+          }
+        }
+        throw lastErr || new Error("Unable to fetch account history from Hive RPC nodes");
       }
 
       async function fetchAccountHistoryPaged(account, maxPages = MAX_HISTORY_PAGES) {
@@ -1250,20 +1295,28 @@
 
       async function refreshTreasuryBalances() {
         const tAcc = (state.marketConfig.treasury || "nectarbytes").toLowerCase();
+        const p = getPrecision();
+        let elxLiquid = null;
         try {
-          const [bal, hiveAccs] = await Promise.all([
-            heContractCall("findOne", { contract: "tokens", table: "balances", query: { account: tAcc, symbol: TOKEN_SYMBOL } }),
-            hiveRpcCall("condenser_api.get_accounts", [[tAcc]])
-          ]);
-          const p = getPrecision();
-          const elxLiquid = num(bal?.balance);
+          const bal = await heContractCall("findOne", {
+            contract: "tokens",
+            table: "balances",
+            query: { account: tAcc, symbol: TOKEN_SYMBOL }
+          });
+          elxLiquid = num(bal?.balance);
           $("treasuryElxAvail").textContent = fmt(elxLiquid, p);
+        } catch (_) {
+          $("treasuryElxAvail").textContent = "RPC Err";
+        }
+
+        try {
+          const hiveAccs = await hiveRpcCall("condenser_api.get_accounts", [[tAcc]]);
           const hBal = hiveAccs?.[0]?.balance ? num(hiveAccs[0].balance.split(" ")[0]) : 0;
           $("treasuryHiveAvail").textContent = fmt(hBal, 3);
-          return elxLiquid;
         } catch (_) {
-          return null;
+          $("treasuryHiveAvail").textContent = "RPC Err";
         }
+        return elxLiquid;
       }
 
       async function refreshMarketConfigOnly() {
@@ -1285,7 +1338,6 @@
               if (json.treasury) state.marketConfig.treasury = String(json.treasury).toLowerCase();
             }
           }
-          $("treasuryAskDisplay").textContent = `${fmt(state.marketConfig.ask_hive, 3)} HIVE`;
           $("treasuryBidDisplay").textContent = `${fmt(state.marketConfig.bid_hive, 3)} HIVE`;
           updateDeskTotals();
           const nextAsk = num(state.marketConfig.ask_hive);
@@ -1388,7 +1440,6 @@
             const bidCount = state.orders.filter(o => o.side === "bid").length;
             $("bookDebugLabel").textContent = `Scanned ${allOps.length} ops (${scanAccounts.join(", ")}) • Raw ${rawOrderCount} • Open ${askCount}A / ${bidCount}B`;
 
-            $("treasuryAskDisplay").textContent = `${fmt(state.marketConfig.ask_hive, 3)} HIVE`;
             $("treasuryBidDisplay").textContent = `${fmt(state.marketConfig.bid_hive, 3)} HIVE`;
             $("adminAskInput").value = state.marketConfig.ask_hive.toFixed(3);
             $("adminBidInput").value = state.marketConfig.bid_hive.toFixed(3);
@@ -1471,6 +1522,8 @@
               `;
             }).join("")
           : `<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:18px;">No open P2P buy bids indexed.</td></tr>`;
+
+        updateDeskTotals();
       }
 
       async function buildFullSnapshot(silent = false) {
@@ -1634,7 +1687,11 @@
 
       function updateDeskTotals() {
         const p = getPrecision();
-        const askPrice = num(state.marketConfig.ask_hive);
+        const { price: askPrice, source } = getEffectiveAskHive();
+        $("treasuryAskDisplay").textContent = `${fmt(askPrice, 3)} HIVE`;
+        $("treasuryAskDisplay").title = source;
+        $("deskBuySourceHint").innerHTML = `Active ask: <strong>${fmt(askPrice, 3)} HIVE</strong> (${escapeHtml(source)}). Direct desk buys require manual co-admin fulfillment in Co-Admin Desk.`;
+
         const buyQty = roundToPrecision(num($("deskBuyQty").value), p);
         $("deskBuyHiveTotal").value = (buyQty > 0 && askPrice > 0) ? `${(buyQty * askPrice).toFixed(3)} HIVE` : "";
 
@@ -1798,9 +1855,9 @@
           const askPrice = num(state.marketConfig.ask_hive);
           const bidPrice = num(state.marketConfig.bid_hive);
           try {
-            const hist = await hiveRpcCall("condenser_api.get_account_history", [tAcc, -1, QUEUE_HISTORY_LIMIT]);
-            if (Array.isArray(hist) && hist.length >= QUEUE_HISTORY_LIMIT) {
-              toast(`Queue scan hit ${QUEUE_HISTORY_LIMIT}-op cap; older deposits may be omitted.`, true);
+            const { hist, limitUsed } = await fetchQueueHistory(tAcc);
+            if (hist.length >= limitUsed) {
+              toast(`Queue scan hit ${limitUsed}-op cap; older deposits may be omitted.`, true);
             }
             const settledTxIds = new Set();
 
@@ -2063,13 +2120,37 @@
         let handedOffToSigning = false;
         try {
           const { prevAsk, nextAsk } = await refreshMarketConfigOnly();
-          if (nextAsk <= 0) return toast("Desk ask price is unavailable; refresh order book first.", true);
-          if (prevAsk > 0 && nextAsk > prevAsk + 0.0001) {
+          const effective = getEffectiveAskHive();
+          const activeAsk = effective.order ? num(effective.order.priceHive) : nextAsk;
+          if (activeAsk <= 0) return toast("Desk ask price is unavailable; refresh order book first.", true);
+
+          if (!effective.order && prevAsk > 0 && nextAsk > prevAsk + 0.0001) {
             const ok = window.confirm(
               `@${treasury} ask price increased from ${prevAsk.toFixed(3)} to ${nextAsk.toFixed(3)} HIVE per ELIXIR. Continue?`
             );
             if (!ok) return;
           }
+
+          if (effective.order) {
+            const fillQty = Math.min(qty, roundToPrecision(effective.order.qty, p));
+            const hiveCost = (fillQty * activeAsk).toFixed(3);
+            const ok = window.confirm(
+              `Lower P2P ask found from @${effective.order.maker} at ${activeAsk.toFixed(3)} HIVE. Buy ${fillQty.toFixed(p)} ELIXIR for ${hiveCost} HIVE?`
+            );
+            if (!ok) return;
+            handedOffToSigning = true;
+            sendNativeHive(
+              effective.order.maker,
+              hiveCost,
+              `ELIXIR:FILL_ASK:${effective.order.txId}:${fillQty.toFixed(p)}`,
+              () => {
+                fetchAccountState(activeUserToRefresh());
+                syncOnChainMarket();
+              }
+            );
+            return;
+          }
+
           const liveBal = await heContractCall("findOne", {
             contract: "tokens",
             table: "balances",
@@ -2081,12 +2162,12 @@
             toast(`@${treasury} only has ${fmt(treasuryLiquid, p)} liquid ELIXIR available.`, true);
             return;
           }
-          const hiveCost = (qty * nextAsk).toFixed(3);
+          const hiveCost = (qty * activeAsk).toFixed(3);
           handedOffToSigning = true;
           sendNativeHive(
             treasury,
             hiveCost,
-            `ELIXIR:BUY:${qty.toFixed(p)}@${nextAsk.toFixed(3)}`,
+            `ELIXIR:BUY:${qty.toFixed(p)}@${activeAsk.toFixed(3)}`,
             () => {
               fetchAccountState(activeUserToRefresh());
               refreshTreasuryBalances();
@@ -2162,11 +2243,20 @@
 
       $("saveAdminConfigBtn").addEventListener("click", () => {
         const user = requireSigner();
-        if (!user || !CO_ADMINS.includes(user)) return toast("Only @nectarbytes or @bulliontools can update market config.", true);
-        const ask = num($("adminAskInput").value);
-        const bid = num($("adminBidInput").value);
+        if (!user) return;
+        if (!CO_ADMINS.includes(user)) {
+          return toast(`Signed in as @${user}; only @nectarbytes or @bulliontools can publish.`, true);
+        }
+        const rawAsk = $("adminAskInput").value.trim();
+        const rawBid = $("adminBidInput").value.trim();
+        const ask = rawAsk === "" ? num(state.marketConfig.ask_hive) : num(rawAsk);
+        const bid = rawBid === "" ? num(state.marketConfig.bid_hive) : num(rawBid);
         const treasury = $("adminTreasuryInput").value.trim().toLowerCase().replace(/^@/, "") || "nectarbytes";
-        if (ask <= 0 || bid <= 0) return toast("Enter valid Ask and Bid HIVE prices.", true);
+        if (ask <= 0 || bid <= 0) {
+          return toast("Ask and Bid must both be greater than 0 HIVE (enter both or leave blank to keep current).", true);
+        }
+        $("adminAskInput").value = ask.toFixed(3);
+        $("adminBidInput").value = bid.toFixed(3);
         broadcastMarketJson({ op: "config", treasury, ask_hive: ask.toFixed(3), bid_hive: bid.toFixed(3) }, "Update ELIXIR HIVE Desk Prices", syncOnChainMarket);
       });
 
