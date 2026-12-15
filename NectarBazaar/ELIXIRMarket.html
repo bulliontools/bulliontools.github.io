@@ -814,9 +814,9 @@
       ];
 
       const HIVE_NODES = [
+        "https://api.hive.blog",
         "https://api.openhive.network",
         "https://techcoderx.com",
-        "https://api.hive.blog",
         "https://anyx.io",
         "https://hive-api.arcange.eu",
         "https://api.deathwing.me"
@@ -1196,7 +1196,7 @@
       async function hiveRpcCall(method, params) {
         const ordered = state.activeHiveNode
           ? [state.activeHiveNode, ...HIVE_NODES.filter(n => n !== state.activeHiveNode)]
-          : HIVE_NODES;
+          : [...HIVE_NODES];
 
         let lastErr = null;
         for (const node of ordered) {
@@ -1205,7 +1205,11 @@
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ jsonrpc: "2.0", id: Date.now(), method, params })
-            }, 6000);
+            }, 7000);
+            if (data && data.error) {
+              lastErr = new Error(data.error.message || JSON.stringify(data.error));
+              continue;
+            }
             if (data && data.result !== undefined) {
               state.activeHiveNode = node;
               return data.result;
@@ -1222,36 +1226,76 @@
         if (!acc) return [];
         const collected = [];
         const seenSeq = new Set();
-        let start = -1;
 
-        for (let page = 0; page < maxPages; page++) {
-          const limit = start === -1 ? HISTORY_PAGE_SIZE : Math.min(HISTORY_PAGE_SIZE, start);
-          if (limit <= 0) break;
-          let chunk = null;
-          for (const tryLim of [limit, 100]) {
+        const nodesToTry = state.activeHiveNode
+          ? [state.activeHiveNode, ...HIVE_NODES.filter(n => n !== state.activeHiveNode)]
+          : [...HIVE_NODES];
+
+        let workingNode = null;
+        let workingMethod = "condenser_api.get_account_history";
+        let firstChunk = null;
+        let lastErr = null;
+
+        for (const node of nodesToTry) {
+          for (const lim of [250, 100, 50, 20]) {
             try {
-              const res = await hiveRpcCall("condenser_api.get_account_history", [acc, start, tryLim]);
-              if (Array.isArray(res) && res.length > 0) {
-                chunk = res;
+              const data = await fetchWithTimeout(node, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: Date.now(),
+                  method: "condenser_api.get_account_history",
+                  params: [acc, -1, lim]
+                })
+              }, 7000);
+              if (data?.error) {
+                lastErr = new Error(data.error.message || "RPC error");
+                continue;
+              }
+              if (Array.isArray(data?.result) && data.result.length > 0) {
+                workingNode = node;
+                workingMethod = "condenser_api.get_account_history";
+                state.activeHiveNode = node;
+                firstChunk = data.result;
                 break;
               }
-            } catch (_) {}
+            } catch (err) {
+              lastErr = err;
+            }
           }
-          if (!Array.isArray(chunk) || chunk.length === 0) {
-            // Fallback to account_history_api.get_account_history if condenser_api returned empty
-            try {
-              const alt = await hiveRpcCall("account_history_api.get_account_history", {
-                account: acc,
-                start,
-                limit: Math.min(limit, 250)
-              });
-              if (Array.isArray(alt?.history) && alt.history.length > 0) {
-                chunk = alt.history;
-              }
-            } catch (_) {}
-          }
-          if (!Array.isArray(chunk) || chunk.length === 0) break;
+          if (firstChunk) break;
 
+          // Fallback to account_history_api.get_account_history (supports include_reversible)
+          try {
+            const alt = await fetchWithTimeout(node, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: Date.now(),
+                method: "account_history_api.get_account_history",
+                params: { account: acc, start: -1, limit: 100, include_reversible: true }
+              })
+            }, 7000);
+            if (Array.isArray(alt?.result?.history) && alt.result.history.length > 0) {
+              workingNode = node;
+              workingMethod = "account_history_api.get_account_history";
+              state.activeHiveNode = node;
+              firstChunk = alt.result.history;
+              break;
+            }
+          } catch (err) {
+            lastErr = err;
+          }
+        }
+
+        if (!firstChunk || !workingNode) {
+          if (lastErr) console.warn("History scan fallback exhausted:", lastErr.message);
+          return [];
+        }
+
+        const ingest = (chunk) => {
           let minSeq = Infinity;
           for (const item of chunk) {
             if (!Array.isArray(item)) continue;
@@ -1262,10 +1306,38 @@
               collected.push([acc, seq, entry]);
             }
           }
+          return minSeq;
+        };
 
-          if (chunk.length < 100 || !Number.isFinite(minSeq) || minSeq <= 0) break;
-          start = minSeq - 1;
+        let minSeq = ingest(firstChunk);
+        for (let page = 1; page < maxPages; page++) {
+          if (!Number.isFinite(minSeq) || minSeq <= 0) break;
+          const nextStart = minSeq - 1;
+          const lim = Math.min(HISTORY_PAGE_SIZE, nextStart + 1);
+          try {
+            const params = workingMethod === "condenser_api.get_account_history"
+              ? [acc, nextStart, lim]
+              : { account: acc, start: nextStart, limit: lim, include_reversible: true };
+            const data = await fetchWithTimeout(workingNode, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: Date.now(),
+                method: workingMethod,
+                params
+              })
+            }, 7000);
+            const chunk = workingMethod === "condenser_api.get_account_history"
+              ? data?.result
+              : data?.result?.history;
+            if (data?.error || !Array.isArray(chunk) || chunk.length === 0) break;
+            minSeq = ingest(chunk);
+          } catch (_) {
+            break;
+          }
         }
+
         return collected;
       }
 
@@ -1935,7 +2007,6 @@
         if (cleanCode && state.fulfilledCodes.has(cleanCode)) return true;
         if (cleanTx && state.settledTxIds.has(cleanTx)) return true;
 
-        // Fresh on-chain check right before sending ELIXIR
         const tAcc = (state.marketConfig.treasury || "nectarbytes").toLowerCase();
         const paged = await fetchAccountHistoryPaged(tAcc, 2);
         const entries = paged.map(([, , entry]) => entry);
@@ -2003,7 +2074,6 @@
             state.settledTxIds = settledTxIds;
             state.fulfilledCodes = fulfilledCodes;
 
-            // Track seen order codes in chronological order so replayed timestamps are flagged
             const firstSeenTxByCode = new Map();
             for (const [, entry] of hist) {
               const [opType, opData] = entry.op || [];
