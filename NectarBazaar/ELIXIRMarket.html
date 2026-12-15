@@ -737,11 +737,11 @@
 
       <div class="card">
         <div class="card-header">
-          <h2 class="card-title">Incoming Treasury Desk Requests (@nectarbytes)</h2>
+          <h2 class="card-title">Open Treasury Desk Orders (@nectarbytes)</h2>
           <div class="row">
             <label class="pill" style="cursor:pointer;">
-              <input id="hideSettledChk" type="checkbox" style="width:auto;margin:0;" />
-              Hide Fulfilled
+              <input id="hideSettledChk" type="checkbox" checked style="width:auto;margin:0;" />
+              Open Only
             </label>
             <button id="refreshQueueBtn" class="btn-sm" type="button">Scan @nectarbytes Wallet</button>
           </div>
@@ -750,7 +750,7 @@
           <span>Queue Scan Status: <strong id="queueDebugLabel">Idle</strong></span>
         </div>
         <div class="info-box">
-          Scans <strong>@nectarbytes</strong> wallet transfers and Hive-Engine fills directly, matching <code>ELIXIR:BUY:&lt;qty&gt;@&lt;price&gt;:&lt;ts&gt;-&lt;nonce&gt;</code> against outgoing <code>ELIXIR:FILLED:&lt;ts&gt;-&lt;nonce&gt;:&lt;txid&gt;</code> memos.
+          Shows open orders only by default. Matches <code>ELIXIR:BUY:&lt;qty&gt;@&lt;price&gt;:&lt;ts&gt;-&lt;nonce&gt;</code> against outgoing <code>ELIXIR:FILLED:&lt;ts&gt;-&lt;nonce&gt;:&lt;txid&gt;</code> memos.
         </div>
         <div class="table-wrap">
           <table>
@@ -767,7 +767,7 @@
               </tr>
             </thead>
             <tbody id="adminQueueBody">
-              <tr><td colspan="8" style="text-align:center;color:var(--muted);padding:18px;">Click "Scan @nectarbytes Wallet" to inspect incoming orders.</td></tr>
+              <tr><td colspan="8" style="text-align:center;color:var(--muted);padding:18px;">Click "Scan @nectarbytes Wallet" to inspect open orders.</td></tr>
             </tbody>
           </table>
         </div>
@@ -788,7 +788,6 @@
       const MAX_SNAPSHOT_IMPORT_BYTES = 5 * 1024 * 1024;
       const SIGNING_TIMEOUT_MS = 90000;
       const ORDER_CODE_RE = /\b([0-9]{9,13}-[a-z0-9]{4,8})\b/i;
-      // Bitmask for Hive virtual/real op IDs: transfer (2) + custom_json (18)
       const WALLET_OP_FILTER_LOW = (1 << 2) | (1 << 18);
 
       const DEFAULT_ELIXIR_RULES = Object.freeze({
@@ -1219,7 +1218,6 @@
         throw lastErr || new Error("Hive L1 RPC unreachable");
       }
 
-      // Fast single-shot wallet history fetch: races Hive nodes in parallel and filters to transfer + custom_json ops only
       async function fetchWalletHistoryFast(account, limit = 100) {
         const acc = String(account || "").trim().toLowerCase().replace(/^@/, "");
         if (!acc) return [];
@@ -1245,7 +1243,6 @@
         try {
           return await Promise.any(HIVE_NODES.map(n => queryNode(n)));
         } catch (_) {
-          // Fallback without bitmask filter in case a node rejects 5-param signature
           const res = await hiveRpcCall("condenser_api.get_account_history", [acc, -1, limit]);
           return Array.isArray(res) ? res : [];
         }
@@ -1940,8 +1937,8 @@
       }
 
       function renderAdminQueue() {
-        const hideSettled = $("hideSettledChk").checked;
-        const rows = state.queueRows.filter(r => !hideSettled || !r.settled);
+        const openOnly = $("hideSettledChk").checked;
+        const rows = state.queueRows.filter(r => !openOnly || !r.settled);
         $("adminQueueBody").innerHTML = rows.length
           ? rows.map(r => `
               <tr>
@@ -1955,7 +1952,7 @@
                 <td>${r.actionHtml}</td>
               </tr>
             `).join("")
-          : `<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:18px;">No matching incoming orders found in @nectarbytes wallet.</td></tr>`;
+          : `<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:18px;">No open orders found in @nectarbytes wallet.</td></tr>`;
       }
 
       async function scanIncomingTreasuryDeposits() {
@@ -1967,8 +1964,8 @@
 
         state.queueScanPromise = (async () => {
           const p = getPrecision();
-          const askPrice = num(state.marketConfig.ask_hive);
-          const bidPrice = num(state.marketConfig.bid_hive);
+          const askPrice = num(state.marketConfig.ask_hive) > 0 ? num(state.marketConfig.ask_hive) : 1.000;
+          const bidPrice = num(state.marketConfig.bid_hive) > 0 ? num(state.marketConfig.bid_hive) : 0.900;
           try {
             const hist = await fetchWalletHistoryFast(tAcc, 100);
             hist.sort((a, b) => a[0] - b[0]);
@@ -2018,11 +2015,12 @@
                   );
 
                   const hiveIn = num(opData.amount.split(" ")[0]);
-                  const estElx = askPrice > 0 ? floorToPrecision(hiveIn / askPrice, p).toFixed(p) : null;
                   const atIdx = memo.indexOf("@");
                   const priceSegment = isBuyMemo && atIdx >= 0 ? memo.slice(atIdx + 1).split(":")[0] : "";
                   const statedPrice = priceSegment ? num(priceSegment) : null;
-                  const priceMismatch = askPrice <= 0 || (statedPrice !== null && Math.abs(statedPrice - askPrice) > 0.001);
+                  const priceMismatch = statedPrice !== null && statedPrice > 0 && Math.abs(statedPrice - askPrice) > 0.001;
+                  const fillRate = (statedPrice && statedPrice > 0) ? statedPrice : askPrice;
+                  const estElx = hiveIn > 0 ? floorToPrecision(hiveIn / fillRate, p).toFixed(p) : "0.000000";
 
                   let statusBadge = '<span class="badge-gtc">Open</span>';
                   if (settled) {
@@ -2048,9 +2046,7 @@
                     memo,
                     actionHtml: settled
                       ? '<span class="subtitle">Fulfilled</span>'
-                      : (estElx && num(estElx) > 0
-                          ? `<button class="btn-green btn-sm" type="button" data-action="fulfill-buy" data-buyer="${escapeHtml(fromLower)}" data-qty="${escapeHtml(estElx)}" data-tx="${escapeHtml(txLower)}" data-code="${escapeHtml(orderCode)}">Send ${escapeHtml(estElx)} ELIXIR</button>`
-                          : '<span class="badge-warn">Invalid Ask Price</span>')
+                      : `<button class="btn-green btn-sm" type="button" data-action="fulfill-buy" data-buyer="${escapeHtml(fromLower)}" data-qty="${escapeHtml(estElx)}" data-tx="${escapeHtml(txLower)}" data-code="${escapeHtml(orderCode)}">Send ${escapeHtml(estElx)} ELIXIR</button>`
                   });
                 }
               } else if (opType === "custom_json" && opData?.id === "ssc-mainnet-hive") {
@@ -2072,7 +2068,7 @@
                     (orderCode && fulfilledCodes.has(orderCode) && !isDuplicateCode)
                   );
                   const elxIn = num(j.contractPayload.quantity);
-                  const estHive = bidPrice > 0 ? floorToPrecision(elxIn * bidPrice, 3).toFixed(3) : null;
+                  const estHive = floorToPrecision(elxIn * bidPrice, 3).toFixed(3);
 
                   rows.push({
                     txId: txLower,
@@ -2087,9 +2083,7 @@
                     memo,
                     actionHtml: settled
                       ? '<span class="subtitle">Fulfilled</span>'
-                      : (estHive && num(estHive) > 0
-                          ? `<button class="btn-amber btn-sm" type="button" data-action="fulfill-sell" data-seller="${escapeHtml(sender)}" data-qty="${escapeHtml(estHive)}" data-tx="${escapeHtml(txLower)}" data-code="${escapeHtml(orderCode)}">Send ${escapeHtml(estHive)} HIVE</button>`
-                          : '<span class="badge-warn">Invalid Bid Price</span>')
+                      : `<button class="btn-amber btn-sm" type="button" data-action="fulfill-sell" data-seller="${escapeHtml(sender)}" data-qty="${escapeHtml(estHive)}" data-tx="${escapeHtml(txLower)}" data-code="${escapeHtml(orderCode)}">Send ${escapeHtml(estHive)} HIVE</button>`
                   });
                 }
               }
@@ -2097,7 +2091,7 @@
 
             state.queueRows = rows;
             const openCount = rows.filter(r => !r.settled).length;
-            $("queueDebugLabel").textContent = `Scanned ${hist.length} wallet ops on @${tAcc} • ${rows.length} deposits (${openCount} open, ${rows.length - openCount} fulfilled)`;
+            $("queueDebugLabel").textContent = `Scanned ${hist.length} wallet ops on @${tAcc} • ${openCount} open (${rows.length} total)`;
             renderAdminQueue();
           } catch (err) {
             $("queueDebugLabel").textContent = `Scan failed: ${err.message}`;
@@ -2160,7 +2154,6 @@
         );
       }
 
-      // Delegated listeners
       $("pendingList").addEventListener("click", (e) => {
         const btn = e.target.closest("button[data-action='cancel-unstake']");
         if (!btn || state.signingInFlight) return;
@@ -2234,7 +2227,6 @@
         }
       });
 
-      // UI Wiring
       $("themeBtn").addEventListener("click", () => {
         document.documentElement.dataset.theme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
       });
