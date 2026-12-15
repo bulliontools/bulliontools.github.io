@@ -743,14 +743,14 @@
               <input id="hideSettledChk" type="checkbox" style="width:auto;margin:0;" />
               Hide Fulfilled
             </label>
-            <button id="refreshQueueBtn" class="btn-sm" type="button">Scan Recent L1 Transfers</button>
+            <button id="refreshQueueBtn" class="btn-sm" type="button">Scan @nectarbytes Wallet</button>
           </div>
         </div>
         <div class="meta-strip" style="margin-bottom:10px;">
           <span>Queue Scan Status: <strong id="queueDebugLabel">Idle</strong></span>
         </div>
         <div class="info-box">
-          Matches incoming HIVE orders (<code>ELIXIR:BUY:&lt;qty&gt;@&lt;price&gt;:&lt;ts&gt;-&lt;nonce&gt;</code> and direct transfers) against outgoing <code>ELIXIR:FILLED:&lt;ts&gt;-&lt;nonce&gt;:&lt;txid&gt;</code> memos, and re-verifies on-chain history right before sending ELIXIR to prevent double payouts.
+          Scans <strong>@nectarbytes</strong> wallet transfers and Hive-Engine fills directly, matching <code>ELIXIR:BUY:&lt;qty&gt;@&lt;price&gt;:&lt;ts&gt;-&lt;nonce&gt;</code> against outgoing <code>ELIXIR:FILLED:&lt;ts&gt;-&lt;nonce&gt;:&lt;txid&gt;</code> memos.
         </div>
         <div class="table-wrap">
           <table>
@@ -767,7 +767,7 @@
               </tr>
             </thead>
             <tbody id="adminQueueBody">
-              <tr><td colspan="8" style="text-align:center;color:var(--muted);padding:18px;">Click "Scan Recent L1 Transfers" to inspect incoming orders.</td></tr>
+              <tr><td colspan="8" style="text-align:center;color:var(--muted);padding:18px;">Click "Scan @nectarbytes Wallet" to inspect incoming orders.</td></tr>
             </tbody>
           </table>
         </div>
@@ -786,10 +786,10 @@
       const STORAGE_KEY = "elixir_hive_market_snapshot_v1";
       const CONFIG_STORAGE_KEY = "elixir_hive_market_config_v1";
       const MAX_SNAPSHOT_IMPORT_BYTES = 5 * 1024 * 1024;
-      const HISTORY_PAGE_SIZE = 250;
-      const MAX_HISTORY_PAGES = 4;
       const SIGNING_TIMEOUT_MS = 90000;
       const ORDER_CODE_RE = /\b([0-9]{9,13}-[a-z0-9]{4,8})\b/i;
+      // Bitmask for Hive virtual/real op IDs: transfer (2) + custom_json (18)
+      const WALLET_OP_FILTER_LOW = (1 << 2) | (1 << 18);
 
       const DEFAULT_ELIXIR_RULES = Object.freeze({
         symbol: "ELIXIR",
@@ -817,9 +817,7 @@
         "https://api.hive.blog",
         "https://api.openhive.network",
         "https://techcoderx.com",
-        "https://anyx.io",
-        "https://hive-api.arcange.eu",
-        "https://api.deathwing.me"
+        "https://anyx.io"
       ];
 
       const state = {
@@ -1152,7 +1150,7 @@
         }
       }
 
-      async function fetchWithTimeout(url, options = {}, timeoutMs = 6500) {
+      async function fetchWithTimeout(url, options = {}, timeoutMs = 4500) {
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort(), timeoutMs);
         try {
@@ -1177,7 +1175,7 @@
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ jsonrpc: "2.0", id: Date.now(), method, params })
-            });
+            }, 5000);
             if (data && data.result !== undefined) {
               state.activeHeNode = base;
               $("heDot").className = "dot ok";
@@ -1205,7 +1203,7 @@
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ jsonrpc: "2.0", id: Date.now(), method, params })
-            }, 7000);
+            }, 4500);
             if (data && data.error) {
               lastErr = new Error(data.error.message || JSON.stringify(data.error));
               continue;
@@ -1221,124 +1219,36 @@
         throw lastErr || new Error("Hive L1 RPC unreachable");
       }
 
-      async function fetchAccountHistoryPaged(account, maxPages = MAX_HISTORY_PAGES) {
+      // Fast single-shot wallet history fetch: races Hive nodes in parallel and filters to transfer + custom_json ops only
+      async function fetchWalletHistoryFast(account, limit = 100) {
         const acc = String(account || "").trim().toLowerCase().replace(/^@/, "");
         if (!acc) return [];
-        const collected = [];
-        const seenSeq = new Set();
 
-        const nodesToTry = state.activeHiveNode
-          ? [state.activeHiveNode, ...HIVE_NODES.filter(n => n !== state.activeHiveNode)]
-          : [...HIVE_NODES];
-
-        let workingNode = null;
-        let workingMethod = "condenser_api.get_account_history";
-        let firstChunk = null;
-        let lastErr = null;
-
-        for (const node of nodesToTry) {
-          for (const lim of [250, 100, 50, 20]) {
-            try {
-              const data = await fetchWithTimeout(node, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  jsonrpc: "2.0",
-                  id: Date.now(),
-                  method: "condenser_api.get_account_history",
-                  params: [acc, -1, lim]
-                })
-              }, 7000);
-              if (data?.error) {
-                lastErr = new Error(data.error.message || "RPC error");
-                continue;
-              }
-              if (Array.isArray(data?.result) && data.result.length > 0) {
-                workingNode = node;
-                workingMethod = "condenser_api.get_account_history";
-                state.activeHiveNode = node;
-                firstChunk = data.result;
-                break;
-              }
-            } catch (err) {
-              lastErr = err;
-            }
+        const queryNode = async (node) => {
+          const data = await fetchWithTimeout(node, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "condenser_api.get_account_history",
+              params: [acc, -1, limit, WALLET_OP_FILTER_LOW, 0]
+            })
+          }, 4000);
+          if (data?.error || !Array.isArray(data?.result)) {
+            throw new Error(data?.error?.message || "Invalid history response");
           }
-          if (firstChunk) break;
-
-          // Fallback to account_history_api.get_account_history (supports include_reversible)
-          try {
-            const alt = await fetchWithTimeout(node, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                jsonrpc: "2.0",
-                id: Date.now(),
-                method: "account_history_api.get_account_history",
-                params: { account: acc, start: -1, limit: 100, include_reversible: true }
-              })
-            }, 7000);
-            if (Array.isArray(alt?.result?.history) && alt.result.history.length > 0) {
-              workingNode = node;
-              workingMethod = "account_history_api.get_account_history";
-              state.activeHiveNode = node;
-              firstChunk = alt.result.history;
-              break;
-            }
-          } catch (err) {
-            lastErr = err;
-          }
-        }
-
-        if (!firstChunk || !workingNode) {
-          if (lastErr) console.warn("History scan fallback exhausted:", lastErr.message);
-          return [];
-        }
-
-        const ingest = (chunk) => {
-          let minSeq = Infinity;
-          for (const item of chunk) {
-            if (!Array.isArray(item)) continue;
-            const [seq, entry] = item;
-            if (seq < minSeq) minSeq = seq;
-            if (!seenSeq.has(seq)) {
-              seenSeq.add(seq);
-              collected.push([acc, seq, entry]);
-            }
-          }
-          return minSeq;
+          state.activeHiveNode = node;
+          return data.result;
         };
 
-        let minSeq = ingest(firstChunk);
-        for (let page = 1; page < maxPages; page++) {
-          if (!Number.isFinite(minSeq) || minSeq <= 0) break;
-          const nextStart = minSeq - 1;
-          const lim = Math.min(HISTORY_PAGE_SIZE, nextStart + 1);
-          try {
-            const params = workingMethod === "condenser_api.get_account_history"
-              ? [acc, nextStart, lim]
-              : { account: acc, start: nextStart, limit: lim, include_reversible: true };
-            const data = await fetchWithTimeout(workingNode, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                jsonrpc: "2.0",
-                id: Date.now(),
-                method: workingMethod,
-                params
-              })
-            }, 7000);
-            const chunk = workingMethod === "condenser_api.get_account_history"
-              ? data?.result
-              : data?.result?.history;
-            if (data?.error || !Array.isArray(chunk) || chunk.length === 0) break;
-            minSeq = ingest(chunk);
-          } catch (_) {
-            break;
-          }
+        try {
+          return await Promise.any(HIVE_NODES.map(n => queryNode(n)));
+        } catch (_) {
+          // Fallback without bitmask filter in case a node rejects 5-param signature
+          const res = await hiveRpcCall("condenser_api.get_account_history", [acc, -1, limit]);
+          return Array.isArray(res) ? res : [];
         }
-
-        return collected;
       }
 
       async function getHiveL1Head() {
@@ -1369,10 +1279,6 @@
         state.viewedUser = clean;
         $("accountInput").value = clean;
         updateAdminVisibility();
-
-        if (CO_ADMINS.includes(clean)) {
-          scanIncomingTreasuryDeposits();
-        }
 
         try {
           const [bal, unstakes, hiveAccs] = await Promise.all([
@@ -1449,13 +1355,13 @@
         const prevAsk = num(state.marketConfig.ask_hive);
         try {
           const histories = await Promise.all(
-            CO_ADMINS.map(acc => hiveRpcCall("condenser_api.get_account_history", [acc, -1, 100]).catch(() => []))
+            CO_ADMINS.map(acc => fetchWalletHistoryFast(acc, 50).catch(() => []))
           );
           const allOps = histories.flat().sort((a, b) => a[0] - b[0]);
           let foundConfig = false;
           for (const [, entry] of allOps) {
-            const [opType, opData] = entry.op;
-            if (opType !== "custom_json" || opData.id !== MARKET_CUSTOM_JSON_ID) continue;
+            const [opType, opData] = entry.op || [];
+            if (opType !== "custom_json" || opData?.id !== MARKET_CUSTOM_JSON_ID) continue;
             const signer = (opData.required_auths?.[0] || opData.required_posting_auths?.[0] || "").toLowerCase();
             let json;
             try { json = JSON.parse(opData.json); } catch (_) { continue; }
@@ -1488,10 +1394,13 @@
             const extraAcc = activeUserToRefresh();
             const scanAccounts = Array.from(new Set([...CO_ADMINS, ...(extraAcc ? [extraAcc] : [])]));
 
-            const paged = await Promise.all(
-              scanAccounts.map(acc => fetchAccountHistoryPaged(acc, MAX_HISTORY_PAGES))
+            const perAccount = await Promise.all(
+              scanAccounts.map(async acc => {
+                const list = await fetchWalletHistoryFast(acc, 100);
+                return list.map(([opSeq, entry]) => [acc, opSeq, entry]);
+              })
             );
-            const flatOps = paged.flat();
+            const flatOps = perAccount.flat();
 
             const dedupOps = new Map();
             for (const [acc, opSeq, entry] of flatOps) {
@@ -1886,9 +1795,6 @@
             syncAuthButtons();
             fetchAccountState(user);
             syncOnChainMarket();
-            if (CO_ADMINS.includes(user)) {
-              scanIncomingTreasuryDeposits();
-            }
             toast(`Logged in as @${user}`);
           } else {
             toast(res?.message || "Login cancelled.", true);
@@ -2008,8 +1914,8 @@
         if (cleanTx && state.settledTxIds.has(cleanTx)) return true;
 
         const tAcc = (state.marketConfig.treasury || "nectarbytes").toLowerCase();
-        const paged = await fetchAccountHistoryPaged(tAcc, 2);
-        const entries = paged.map(([, , entry]) => entry);
+        const hist = await fetchWalletHistoryFast(tAcc, 80);
+        const entries = hist.map(([, entry]) => entry);
         const { settledTxIds, fulfilledCodes } = parseFulfillmentRecords(entries, tAcc);
 
         fulfilledCodes.forEach(c => state.fulfilledCodes.add(c));
@@ -2049,25 +1955,23 @@
                 <td>${r.actionHtml}</td>
               </tr>
             `).join("")
-          : `<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:18px;">No matching incoming orders found in scanned history.</td></tr>`;
+          : `<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:18px;">No matching incoming orders found in @nectarbytes wallet.</td></tr>`;
       }
 
       async function scanIncomingTreasuryDeposits() {
         if (state.queueScanPromise) return state.queueScanPromise;
         const btn = $("refreshQueueBtn");
         if (btn) btn.disabled = true;
-        $("queueDebugLabel").textContent = "Scanning...";
+        const tAcc = (state.marketConfig.treasury || "nectarbytes").toLowerCase();
+        $("queueDebugLabel").textContent = `Scanning @${tAcc} wallet...`;
 
         state.queueScanPromise = (async () => {
-          const tAcc = (state.marketConfig.treasury || "nectarbytes").toLowerCase();
           const p = getPrecision();
           const askPrice = num(state.marketConfig.ask_hive);
           const bidPrice = num(state.marketConfig.bid_hive);
           try {
-            const paged = await fetchAccountHistoryPaged(tAcc, 3);
-            const hist = paged
-              .map(([, seq, entry]) => [seq, entry])
-              .sort((a, b) => a[0] - b[0]);
+            const hist = await fetchWalletHistoryFast(tAcc, 100);
+            hist.sort((a, b) => a[0] - b[0]);
 
             const entries = hist.map(([, entry]) => entry);
             const { settledTxIds, fulfilledCodes } = parseFulfillmentRecords(entries, tAcc);
@@ -2193,7 +2097,7 @@
 
             state.queueRows = rows;
             const openCount = rows.filter(r => !r.settled).length;
-            $("queueDebugLabel").textContent = `Scanned ${hist.length} ops on @${tAcc} (${state.activeHiveNode || "RPC"}) • ${rows.length} deposits (${openCount} open, ${rows.length - openCount} fulfilled)`;
+            $("queueDebugLabel").textContent = `Scanned ${hist.length} wallet ops on @${tAcc} • ${rows.length} deposits (${openCount} open, ${rows.length - openCount} fulfilled)`;
             renderAdminQueue();
           } catch (err) {
             $("queueDebugLabel").textContent = `Scan failed: ${err.message}`;
@@ -2444,7 +2348,6 @@
             () => {
               fetchAccountState(activeUserToRefresh());
               refreshTreasuryBalances();
-              scanIncomingTreasuryDeposits();
             }
           );
         } catch (err) {
@@ -2472,7 +2375,6 @@
           `Sell ${qty.toFixed(p)} ELIXIR for Native HIVE`,
           () => {
             fetchAccountState(activeUserToRefresh());
-            scanIncomingTreasuryDeposits();
           }
         );
       });
