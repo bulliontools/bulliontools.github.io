@@ -747,7 +747,7 @@
           </div>
         </div>
         <div class="info-box">
-          Deduplicates against outgoing <code>ELIXIR:FILLED:&lt;txid&gt;</code> and <code>ELIXIR:PAID:&lt;txid&gt;</code> memos, and flags deposits whose HIVE price deviates from the current desk ask.
+          Shows incoming L1 HIVE transfers (<code>ELIXIR:BUY</code> and direct transfers) and incoming <code>ELIXIR:SELL</code> token transfers, deduplicated against outgoing <code>ELIXIR:FILLED:&lt;txid&gt;</code> and <code>ELIXIR:PAID:&lt;txid&gt;</code> memos.
         </div>
         <div class="table-wrap">
           <table>
@@ -784,7 +784,6 @@
       const MAX_SNAPSHOT_IMPORT_BYTES = 5 * 1024 * 1024;
       const HISTORY_PAGE_SIZE = 250;
       const MAX_HISTORY_PAGES = 4;
-      const QUEUE_HISTORY_LIMITS = [100, 50, 25];
       const SIGNING_TIMEOUT_MS = 90000;
 
       const DEFAULT_ELIXIR_RULES = Object.freeze({
@@ -1193,34 +1192,6 @@
         throw lastErr || new Error("Hive L1 RPC unreachable");
       }
 
-      async function fetchQueueHistory(account) {
-        const cleanAcc = String(account || "").trim().toLowerCase().replace(/^@/, "");
-        let lastErr = null;
-        for (const limit of QUEUE_HISTORY_LIMITS) {
-          for (const node of HIVE_NODES) {
-            try {
-              const data = await fetchWithTimeout(node, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  jsonrpc: "2.0",
-                  id: Date.now(),
-                  method: "condenser_api.get_account_history",
-                  params: [cleanAcc, -1, limit]
-                })
-              }, 6000);
-              if (Array.isArray(data?.result)) {
-                state.activeHiveNode = node;
-                return { hist: data.result, limitUsed: limit };
-              }
-            } catch (err) {
-              lastErr = err;
-            }
-          }
-        }
-        throw lastErr || new Error("Unable to fetch account history from Hive RPC nodes");
-      }
-
       async function fetchAccountHistoryPaged(account, maxPages = MAX_HISTORY_PAGES) {
         const acc = String(account || "").trim().toLowerCase().replace(/^@/, "");
         if (!acc) return [];
@@ -1288,6 +1259,10 @@
         state.viewedUser = clean;
         $("accountInput").value = clean;
         updateAdminVisibility();
+
+        if (CO_ADMINS.includes(clean)) {
+          scanIncomingTreasuryDeposits();
+        }
 
         try {
           const [bal, unstakes, hiveAccs] = await Promise.all([
@@ -1801,6 +1776,9 @@
             syncAuthButtons();
             fetchAccountState(user);
             syncOnChainMarket();
+            if (CO_ADMINS.includes(user)) {
+              scanIncomingTreasuryDeposits();
+            }
             toast(`Logged in as @${user}`);
           } else {
             toast(res?.message || "Login cancelled.", true);
@@ -1889,7 +1867,7 @@
                 <td class="${r.typeClass}">${escapeHtml(r.typeLabel)}</td>
                 <td class="num">${escapeHtml(r.receivedText)}</td>
                 <td>${r.statusBadge}</td>
-                <td><code>${escapeHtml(r.memo)}</code></td>
+                <td><code>${escapeHtml(r.memo || "(no memo)")}</code></td>
                 <td>${r.actionHtml}</td>
               </tr>
             `).join("")
@@ -1907,10 +1885,11 @@
           const askPrice = num(state.marketConfig.ask_hive);
           const bidPrice = num(state.marketConfig.bid_hive);
           try {
-            const { hist, limitUsed } = await fetchQueueHistory(tAcc);
-            if (hist.length >= limitUsed) {
-              toast(`Queue scan hit ${limitUsed}-op cap; older deposits may be omitted.`, true);
-            }
+            const paged = await fetchAccountHistoryPaged(tAcc, 3);
+            const hist = paged
+              .map(([, seq, entry]) => [seq, entry])
+              .sort((a, b) => a[0] - b[0]);
+
             const settledTxIds = new Set();
 
             for (const [, entry] of hist) {
@@ -1939,24 +1918,34 @@
                 const toLower = String(opData?.to || "").toLowerCase();
                 const fromLower = String(opData?.from || "").toLowerCase();
                 if (toLower === tAcc && String(opData?.amount || "").endsWith(" HIVE")) {
-                  const memo = String(opData.memo || "");
-                  if (!memo.toUpperCase().startsWith("ELIXIR:BUY")) continue;
+                  const memo = String(opData.memo || "").trim();
+                  const upperMemo = memo.toUpperCase();
+                  if (upperMemo.startsWith("ELIXIR:PAID:")) continue;
+
+                  const isBuyMemo = upperMemo.startsWith("ELIXIR:BUY");
                   const hiveIn = num(opData.amount.split(" ")[0]);
                   const estElx = askPrice > 0 ? floorToPrecision(hiveIn / askPrice, p).toFixed(p) : null;
                   const atIdx = memo.indexOf("@");
-                  const statedPrice = atIdx >= 0 ? num(memo.slice(atIdx + 1)) : null;
+                  const statedPrice = isBuyMemo && atIdx >= 0 ? num(memo.slice(atIdx + 1)) : null;
                   const priceMismatch = askPrice <= 0 || (statedPrice !== null && Math.abs(statedPrice - askPrice) > 0.001);
+
+                  let statusBadge = '<span class="badge-gtc">Pending</span>';
+                  if (settled) {
+                    statusBadge = '<span class="badge-settled">Settled</span>';
+                  } else if (!isBuyMemo) {
+                    statusBadge = '<span class="badge-warn">Unlabeled Transfer</span>';
+                  } else if (priceMismatch) {
+                    statusBadge = '<span class="badge-warn">Price Drift</span>';
+                  }
 
                   rows.push({
                     timestamp: entry.timestamp,
                     user: fromLower,
                     typeClass: "badge-bid",
-                    typeLabel: "BUY ELIXIR",
+                    typeLabel: isBuyMemo ? "BUY ELIXIR" : "HIVE TRANSFER",
                     receivedText: opData.amount,
                     settled,
-                    statusBadge: settled
-                      ? '<span class="badge-settled">Settled</span>'
-                      : (priceMismatch ? '<span class="badge-warn">Price Drift</span>' : '<span class="badge-gtc">Pending</span>'),
+                    statusBadge,
                     memo,
                     actionHtml: settled
                       ? '<span class="subtitle">Done</span>'
@@ -2131,6 +2120,9 @@
           document.querySelectorAll(".section-view").forEach(v => v.classList.remove("active"));
           btn.classList.add("active");
           $(btn.dataset.view).classList.add("active");
+          if (btn.dataset.view === "viewAdmin") {
+            scanIncomingTreasuryDeposits();
+          }
         });
       });
 
