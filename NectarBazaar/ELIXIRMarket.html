@@ -435,7 +435,7 @@
               </div>
             </div>
             <div id="deskBuySourceHint" class="info-box">
-              Locked to @nectarbytes tranche ask unless a lower P2P ask exists. Direct desk buys require manual co-admin fulfillment in Co-Admin Desk.
+              Locked to @nectarbytes tranche ask unless a lower P2P ask exists. Sends a unique timestamped order memo (<code>ELIXIR:BUY:&lt;qty&gt;@&lt;price&gt;:&lt;ts&gt;-&lt;nonce&gt;</code>) for verified fulfillment.
             </div>
             <button id="execDeskBuyBtn" class="btn-green" type="button" style="width:100%;">Buy ELIXIR with Native HIVE</button>
           </div>
@@ -452,7 +452,7 @@
               </div>
             </div>
             <div class="info-box">
-              Sends liquid <strong>ELIXIR</strong> to <strong>@nectarbytes</strong> with memo <code>ELIXIR:SELL:&lt;qty&gt;@&lt;price&gt;</code> for native L1 HIVE payout.
+              Sends liquid <strong>ELIXIR</strong> to <strong>@nectarbytes</strong> with memo <code>ELIXIR:SELL:&lt;qty&gt;@&lt;price&gt;:&lt;ts&gt;-&lt;nonce&gt;</code> for native L1 HIVE payout.
             </div>
             <button id="execDeskSellBtn" class="btn-amber" type="button" style="width:100%;">Sell ELIXIR for Native HIVE</button>
           </div>
@@ -740,14 +740,17 @@
           <h2 class="card-title">Incoming Treasury Desk Requests (@nectarbytes)</h2>
           <div class="row">
             <label class="pill" style="cursor:pointer;">
-              <input id="hideSettledChk" type="checkbox" checked style="width:auto;margin:0;" />
-              Hide Settled
+              <input id="hideSettledChk" type="checkbox" style="width:auto;margin:0;" />
+              Hide Fulfilled
             </label>
             <button id="refreshQueueBtn" class="btn-sm" type="button">Scan Recent L1 Transfers</button>
           </div>
         </div>
+        <div class="meta-strip" style="margin-bottom:10px;">
+          <span>Queue Scan Status: <strong id="queueDebugLabel">Idle</strong></span>
+        </div>
         <div class="info-box">
-          Shows incoming L1 HIVE transfers (<code>ELIXIR:BUY</code> and direct transfers) and incoming <code>ELIXIR:SELL</code> token transfers, deduplicated against outgoing <code>ELIXIR:FILLED:&lt;txid&gt;</code> and <code>ELIXIR:PAID:&lt;txid&gt;</code> memos.
+          Matches incoming HIVE orders (<code>ELIXIR:BUY:&lt;qty&gt;@&lt;price&gt;:&lt;ts&gt;-&lt;nonce&gt;</code> and direct transfers) against outgoing <code>ELIXIR:FILLED:&lt;ts&gt;-&lt;nonce&gt;:&lt;txid&gt;</code> memos, and re-verifies on-chain history right before sending ELIXIR to prevent double payouts.
         </div>
         <div class="table-wrap">
           <table>
@@ -755,6 +758,7 @@
               <tr>
                 <th>Time (UTC)</th>
                 <th>User</th>
+                <th>Order ID</th>
                 <th>Type</th>
                 <th class="num">Received</th>
                 <th>Status</th>
@@ -763,7 +767,7 @@
               </tr>
             </thead>
             <tbody id="adminQueueBody">
-              <tr><td colspan="7" style="text-align:center;color:var(--muted);padding:18px;">Click "Scan Recent L1 Transfers" to inspect incoming orders.</td></tr>
+              <tr><td colspan="8" style="text-align:center;color:var(--muted);padding:18px;">Click "Scan Recent L1 Transfers" to inspect incoming orders.</td></tr>
             </tbody>
           </table>
         </div>
@@ -785,6 +789,7 @@
       const HISTORY_PAGE_SIZE = 250;
       const MAX_HISTORY_PAGES = 4;
       const SIGNING_TIMEOUT_MS = 90000;
+      const ORDER_CODE_RE = /\b([0-9]{9,13}-[a-z0-9]{4,8})\b/i;
 
       const DEFAULT_ELIXIR_RULES = Object.freeze({
         symbol: "ELIXIR",
@@ -834,6 +839,8 @@
         queueScanPromise: null,
         orders: [],
         filledOrderIds: new Set(),
+        settledTxIds: new Set(),
+        fulfilledCodes: new Set(),
         queueRows: [],
         signingInFlight: false,
         signingToken: 0,
@@ -876,7 +883,7 @@
         el.style.borderColor = isErr ? "var(--red)" : "var(--accent)";
         el.style.display = "block";
         clearTimeout(el._t);
-        el._t = setTimeout(() => { el.style.display = "none"; }, 4500);
+        el._t = setTimeout(() => { el.style.display = "none"; }, 4800);
       }
 
       function num(v) {
@@ -900,6 +907,24 @@
         const iso = s.endsWith("Z") ? s : `${s}Z`;
         const ms = Date.parse(iso);
         return Number.isFinite(ms) ? ms : Date.now();
+      }
+
+      function generateOrderCode() {
+        const ts = Math.floor(Date.now() / 1000);
+        let nonce = "";
+        if (window.crypto && window.crypto.getRandomValues) {
+          const buf = new Uint8Array(2);
+          window.crypto.getRandomValues(buf);
+          nonce = Array.from(buf).map(b => b.toString(16).padStart(2, "0")).join("");
+        } else {
+          nonce = Math.random().toString(36).slice(2, 6).padEnd(4, "0");
+        }
+        return `${ts}-${nonce}`.toLowerCase();
+      }
+
+      function extractOrderCode(memo) {
+        const m = String(memo || "").match(ORDER_CODE_RE);
+        return m ? m[1].toLowerCase() : "";
       }
 
       function normalizeHolders(rawHolders, precision) {
@@ -1206,9 +1231,22 @@
           for (const tryLim of [limit, 100]) {
             try {
               const res = await hiveRpcCall("condenser_api.get_account_history", [acc, start, tryLim]);
-              if (Array.isArray(res)) {
+              if (Array.isArray(res) && res.length > 0) {
                 chunk = res;
                 break;
+              }
+            } catch (_) {}
+          }
+          if (!Array.isArray(chunk) || chunk.length === 0) {
+            // Fallback to account_history_api.get_account_history if condenser_api returned empty
+            try {
+              const alt = await hiveRpcCall("account_history_api.get_account_history", {
+                account: acc,
+                start,
+                limit: Math.min(limit, 250)
+              });
+              if (Array.isArray(alt?.history) && alt.history.length > 0) {
+                chunk = alt.history;
               }
             } catch (_) {}
           }
@@ -1408,7 +1446,7 @@
                   try {
                     const j = JSON.parse(opData.json);
                     const memo = j?.contractPayload?.memo || "";
-                    const m = String(memo).match(/^ELIXIR:FILL_BID:([^\s]+)/i);
+                    const m = String(memo).match(/^ELIXIR:FILL_BID:([^\s:]+)/i);
                     if (m) filledSet.add(m[1].toLowerCase());
                   } catch (_) {}
                 } else if (opData?.id === MARKET_CUSTOM_JSON_ID) {
@@ -1709,7 +1747,7 @@
         const { price: askPrice, source } = getEffectiveAskHive();
         $("treasuryAskDisplay").textContent = `${fmt(askPrice, 3)} HIVE`;
         $("treasuryAskDisplay").title = source;
-        $("deskBuySourceHint").innerHTML = `Active ask: <strong>${fmt(askPrice, 3)} HIVE</strong> (${escapeHtml(source)}). Direct desk buys require manual co-admin fulfillment in Co-Admin Desk.`;
+        $("deskBuySourceHint").innerHTML = `Active ask: <strong>${fmt(askPrice, 3)} HIVE</strong> (${escapeHtml(source)}). Sends a unique timestamped order memo (<code>ELIXIR:BUY:&lt;qty&gt;@&lt;price&gt;:&lt;ts&gt;-&lt;nonce&gt;</code>) for verified fulfillment.`;
 
         const buyQty = roundToPrecision(num($("deskBuyQty").value), p);
         $("deskBuyHiveTotal").value = (buyQty > 0 && askPrice > 0) ? `${(buyQty * askPrice).toFixed(3)} HIVE` : "";
@@ -1856,6 +1894,74 @@
         );
       }
 
+      function parseFulfillmentRecords(historyEntries, treasuryAcc) {
+        const settledTxIds = new Set();
+        const fulfilledCodes = new Set();
+
+        for (const entry of historyEntries) {
+          const op = entry?.op;
+          if (!Array.isArray(op)) continue;
+          const [opType, opData] = op;
+
+          if (opType === "transfer" && String(opData?.from || "").toLowerCase() === treasuryAcc) {
+            const memo = String(opData?.memo || "");
+            const upper = memo.toUpperCase();
+            if (upper.startsWith("ELIXIR:PAID:")) {
+              const code = extractOrderCode(memo);
+              if (code) fulfilledCodes.add(code);
+              const txMatch = memo.match(/([a-f0-9]{40})/i);
+              if (txMatch) settledTxIds.add(txMatch[1].toLowerCase());
+            }
+          } else if (opType === "custom_json" && opData?.id === "ssc-mainnet-hive") {
+            try {
+              const j = JSON.parse(opData.json);
+              const memo = String(j?.contractPayload?.memo || "");
+              const upper = memo.toUpperCase();
+              if (upper.startsWith("ELIXIR:FILLED:")) {
+                const code = extractOrderCode(memo);
+                if (code) fulfilledCodes.add(code);
+                const txMatch = memo.match(/([a-f0-9]{40})/i);
+                if (txMatch) settledTxIds.add(txMatch[1].toLowerCase());
+              }
+            } catch (_) {}
+          }
+        }
+        return { settledTxIds, fulfilledCodes };
+      }
+
+      async function verifyOrderAlreadyFulfilled(orderCode, hiveTxId) {
+        const cleanCode = String(orderCode || "").trim().toLowerCase();
+        const cleanTx = String(hiveTxId || "").trim().toLowerCase();
+        if (cleanCode && state.fulfilledCodes.has(cleanCode)) return true;
+        if (cleanTx && state.settledTxIds.has(cleanTx)) return true;
+
+        // Fresh on-chain check right before sending ELIXIR
+        const tAcc = (state.marketConfig.treasury || "nectarbytes").toLowerCase();
+        const paged = await fetchAccountHistoryPaged(tAcc, 2);
+        const entries = paged.map(([, , entry]) => entry);
+        const { settledTxIds, fulfilledCodes } = parseFulfillmentRecords(entries, tAcc);
+
+        fulfilledCodes.forEach(c => state.fulfilledCodes.add(c));
+        settledTxIds.forEach(t => state.settledTxIds.add(t));
+
+        if (cleanCode && fulfilledCodes.has(cleanCode)) return true;
+        if (cleanTx && settledTxIds.has(cleanTx)) return true;
+        return false;
+      }
+
+      function markQueueRowFulfilled(txId, orderCode) {
+        const cleanTx = String(txId || "").toLowerCase();
+        const cleanCode = String(orderCode || "").toLowerCase();
+        for (const row of state.queueRows) {
+          if ((cleanTx && row.txId === cleanTx) || (cleanCode && row.orderCode === cleanCode)) {
+            row.settled = true;
+            row.statusBadge = '<span class="badge-settled">Fulfilled</span>';
+            row.actionHtml = '<span class="subtitle">Fulfilled</span>';
+          }
+        }
+        renderAdminQueue();
+      }
+
       function renderAdminQueue() {
         const hideSettled = $("hideSettledChk").checked;
         const rows = state.queueRows.filter(r => !hideSettled || !r.settled);
@@ -1864,6 +1970,7 @@
               <tr>
                 <td>${escapeHtml(r.timestamp)}</td>
                 <td><strong>@${escapeHtml(r.user)}</strong></td>
+                <td><code>${escapeHtml(r.orderCode || r.txId.slice(0, 10))}</code></td>
                 <td class="${r.typeClass}">${escapeHtml(r.typeLabel)}</td>
                 <td class="num">${escapeHtml(r.receivedText)}</td>
                 <td>${r.statusBadge}</td>
@@ -1871,13 +1978,14 @@
                 <td>${r.actionHtml}</td>
               </tr>
             `).join("")
-          : `<tr><td colspan="7" style="text-align:center;color:var(--muted);padding:18px;">No unsettled incoming orders found.</td></tr>`;
+          : `<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:18px;">No matching incoming orders found in scanned history.</td></tr>`;
       }
 
       async function scanIncomingTreasuryDeposits() {
         if (state.queueScanPromise) return state.queueScanPromise;
         const btn = $("refreshQueueBtn");
         if (btn) btn.disabled = true;
+        $("queueDebugLabel").textContent = "Scanning...";
 
         state.queueScanPromise = (async () => {
           const tAcc = (state.marketConfig.treasury || "nectarbytes").toLowerCase();
@@ -1890,29 +1998,34 @@
               .map(([, seq, entry]) => [seq, entry])
               .sort((a, b) => a[0] - b[0]);
 
-            const settledTxIds = new Set();
+            const entries = hist.map(([, entry]) => entry);
+            const { settledTxIds, fulfilledCodes } = parseFulfillmentRecords(entries, tAcc);
+            state.settledTxIds = settledTxIds;
+            state.fulfilledCodes = fulfilledCodes;
 
+            // Track seen order codes in chronological order so replayed timestamps are flagged
+            const firstSeenTxByCode = new Map();
             for (const [, entry] of hist) {
-              const [opType, opData] = entry.op;
-              const fromLower = String(opData?.from || "").toLowerCase();
-              if (opType === "transfer" && fromLower === tAcc && opData.memo) {
-                const m = String(opData.memo).match(/^ELIXIR:PAID:([a-f0-9]+)/i);
-                if (m) settledTxIds.add(m[1].toLowerCase());
-              } else if (opType === "custom_json" && opData.id === "ssc-mainnet-hive") {
-                try {
-                  const j = JSON.parse(opData.json);
-                  const memo = j?.contractPayload?.memo || "";
-                  const m = String(memo).match(/^ELIXIR:FILLED:([a-f0-9]+)/i);
-                  if (m) settledTxIds.add(m[1].toLowerCase());
-                } catch (_) {}
+              const [opType, opData] = entry.op || [];
+              const txLower = String(entry.trx_id || "").toLowerCase();
+              let memo = "";
+              if (opType === "transfer") memo = String(opData?.memo || "");
+              else if (opType === "custom_json" && opData?.id === "ssc-mainnet-hive") {
+                try { memo = String(JSON.parse(opData.json)?.contractPayload?.memo || ""); } catch (_) {}
+              }
+              const upper = memo.toUpperCase();
+              if (upper.startsWith("ELIXIR:BUY") || upper.startsWith("ELIXIR:SELL")) {
+                const code = extractOrderCode(memo);
+                if (code && !firstSeenTxByCode.has(code)) {
+                  firstSeenTxByCode.set(code, txLower);
+                }
               }
             }
 
             const rows = [];
             for (const [, entry] of [...hist].reverse()) {
-              const [opType, opData] = entry.op;
+              const [opType, opData] = entry.op || [];
               const txLower = String(entry.trx_id || "").toLowerCase();
-              const settled = settledTxIds.has(txLower);
 
               if (opType === "transfer") {
                 const toLower = String(opData?.to || "").toLowerCase();
@@ -1923,22 +2036,34 @@
                   if (upperMemo.startsWith("ELIXIR:PAID:")) continue;
 
                   const isBuyMemo = upperMemo.startsWith("ELIXIR:BUY");
+                  const orderCode = extractOrderCode(memo);
+                  const isDuplicateCode = Boolean(orderCode && firstSeenTxByCode.get(orderCode) !== txLower);
+                  const settled = Boolean(
+                    settledTxIds.has(txLower) ||
+                    (orderCode && fulfilledCodes.has(orderCode) && !isDuplicateCode)
+                  );
+
                   const hiveIn = num(opData.amount.split(" ")[0]);
                   const estElx = askPrice > 0 ? floorToPrecision(hiveIn / askPrice, p).toFixed(p) : null;
                   const atIdx = memo.indexOf("@");
-                  const statedPrice = isBuyMemo && atIdx >= 0 ? num(memo.slice(atIdx + 1)) : null;
+                  const priceSegment = isBuyMemo && atIdx >= 0 ? memo.slice(atIdx + 1).split(":")[0] : "";
+                  const statedPrice = priceSegment ? num(priceSegment) : null;
                   const priceMismatch = askPrice <= 0 || (statedPrice !== null && Math.abs(statedPrice - askPrice) > 0.001);
 
-                  let statusBadge = '<span class="badge-gtc">Pending</span>';
+                  let statusBadge = '<span class="badge-gtc">Open</span>';
                   if (settled) {
-                    statusBadge = '<span class="badge-settled">Settled</span>';
+                    statusBadge = '<span class="badge-settled">Fulfilled</span>';
+                  } else if (isDuplicateCode) {
+                    statusBadge = '<span class="badge-warn">Duplicate Memo Code</span>';
                   } else if (!isBuyMemo) {
-                    statusBadge = '<span class="badge-warn">Unlabeled Transfer</span>';
+                    statusBadge = '<span class="badge-warn">Direct HIVE Transfer</span>';
                   } else if (priceMismatch) {
                     statusBadge = '<span class="badge-warn">Price Drift</span>';
                   }
 
                   rows.push({
+                    txId: txLower,
+                    orderCode,
                     timestamp: entry.timestamp,
                     user: fromLower,
                     typeClass: "badge-bid",
@@ -1948,13 +2073,13 @@
                     statusBadge,
                     memo,
                     actionHtml: settled
-                      ? '<span class="subtitle">Done</span>'
+                      ? '<span class="subtitle">Fulfilled</span>'
                       : (estElx && num(estElx) > 0
-                          ? `<button class="btn-green btn-sm" type="button" data-action="fulfill-buy" data-buyer="${escapeHtml(fromLower)}" data-qty="${escapeHtml(estElx)}" data-tx="${escapeHtml(txLower)}">Send ${escapeHtml(estElx)} ELIXIR</button>`
+                          ? `<button class="btn-green btn-sm" type="button" data-action="fulfill-buy" data-buyer="${escapeHtml(fromLower)}" data-qty="${escapeHtml(estElx)}" data-tx="${escapeHtml(txLower)}" data-code="${escapeHtml(orderCode)}">Send ${escapeHtml(estElx)} ELIXIR</button>`
                           : '<span class="badge-warn">Invalid Ask Price</span>')
                   });
                 }
-              } else if (opType === "custom_json" && opData.id === "ssc-mainnet-hive") {
+              } else if (opType === "custom_json" && opData?.id === "ssc-mainnet-hive") {
                 let j;
                 try { j = JSON.parse(opData.json); } catch (_) { continue; }
                 const toLower = String(j?.contractPayload?.to || "").toLowerCase();
@@ -1965,21 +2090,31 @@
                   String(j?.contractPayload?.memo || "").toUpperCase().startsWith("ELIXIR:SELL")
                 ) {
                   const sender = String(opData.required_auths?.[0] || opData.required_posting_auths?.[0] || "").toLowerCase();
+                  const memo = String(j.contractPayload.memo || "").trim();
+                  const orderCode = extractOrderCode(memo);
+                  const isDuplicateCode = Boolean(orderCode && firstSeenTxByCode.get(orderCode) !== txLower);
+                  const settled = Boolean(
+                    settledTxIds.has(txLower) ||
+                    (orderCode && fulfilledCodes.has(orderCode) && !isDuplicateCode)
+                  );
                   const elxIn = num(j.contractPayload.quantity);
                   const estHive = bidPrice > 0 ? floorToPrecision(elxIn * bidPrice, 3).toFixed(3) : null;
+
                   rows.push({
+                    txId: txLower,
+                    orderCode,
                     timestamp: entry.timestamp,
                     user: sender,
                     typeClass: "badge-ask",
                     typeLabel: "SELL ELIXIR",
                     receivedText: `${fmt(elxIn, p)} ELIXIR`,
                     settled,
-                    statusBadge: settled ? '<span class="badge-settled">Settled</span>' : '<span class="badge-gtc">Pending</span>',
-                    memo: String(j.contractPayload.memo || ""),
+                    statusBadge: settled ? '<span class="badge-settled">Fulfilled</span>' : '<span class="badge-gtc">Open</span>',
+                    memo,
                     actionHtml: settled
-                      ? '<span class="subtitle">Done</span>'
+                      ? '<span class="subtitle">Fulfilled</span>'
                       : (estHive && num(estHive) > 0
-                          ? `<button class="btn-amber btn-sm" type="button" data-action="fulfill-sell" data-seller="${escapeHtml(sender)}" data-qty="${escapeHtml(estHive)}" data-tx="${escapeHtml(txLower)}">Send ${escapeHtml(estHive)} HIVE</button>`
+                          ? `<button class="btn-amber btn-sm" type="button" data-action="fulfill-sell" data-seller="${escapeHtml(sender)}" data-qty="${escapeHtml(estHive)}" data-tx="${escapeHtml(txLower)}" data-code="${escapeHtml(orderCode)}">Send ${escapeHtml(estHive)} HIVE</button>`
                           : '<span class="badge-warn">Invalid Bid Price</span>')
                   });
                 }
@@ -1987,8 +2122,11 @@
             }
 
             state.queueRows = rows;
+            const openCount = rows.filter(r => !r.settled).length;
+            $("queueDebugLabel").textContent = `Scanned ${hist.length} ops on @${tAcc} (${state.activeHiveNode || "RPC"}) • ${rows.length} deposits (${openCount} open, ${rows.length - openCount} fulfilled)`;
             renderAdminQueue();
           } catch (err) {
+            $("queueDebugLabel").textContent = `Scan failed: ${err.message}`;
             toast("Queue scan failed: " + err.message, true);
           } finally {
             state.queueScanPromise = null;
@@ -2076,17 +2214,36 @@
         if (tr?.dataset.account) fetchAccountState(tr.dataset.account);
       });
 
-      $("adminQueueBody").addEventListener("click", (e) => {
+      $("adminQueueBody").addEventListener("click", async (e) => {
         const btn = e.target.closest("button[data-action]");
         if (!btn || state.signingInFlight) return;
         const txId = String(btn.dataset.tx || "").trim().toLowerCase();
+        const orderCode = String(btn.dataset.code || "").trim().toLowerCase();
         const qty = String(btn.dataset.qty || "").trim();
+
+        btn.disabled = true;
+        try {
+          const alreadyPaid = await verifyOrderAlreadyFulfilled(orderCode, txId);
+          if (alreadyPaid) {
+            markQueueRowFulfilled(txId, orderCode);
+            toast(`Order ${orderCode || txId.slice(0, 10)} was already fulfilled on-chain! Marked Fulfilled.`);
+            return;
+          }
+        } catch (err) {
+          btn.disabled = false;
+          toast("Could not verify fulfillment status on-chain: " + err.message, true);
+          return;
+        }
+        btn.disabled = false;
+
+        const outMemoTag = orderCode ? `${orderCode}:${txId}` : txId;
+
         if (btn.dataset.action === "fulfill-buy") {
           const buyer = String(btn.dataset.buyer || "").trim().toLowerCase();
           if (!buyer || !qty || !txId) return;
           broadcastEngineAction(
             "transfer",
-            { to: buyer, symbol: TOKEN_SYMBOL, quantity: qty, memo: `ELIXIR:FILLED:${txId}` },
+            { to: buyer, symbol: TOKEN_SYMBOL, quantity: qty, memo: `ELIXIR:FILLED:${outMemoTag}` },
             `Deliver ${qty} ELIXIR to @${buyer}`,
             () => {
               refreshTreasuryBalances();
@@ -2096,7 +2253,7 @@
         } else if (btn.dataset.action === "fulfill-sell") {
           const seller = String(btn.dataset.seller || "").trim().toLowerCase();
           if (!seller || !qty || !txId) return;
-          sendNativeHive(seller, qty, `ELIXIR:PAID:${txId}`, () => {
+          sendNativeHive(seller, qty, `ELIXIR:PAID:${outMemoTag}`, () => {
             refreshTreasuryBalances();
             scanIncomingTreasuryDeposits();
           });
@@ -2207,14 +2364,17 @@
             return;
           }
           const hiveCost = (qty * activeAsk).toFixed(3);
+          const orderCode = generateOrderCode();
+          const buyMemo = `ELIXIR:BUY:${qty.toFixed(p)}@${activeAsk.toFixed(3)}:${orderCode}`;
           handedOffToSigning = true;
           sendNativeHive(
             treasury,
             hiveCost,
-            `ELIXIR:BUY:${qty.toFixed(p)}@${activeAsk.toFixed(3)}`,
+            buyMemo,
             () => {
               fetchAccountState(activeUserToRefresh());
               refreshTreasuryBalances();
+              scanIncomingTreasuryDeposits();
             }
           );
         } catch (err) {
@@ -2230,11 +2390,20 @@
         const bidPrice = num(state.marketConfig.bid_hive);
         if (qty <= 0) return toast("Enter ELIXIR quantity to sell.", true);
         if (bidPrice <= 0) return toast("Desk bid price is unavailable; refresh order book first.", true);
+        const orderCode = generateOrderCode();
         broadcastEngineAction(
           "transfer",
-          { to: state.marketConfig.treasury, symbol: TOKEN_SYMBOL, quantity: qty.toFixed(p), memo: `ELIXIR:SELL:${qty.toFixed(p)}@${bidPrice.toFixed(3)}` },
+          {
+            to: state.marketConfig.treasury,
+            symbol: TOKEN_SYMBOL,
+            quantity: qty.toFixed(p),
+            memo: `ELIXIR:SELL:${qty.toFixed(p)}@${bidPrice.toFixed(3)}:${orderCode}`
+          },
           `Sell ${qty.toFixed(p)} ELIXIR for Native HIVE`,
-          () => fetchAccountState(activeUserToRefresh())
+          () => {
+            fetchAccountState(activeUserToRefresh());
+            scanIncomingTreasuryDeposits();
+          }
         );
       });
 
