@@ -777,6 +777,7 @@
       const CONFIG_KEY = "elixir_direct_desk_config_v1";
       const MODE_KEY = "elixir_ledger_mode_v1";
       const LAST_EXPORT_KEY = "elixir_last_exported_snapshot_id_v1";
+      const FULFILLED_KEY = "elixir_fulfilled_orders_v1";
       const ORDER_CODE_RE = /\b([0-9]{9,13}-[a-z0-9]{4,8})\b/i;
       const WALLET_OP_FILTER_LOW = (1 << 2) | (1 << 18);
 
@@ -852,6 +853,8 @@
         soldInTranche: 0,
         settledTxIds: new Set(),
         fulfilledCodes: new Set(),
+        localFulfilledTxIds: new Set(),
+        localFulfilledCodes: new Set(),
         queueRows: [],
         ledger: [],
         pendingUnstakesLocal: [], // [{ txID, account, quantity, created_at, unlocks_at }]
@@ -867,6 +870,67 @@
       const floorP = (v, p) => Math.floor((num(v) + 1e-12) * Math.pow(10, p)) / Math.pow(10, p);
       const codeFromMemo = (m) => (String(m || "").match(ORDER_CODE_RE)?.[1] || "").toLowerCase();
 
+      function loadPersistedFulfilled() {
+        try {
+          const raw = localStorage.getItem(FULFILLED_KEY);
+          if (!raw) return;
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed.txIds)) {
+            parsed.txIds.forEach(id => {
+              if (id) {
+                const clean = String(id).toLowerCase();
+                state.localFulfilledTxIds.add(clean);
+                state.settledTxIds.add(clean);
+              }
+            });
+          }
+          if (Array.isArray(parsed.codes)) {
+            parsed.codes.forEach(code => {
+              if (code) {
+                const clean = String(code).toLowerCase();
+                state.localFulfilledCodes.add(clean);
+                state.fulfilledCodes.add(clean);
+              }
+            });
+          }
+        } catch (_) {}
+      }
+
+      function persistFulfilledOrders() {
+        try {
+          localStorage.setItem(FULFILLED_KEY, JSON.stringify({
+            txIds: [...new Set([...state.localFulfilledTxIds, ...state.settledTxIds])],
+            codes: [...new Set([...state.localFulfilledCodes, ...state.fulfilledCodes])]
+          }));
+        } catch (_) {}
+      }
+
+      function markOrderFulfilled(txId, code, isLocalLedger = false) {
+        const cleanTx = String(txId || "").trim().toLowerCase();
+        const cleanCode = String(code || "").trim().toLowerCase();
+        if (cleanTx) {
+          state.settledTxIds.add(cleanTx);
+          if (isLocalLedger) state.localFulfilledTxIds.add(cleanTx);
+        }
+        if (cleanCode) {
+          state.fulfilledCodes.add(cleanCode);
+          if (isLocalLedger) state.localFulfilledCodes.add(cleanCode);
+        }
+        persistFulfilledOrders();
+      }
+
+      function isOrderCompleted(txLower, code, unique) {
+        const cleanTx = String(txLower || "").toLowerCase();
+        const cleanCode = String(code || "").toLowerCase();
+        if (cleanTx && (state.settledTxIds.has(cleanTx) || state.localFulfilledTxIds.has(cleanTx))) {
+          return true;
+        }
+        if (cleanCode && (state.localFulfilledCodes.has(cleanCode) || (state.fulfilledCodes.has(cleanCode) && unique))) {
+          return true;
+        }
+        return false;
+      }
+
       function getLastExportedId() {
         try { return parseInt(localStorage.getItem(LAST_EXPORT_KEY) || "0", 10) || 0; } catch (_) { return 0; }
       }
@@ -881,7 +945,9 @@
           .map(r => `${r.account}:${r.liquid.toFixed(precision)}:${r.staked.toFixed(precision)}:${r.pendingUnstake.toFixed(precision)}`)
           .join("|");
         const p = (pending || []).map(u => `${u.txID}:${u.account}:${num(u.quantity).toFixed(precision)}`).join(",");
-        return `${b}#${p}`;
+        const fTx = [...state.localFulfilledTxIds].sort().join(",");
+        const fCd = [...state.localFulfilledCodes].sort().join(",");
+        return `${b}#${p}#${fTx}#${fCd}`;
       }
 
       function toast(msg, isErr = false) {
@@ -1032,6 +1098,7 @@
         renderLedger();
         updateTopBalancesFromState();
         renderDesk();
+        renderQueue();
         await recordSnapshotIfChanged(state.ledger, state.ledgerMeta.hive_head_block, true);
       }
 
@@ -1088,6 +1155,33 @@
         if (!clean) return [];
         const res = await hiveCall("condenser_api.get_account_history", [clean, -1, limit, WALLET_OP_FILTER_LOW, 0]);
         return Array.isArray(res) ? res : [];
+      }
+
+      function extractFulfilledFromHistory(hist) {
+        let sold = 0;
+        const settled = new Set(state.settledTxIds);
+        const codes = new Set(state.fulfilledCodes);
+        for (const [, entry] of hist) {
+          const [opType, opData] = entry.op || [];
+          if (opType === "custom_json" && opData?.id === "ssc-mainnet-hive") {
+            try {
+              const j = JSON.parse(opData.json);
+              const cp = j?.contractPayload || {};
+              const memo = String(cp.memo || "");
+              if (memo.toUpperCase().startsWith("ELIXIR:FILLED:") && String(cp.symbol || "") === TOKEN_SYMBOL) {
+                sold += num(cp.quantity);
+                const c = codeFromMemo(memo);
+                if (c) codes.add(c);
+                const parts = memo.split(":");
+                const refTx = String(parts[3] || "").trim().toLowerCase();
+                if (refTx) settled.add(refTx);
+                const txM = memo.match(/([a-f0-9]{40})/i);
+                if (txM) settled.add(txM[1].toLowerCase());
+              }
+            } catch (_) {}
+          }
+        }
+        return { sold, settled, codes };
       }
 
       function getRemainingTranche() {
@@ -1217,6 +1311,18 @@
             const latest = state.snapshots[state.snapshots.length - 1];
             state.ledger = latest.balances || [];
             state.pendingUnstakesLocal = latest.pending_unstakes || [];
+            if (Array.isArray(latest.fulfilled_tx_ids)) {
+              latest.fulfilled_tx_ids.forEach(id => {
+                const c = String(id || "").toLowerCase();
+                if (c) { state.localFulfilledTxIds.add(c); state.settledTxIds.add(c); }
+              });
+            }
+            if (Array.isArray(latest.fulfilled_codes)) {
+              latest.fulfilled_codes.forEach(code => {
+                const c = String(code || "").toLowerCase();
+                if (c) { state.localFulfilledCodes.add(c); state.fulfilledCodes.add(c); }
+              });
+            }
             state.ledgerMeta = {
               symbol: latest.symbol, issuer: latest.issuer, precision: latest.precision,
               supply_cap: latest.supply_cap, staking: latest.staking, unstake_days: latest.unstake_days,
@@ -1295,6 +1401,8 @@
           total_liquid: rows.reduce((s, r) => s + r.liquid, 0),
           total_staked: rows.reduce((s, r) => s + r.staked, 0),
           pending_unstakes: state.pendingUnstakesLocal,
+          fulfilled_tx_ids: [...state.localFulfilledTxIds],
+          fulfilled_codes: [...state.localFulfilledCodes],
           balances: rows
         };
 
@@ -1357,10 +1465,7 @@
           state.treasuryElx = num(bal?.balance);
         } catch (_) {}
         try {
-          const hist = await fetchHistory(treasury, 250);
-          let sold = 0;
-          const settled = new Set();
-          const codes = new Set();
+          const hist = await fetchHistory(treasury, 500);
           for (const [, entry] of hist) {
             const [opType, opData] = entry.op || [];
             if (opType === "custom_json" && opData?.id === MARKET_CUSTOM_JSON_ID) {
@@ -1376,23 +1481,13 @@
                   }
                 } catch (_) {}
               }
-            } else if (opType === "custom_json" && opData?.id === "ssc-mainnet-hive") {
-              try {
-                const j = JSON.parse(opData.json);
-                const memo = String(j?.contractPayload?.memo || "");
-                if (memo.toUpperCase().startsWith("ELIXIR:FILLED:") && String(j?.contractPayload?.symbol) === TOKEN_SYMBOL) {
-                  sold += num(j.contractPayload.quantity);
-                  const c = codeFromMemo(memo);
-                  if (c) codes.add(c);
-                  const txM = memo.match(/([a-f0-9]{40})/i);
-                  if (txM) settled.add(txM[1].toLowerCase());
-                }
-              } catch (_) {}
             }
           }
-          state.soldInTranche = sold;
-          state.settledTxIds = settled;
-          state.fulfilledCodes = codes;
+          const parsedFills = extractFulfilledFromHistory(hist);
+          state.soldInTranche = parsedFills.sold;
+          state.settledTxIds = parsedFills.settled;
+          state.fulfilledCodes = parsedFills.codes;
+          persistFulfilledOrders();
         } catch (_) {}
 
         if (state.user) {
@@ -1426,6 +1521,19 @@
           .filter(r => r.total > 0)
           .sort((a, b) => b.total - a.total);
         state.pendingUnstakesLocal = Array.isArray(data.pending_unstakes) ? data.pending_unstakes : [];
+        if (Array.isArray(data.fulfilled_tx_ids)) {
+          data.fulfilled_tx_ids.forEach(id => {
+            const c = String(id || "").toLowerCase();
+            if (c) { state.localFulfilledTxIds.add(c); state.settledTxIds.add(c); }
+          });
+        }
+        if (Array.isArray(data.fulfilled_codes)) {
+          data.fulfilled_codes.forEach(code => {
+            const c = String(code || "").toLowerCase();
+            if (c) { state.localFulfilledCodes.add(c); state.fulfilledCodes.add(c); }
+          });
+        }
+        persistFulfilledOrders();
         state.ledgerMeta = {
           symbol: data.symbol || TOKEN_SYMBOL,
           issuer: data.issuer || TOKEN_ISSUER,
@@ -1444,6 +1552,7 @@
         renderLedger();
         updateTopBalancesFromState();
         renderDesk();
+        renderQueue();
         await recordSnapshotIfChanged(state.ledger, state.ledgerMeta.hive_head_block);
       }
 
@@ -1534,6 +1643,8 @@
           hive_head_block: state.ledgerMeta?.hive_head_block || null,
           timestamp: new Date().toISOString(),
           pending_unstakes: state.pendingUnstakesLocal,
+          fulfilled_tx_ids: [...state.localFulfilledTxIds],
+          fulfilled_codes: [...state.localFulfilledCodes],
           balances: state.ledger
         };
         downloadJsonFile(payload, "ledger.json");
@@ -1625,13 +1736,34 @@
         });
       }
 
+      function buildQueueActionHtml(row) {
+        if (row.settled) return '<span class="badge-settled">Fulfilled</span>';
+        if (row.code && !row.unique) return '<span class="badge-warn">Duplicate ID</span>';
+        if (row.unique) {
+          return `<button class="btn-green btn-sm" type="button" data-buyer="${esc(row.user)}" data-qty="${esc(row.qty)}" data-tx="${esc(row.txLower)}" data-code="${esc(row.code)}">Send ${esc(row.qty)} ELIXIR</button>`;
+        }
+        return '<span class="subtitle">No Memo ID</span>';
+      }
+
       async function scanQueue() {
         const treasury = state.config.treasury || TOKEN_ISSUER;
         const p = state.precision;
         const ask = num(state.config.ask_hive) || 1.0;
         $("queueDebugLabel").textContent = `Scanning @${treasury}...`;
-        const hist = await fetchHistory(treasury, 250);
-        hist.sort((a, b) => a[0] - b[0]);
+        let hist = [];
+        try {
+          hist = await fetchHistory(treasury, 500);
+          hist.sort((a, b) => a[0] - b[0]);
+          const parsedFills = extractFulfilledFromHistory(hist);
+          state.soldInTranche = parsedFills.sold;
+          state.settledTxIds = parsedFills.settled;
+          state.fulfilledCodes = parsedFills.codes;
+          persistFulfilledOrders();
+        } catch (e) {
+          if (state.mode !== "json") throw e;
+          $("queueDebugLabel").textContent = "Offline / JSON Mode queue view";
+        }
+
         const firstByCode = new Map();
         for (const [, entry] of hist) {
           const [opType, opData] = entry.op || [];
@@ -1643,6 +1775,7 @@
             }
           }
         }
+
         const rows = [];
         for (const [, entry] of [...hist].reverse()) {
           const [opType, opData] = entry.op || [];
@@ -1652,23 +1785,52 @@
           const txLower = String(entry.trx_id || "").toLowerCase();
           const code = codeFromMemo(memo);
           const unique = Boolean(code && firstByCode.get(code) === txLower);
-          const settled = state.settledTxIds.has(txLower) || (code && state.fulfilledCodes.has(code) && unique);
+          const settled = isOrderCompleted(txLower, code, unique);
           const hiveIn = num(opData.amount.split(" ")[0]);
           const atPart = memo.includes("@") ? num(memo.split("@")[1].split(":")[0]) : 0;
           const qty = hiveIn > 0 ? floorP(hiveIn / (atPart > 0 ? atPart : ask), p).toFixed(p) : "0.000000";
-          let actionHtml = '<span class="subtitle">No Memo ID</span>';
-          if (settled) actionHtml = '<span class="badge-settled">Fulfilled</span>';
-          else if (code && !unique) actionHtml = '<span class="badge-warn">Duplicate ID</span>';
-          else if (unique) actionHtml = `<button class="btn-green btn-sm" type="button" data-buyer="${esc(opData.from)}" data-qty="${esc(qty)}" data-tx="${esc(txLower)}" data-code="${esc(code)}">Send ${esc(qty)} ELIXIR</button>`;
-          rows.push({ txLower, code, ts: entry.timestamp, user: opData.from, amt: opData.amount, memo, settled, actionHtml });
+          rows.push({
+            txLower,
+            code,
+            unique,
+            qty,
+            ts: entry.timestamp,
+            user: String(opData.from || "").toLowerCase(),
+            amt: opData.amount,
+            memo,
+            settled
+          });
         }
+
+        // Also include any locally recorded fulfilled orders not already in chain history
+        for (const txId of state.localFulfilledTxIds) {
+          if (!rows.some(r => r.txLower === txId)) {
+            rows.push({
+              txLower: txId,
+              code: "",
+              unique: false,
+              qty: (0).toFixed(p),
+              ts: "Local Ledger",
+              user: state.user || TOKEN_ISSUER,
+              amt: "0.000 HIVE",
+              memo: `ELIXIR:FILLED:LOCAL:${txId}`,
+              settled: true
+            });
+          }
+        }
+
         state.queueRows = rows;
         renderQueue();
       }
 
       function renderQueue() {
         const openOnly = $("openOnlyChk").checked;
-        const rows = state.queueRows.filter(r => !openOnly || !r.settled);
+        const normalizedRows = state.queueRows.map(r => {
+          const settled = r.settled || isOrderCompleted(r.txLower, r.code, r.unique);
+          return { ...r, settled, actionHtml: buildQueueActionHtml({ ...r, settled }) };
+        });
+        state.queueRows = normalizedRows;
+        const rows = normalizedRows.filter(r => !openOnly || !r.settled);
         $("queueDebugLabel").textContent = `${rows.filter(r => !r.settled).length} open`;
         $("queueBody").innerHTML = rows.length
           ? rows.map(r => `<tr><td>${esc(r.ts)}</td><td><strong>@${esc(r.user)}</strong></td><td><code>${esc(r.code || r.txLower.slice(0, 8))}</code></td><td class="num">${esc(r.amt)}</td><td><code>${esc(r.memo || "—")}</code></td><td>${r.actionHtml}</td></tr>`).join("")
@@ -1732,6 +1894,7 @@
         try { localStorage.setItem(MODE_KEY, state.mode); } catch (_) {}
         updateModeUI();
         syncDeskData();
+        renderQueue();
         toast(`Switched to ${state.mode === "json" ? "Self-Contained JSON Mode" : "Live Hive-Engine Mode"}.`);
       });
 
@@ -1783,6 +1946,19 @@
           if (!snap) return;
           state.ledger = snap.balances || [];
           state.pendingUnstakesLocal = snap.pending_unstakes || [];
+          if (Array.isArray(snap.fulfilled_tx_ids)) {
+            snap.fulfilled_tx_ids.forEach(id => {
+              const c = String(id || "").toLowerCase();
+              if (c) { state.localFulfilledTxIds.add(c); state.settledTxIds.add(c); }
+            });
+          }
+          if (Array.isArray(snap.fulfilled_codes)) {
+            snap.fulfilled_codes.forEach(code => {
+              const c = String(code || "").toLowerCase();
+              if (c) { state.localFulfilledCodes.add(c); state.fulfilledCodes.add(c); }
+            });
+          }
+          persistFulfilledOrders();
           state.ledgerMeta = {
             symbol: snap.symbol, issuer: snap.issuer, precision: snap.precision,
             supply_cap: snap.supply_cap, staking: snap.staking, unstake_days: snap.unstake_days,
@@ -1793,6 +1969,7 @@
           $("exportLedgerBtn").disabled = false;
           renderLedger();
           updateTopBalancesFromState();
+          renderQueue();
           toast(`Viewing snapshot #${snap.id}`);
         } else if (dlBtn) {
           const snap = state.snapshots.find(s => s.id === parseInt(dlBtn.dataset.dlSnap, 10));
@@ -1854,6 +2031,8 @@
 
         if (state.mode === "json") {
           const treasury = state.config.treasury || TOKEN_ISSUER;
+          const orderCode = genCode();
+          const localTx = `local-sale-${Date.now()}-${orderCode}`;
           await mutateJsonLedger(`Sale ${qty} to @${user}`, () => {
             const fromRow = getOrCreateRow(treasury);
             if (qty > fromRow.liquid + 1e-9) {
@@ -1864,6 +2043,7 @@
             fromRow.liquid -= qty;
             toRow.liquid += qty;
             state.soldInTranche += qty;
+            markOrderFulfilled(localTx, orderCode, true);
             toast(`Recorded purchase of ${qty.toFixed(state.precision)} ELIXIR for @${user} in JSON ledger.`);
           });
           return;
@@ -1995,17 +2175,40 @@
         });
       });
 
-      $("queueBody").addEventListener("click", (e) => {
+      $("queueBody").addEventListener("click", async (e) => {
         const btn = e.target.closest("button[data-buyer]");
         if (!btn || state.busy) return;
-        if (!window.hive_keychain || !CO_ADMINS.includes(state.user)) return toast("Co-admin login required.", true);
         const { buyer, qty, tx, code } = btn.dataset;
         if (!code) return;
+
+        if (state.mode === "json") {
+          if (!CO_ADMINS.includes(String(state.user || "").toLowerCase())) return toast("Co-admin login required.", true);
+          const treasury = state.config.treasury || TOKEN_ISSUER;
+          const sendQty = num(qty);
+          await mutateJsonLedger(`Fulfill ${code} for @${buyer}`, () => {
+            const fromRow = getOrCreateRow(treasury);
+            if (sendQty > fromRow.liquid + 1e-9) {
+              toast(`Insufficient @${treasury} liquid balance (${fromRow.liquid.toFixed(state.precision)}).`, true);
+              return false;
+            }
+            const toRow = getOrCreateRow(buyer);
+            fromRow.liquid -= sendQty;
+            toRow.liquid += sendQty;
+            state.soldInTranche += sendQty;
+            markOrderFulfilled(tx, code, true);
+            toast(`Marked order ${code} fulfilled for @${buyer} in local ledger.`);
+          });
+          return;
+        }
+
+        if (!window.hive_keychain || !CO_ADMINS.includes(state.user)) return toast("Co-admin login required.", true);
         state.busy = true;
         const payload = { contractName: "tokens", contractAction: "transfer", contractPayload: { to: buyer, symbol: TOKEN_SYMBOL, quantity: qty, memo: `ELIXIR:FILLED:${code}:${tx}` } };
         window.hive_keychain.requestCustomJson(state.user, "ssc-mainnet-hive", "Active", JSON.stringify(payload), `Send ${qty} ELIXIR`, (res) => {
           state.busy = false;
           if (!res?.success) return toast(res?.message || "Cancelled.", true);
+          markOrderFulfilled(tx, code, false);
+          renderQueue();
           toast(`Sent ${qty} ELIXIR to @${buyer}.`);
           setTimeout(() => { syncDeskData(); scanQueue().catch(() => {}); }, 4000);
         });
@@ -2028,6 +2231,7 @@
 
       (async () => {
         loadLocalConfig();
+        loadPersistedFulfilled();
         await refreshSnapshotHistory();
         updateModeUI();
         renderDesk();
