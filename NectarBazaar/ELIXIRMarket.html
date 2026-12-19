@@ -168,6 +168,15 @@
       margin-bottom: 16px;
     }
 
+    .warn-banner {
+      display: none;
+      background: rgba(248, 113, 113, 0.12);
+      border: 1px solid var(--red);
+      border-radius: var(--radius);
+      padding: 12px 16px;
+      margin-bottom: 16px;
+    }
+
     .mode-banner {
       background: rgba(56, 189, 248, 0.1);
       border: 1px solid var(--cyan);
@@ -321,6 +330,16 @@
       </div>
     </div>
 
+    <div id="replayWarnBanner" class="warn-banner">
+      <div class="row" style="justify-content:space-between; gap:12px;">
+        <div>
+          <strong style="color:var(--red);">Backup Replay Warning</strong>
+          <div id="replayWarnText" class="subtitle" style="color:var(--text);"></div>
+        </div>
+        <button id="replayWarnDismissBtn" class="btn-sm" type="button">Hide</button>
+      </div>
+    </div>
+
     <div id="adminExportBanner" class="prompt-banner">
       <div class="row" style="justify-content:space-between; gap:12px;">
         <div>
@@ -393,7 +412,7 @@
         </div>
 
         <div id="buyModeInfo" class="info-box">
-          In <strong>Live Hive-Engine</strong>, Keychain sends HIVE for your order. In <strong>Hive Backup</strong>, purchases are logged directly to Hive as a backup record. In <strong>Offline Saved File</strong>, changes stay on your device.
+          In <strong>Live Hive-Engine</strong> or <strong>Hive Backup</strong>, Keychain sends HIVE to @nectarbytes and an admin fulfills your order. In <strong>Offline Saved File</strong>, changes stay on your device.
         </div>
 
         <button id="buyBtn" class="btn-green" type="button" style="width:100%;">Buy ELIXIR</button>
@@ -770,6 +789,9 @@
 
   <script>
     (() => {
+      // Set to true if Hive-Engine shuts down permanently to force L1-only mode.
+      const L1_ONLY = false;
+
       const TOKEN_SYMBOL = "ELIXIR";
       const TOKEN_ISSUER = "nectarbytes";
       const TOKEN_PRECISION_DEFAULT = 6;
@@ -851,7 +873,7 @@
       }
 
       const state = {
-        mode: "live",
+        mode: L1_ONLY ? "l1" : "live",
         authority: "none",
         lastLiveBlock: 0,
         activeHe: null,
@@ -868,6 +890,7 @@
         queueRows: [],
         ledger: [],
         ledgerEvents: [],
+        skippedEvents: [],
         lastEventSeq: 0,
         pendingUnstakesLocal: [],
         ledgerMeta: null,
@@ -887,12 +910,23 @@
       const toUnits = (v) => Math.round(num(v) * getScale());
       const fromUnits = (u) => u / getScale();
 
+      function updateReplayWarning(skipped) {
+        const banner = $("replayWarnBanner");
+        if (!skipped || !skipped.length) {
+          banner.style.display = "none";
+          return;
+        }
+        $("replayWarnText").textContent = `${skipped.length} backup event(s) were skipped during replay (for example, insufficient balance or missing unstake). Latest: ${skipped[skipped.length - 1]}`;
+        banner.style.display = "block";
+      }
+
       function replayLedgerEvents(events) {
         const balances = new Map();
         const pendingUnstakes = [];
         const seenEventIds = new Set();
         const seenOrderCodes = new Set();
         const seenTxIds = new Set();
+        const skippedEvents = [];
         let soldUnits = 0;
 
         const getAcc = (acc) => {
@@ -916,6 +950,9 @@
             case "checkpoint": {
               balances.clear();
               pendingUnstakes.length = 0;
+              seenOrderCodes.clear();
+              seenTxIds.clear();
+              skippedEvents.length = 0;
               for (const row of ev.balances || []) {
                 const acc = normalizeAccount(row.account);
                 if (!acc) continue;
@@ -948,21 +985,27 @@
               if (code) seenOrderCodes.add(code);
               if (tx) seenTxIds.add(tx);
 
-              const from = getAcc(ev.from || state.config.treasury || TOKEN_ISSUER);
+              const fromAcc = normalizeAccount(ev.from || state.config.treasury || TOKEN_ISSUER);
+              const from = getAcc(fromAcc);
               const to = getAcc(ev.to);
               if (qty > 0 && from.liquid >= qty) {
                 from.liquid -= qty;
                 to.liquid += qty;
                 soldUnits += qty;
+              } else {
+                skippedEvents.push(`sale ${code || ev.id}: @${fromAcc} had ${fromUnits(from.liquid).toFixed(state.precision)}, needed ${fromUnits(qty).toFixed(state.precision)}`);
               }
               break;
             }
             case "transfer": {
-              const from = getAcc(ev.from);
+              const fromAcc = normalizeAccount(ev.from);
+              const from = getAcc(fromAcc);
               const to = getAcc(ev.to);
               if (qty > 0 && from.liquid >= qty) {
                 from.liquid -= qty;
                 to.liquid += qty;
+              } else {
+                skippedEvents.push(`transfer ${ev.id}: @${fromAcc} had ${fromUnits(from.liquid).toFixed(state.precision)}, needed ${fromUnits(qty).toFixed(state.precision)}`);
               }
               break;
             }
@@ -971,6 +1014,8 @@
               if (qty > 0 && r.liquid >= qty) {
                 r.liquid -= qty;
                 r.staked += qty;
+              } else {
+                skippedEvents.push(`stake @${r.account}: had ${fromUnits(r.liquid).toFixed(state.precision)}, needed ${fromUnits(qty).toFixed(state.precision)}`);
               }
               break;
             }
@@ -987,6 +1032,8 @@
                   created_at: ev.timestamp,
                   unlocks_at: ev.unlocks_at
                 });
+              } else {
+                skippedEvents.push(`unstake @${r.account}: staked ${fromUnits(r.staked).toFixed(state.precision)}, needed ${fromUnits(qty).toFixed(state.precision)}`);
               }
               break;
             }
@@ -1000,6 +1047,8 @@
                 r.pendingUnstake -= move;
                 r.staked += move;
                 pendingUnstakes.splice(idx, 1);
+              } else {
+                skippedEvents.push(`cancel_unstake ${ev.tx_id}: not found for @${targetAcc}`);
               }
               break;
             }
@@ -1012,6 +1061,8 @@
                 r.pendingUnstake -= move;
                 r.liquid += move;
                 pendingUnstakes.splice(idx, 1);
+              } else {
+                skippedEvents.push(`reconcile_unstake ${ev.tx_id}: not found`);
               }
               break;
             }
@@ -1045,6 +1096,7 @@
           sold_in_tranche: fromUnits(soldUnits),
           seenOrderCodes,
           seenTxIds,
+          skippedEvents,
           maxSeq
         };
       }
@@ -1130,8 +1182,9 @@
         }
         ensureGenesisEvent();
         const nextSeq = state.lastEventSeq + 1;
+        const shouldBroadcastL1 = !opts.localOnly && (state.mode === "l1" || opts.forceBroadcastL1);
 
-        if (state.mode === "l1" && !opts.localOnly) {
+        if (shouldBroadcastL1) {
           const signer = opts.signer || state.user;
           if (!signer) {
             toast("Sign in with Hive Keychain to save to the Hive backup.", true);
@@ -1160,7 +1213,7 @@
             return false;
           }
           toast("Saved to Hive backup.");
-          setTimeout(() => syncLedgerFromLayer1({ silent: true }), 3500);
+          setTimeout(() => syncLedgerFromLayer1({ silent: true, fullHistory: eventData.type === "checkpoint" }), 3500);
         }
 
         state.lastEventSeq = nextSeq;
@@ -1176,8 +1229,9 @@
         state.ledger = replayed.balances;
         state.pendingUnstakesLocal = replayed.pending_unstakes;
         state.soldInTranche = replayed.sold_in_tranche;
+        state.skippedEvents = replayed.skippedEvents;
         state.lastEventSeq = Math.max(state.lastEventSeq, replayed.maxSeq);
-        state.authority = state.mode === "l1" ? "l1" : "local";
+        state.authority = shouldBroadcastL1 ? "l1" : "local";
 
         state.ledgerMeta = {
           ...(state.ledgerMeta || {}),
@@ -1190,11 +1244,12 @@
           unstake_transactions: UNSTAKE_TRANSACTIONS,
           token_delegation: TOKEN_DELEGATION_ENABLED,
           authority: state.authority,
-          source: state.mode === "l1" ? "Hive Backup Log" : `Saved Locally (${reason || ev.type})`,
+          source: shouldBroadcastL1 ? "Hive Backup Log" : `Saved Locally (${reason || ev.type})`,
           hive_head_block: `update-${state.lastEventSeq}`,
           timestamp: ev.timestamp
         };
 
+        updateReplayWarning(state.skippedEvents);
         syncTreasuryFromLedger();
         $("exportLedgerBtn").disabled = false;
         renderLedger();
@@ -1353,9 +1408,10 @@
       }
 
       function updateModeUI() {
+        if (L1_ONLY && state.mode === "live") state.mode = "l1";
         $("ledgerModeSelect").value = state.mode;
         if (state.mode === "l1") {
-          $("modeTitle").textContent = "Data Source: Hive Backup";
+          $("modeTitle").textContent = L1_ONLY ? "Data Source: Hive Backup (L1-Only)" : "Data Source: Hive Backup";
           $("modeTitle").style.color = "var(--green)";
           $("modeDesc").innerHTML = "Reading balances from a backup log stored on Hive. Works even if Hive-Engine is offline.";
           $("heDot").className = "dot ok";
@@ -1408,6 +1464,7 @@
       }
 
       async function heCall(method, params) {
+        if (L1_ONLY) throw new Error("L1-only mode is enabled.");
         const list = state.activeHe ? [state.activeHe, ...HE_NODES.filter(n => n !== state.activeHe)] : HE_NODES;
         for (const base of list) {
           try {
@@ -1458,13 +1515,15 @@
         return Array.isArray(res) ? res : [];
       }
 
-      async function fetchPagedHistory(acc, maxOps = 2000) {
+      async function fetchPagedHistory(acc, maxOps = 2000, ignoreCursor = false) {
         const clean = normalizeAccount(acc);
         const all = new Map();
         let start = -1;
         let fetched = 0;
         let cursor = 0;
-        try { cursor = parseInt(localStorage.getItem(L1_CURSOR_KEY) || "0", 10) || 0; } catch (_) {}
+        if (!ignoreCursor) {
+          try { cursor = parseInt(localStorage.getItem(L1_CURSOR_KEY) || "0", 10) || 0; } catch (_) {}
+        }
 
         while (fetched < maxOps) {
           const batchSize = Math.min(500, maxOps - fetched);
@@ -1477,7 +1536,7 @@
             const idx = Number(item[0]);
             if (Number.isFinite(idx) && idx < minIdx) minIdx = idx;
             all.set(idx, item);
-            if (cursor > 0 && idx <= cursor) hitCursor = true;
+            if (!ignoreCursor && cursor > 0 && idx <= cursor) hitCursor = true;
           }
           fetched += batch.length;
           if (hitCursor || minIdx <= 0 || batch.length < batchSize) break;
@@ -1556,7 +1615,7 @@
         if (!silent) $("ledgerSourceLabel").textContent = "Syncing Hive backup...";
         try {
           const treasury = normalizeAccount(state.config.treasury || TOKEN_ISSUER);
-          const hist = await fetchPagedHistory(treasury, 2000);
+          const hist = await fetchPagedHistory(treasury, 2000, Boolean(opts.fullHistory));
           const l1Events = parseL1LedgerEvents(hist, treasury);
           if (!l1Events.length) {
             if (!silent) toast("No backup updates found yet.", true);
@@ -1589,6 +1648,7 @@
       }
 
       async function syncHeToL1Checkpoint() {
+        if (L1_ONLY) return toast("L1-only mode is enabled.", true);
         if (!CO_ADMINS.includes(normalizeAccount(state.user))) {
           return toast("Admin sign-in (@bulliontools or @nectarbytes) required.", true);
         }
@@ -1655,13 +1715,14 @@
           }, "Match to Hive-Engine", {
             signer: state.user,
             auth: "Active",
+            forceBroadcastL1: state.mode !== "json",
             localOnly: state.mode === "json"
           });
 
           if (ok) {
-            toast(state.mode === "l1"
-              ? "Published updated Hive backup."
-              : "Saved updated backup locally (switch to Hive Backup to publish).");
+            toast(state.mode === "json"
+              ? "Saved updated backup locally."
+              : "Published updated Hive backup checkpoint.");
           }
         } catch (e) {
           toast(`Sync failed: ${e.message}`, true);
@@ -1803,8 +1864,10 @@
             if (num(j.tranche_limit) >= 0) state.config.tranche_limit = num(j.tranche_limit);
             if (j.treasury) state.config.treasury = normalizeAccount(j.treasury);
           }
-          const savedMode = localStorage.getItem(MODE_KEY);
-          if (savedMode === "live" || savedMode === "l1" || savedMode === "json") state.mode = savedMode;
+          if (!L1_ONLY) {
+            const savedMode = localStorage.getItem(MODE_KEY);
+            if (savedMode === "live" || savedMode === "l1" || savedMode === "json") state.mode = savedMode;
+          }
         } catch (_) {}
       }
 
@@ -1945,8 +2008,8 @@
           renderDesk();
           return;
         }
-        if (state.mode === "l1") {
-          await syncLedgerFromLayer1({ silent: true });
+        if (state.mode === "l1" || L1_ONLY) {
+          await syncLedgerFromLayer1({ silent: true, fullHistory: false });
           syncTreasuryFromLedger();
           updateTopBalancesFromState();
           renderDesk();
@@ -2000,7 +2063,7 @@
           } catch (_) {}
         }
         renderDesk();
-        loadLedgerLive({ silent: true });
+        loadLedgerLive({ silent: true, preserveEvents: true });
       }
 
       async function applyLedgerData(data, sourceLabel, opts = {}) {
@@ -2024,7 +2087,7 @@
 
         if (Array.isArray(data?.events) && data.events.length) {
           state.ledgerEvents = data.events;
-        } else {
+        } else if (!opts.preserveEvents) {
           const rawList = Array.isArray(data) ? data : (data?.balances || []);
           const byAcc = new Map();
           for (const b of rawList) {
@@ -2048,11 +2111,31 @@
           }];
         }
 
-        const replayed = replayLedgerEvents(state.ledgerEvents);
-        state.ledger = replayed.balances;
-        state.pendingUnstakesLocal = replayed.pending_unstakes;
-        state.soldInTranche = replayed.sold_in_tranche;
-        state.lastEventSeq = Math.max(Number(data?.last_seq) || 0, replayed.maxSeq);
+        if (opts.preserveEvents) {
+          const rawList = Array.isArray(data) ? data : (data?.balances || []);
+          state.ledger = rawList.map(b => {
+            const liquid = num(b.liquid ?? b.balance);
+            const staked = num(b.staked ?? b.stake);
+            const pendingUnstake = num(b.pendingUnstake ?? b.pending_unstake);
+            return {
+              account: normalizeAccount(b.account),
+              liquid,
+              staked,
+              pendingUnstake,
+              total: liquid + staked + pendingUnstake
+            };
+          }).filter(r => r.account).sort((a, b) => b.total - a.total);
+        } else {
+          const replayed = replayLedgerEvents(state.ledgerEvents);
+          state.ledger = replayed.balances;
+          state.pendingUnstakesLocal = replayed.pending_unstakes;
+          state.soldInTranche = replayed.sold_in_tranche;
+          state.skippedEvents = replayed.skippedEvents;
+          state.lastEventSeq = Math.max(Number(data?.last_seq) || 0, replayed.maxSeq);
+          replayed.seenTxIds.forEach(id => { state.localFulfilledTxIds.add(id); state.settledTxIds.add(id); });
+          replayed.seenOrderCodes.forEach(code => { state.localFulfilledCodes.add(code); state.fulfilledCodes.add(code); });
+          updateReplayWarning(state.skippedEvents);
+        }
 
         if (Array.isArray(data?.fulfilled_tx_ids)) {
           data.fulfilled_tx_ids.forEach(id => {
@@ -2066,8 +2149,6 @@
             if (c) { state.localFulfilledCodes.add(c); state.fulfilledCodes.add(c); }
           });
         }
-        replayed.seenTxIds.forEach(id => { state.localFulfilledTxIds.add(id); state.settledTxIds.add(id); });
-        replayed.seenOrderCodes.forEach(code => { state.localFulfilledCodes.add(code); state.fulfilledCodes.add(code); });
         persistFulfilledOrders();
 
         state.authority = incomingAuthority;
@@ -2096,12 +2177,13 @@
         updateTopBalancesFromState();
         renderDesk();
         renderQueue();
-        if (!opts.skipSnapshot) {
+        if (!opts.skipSnapshot && !opts.preserveEvents) {
           await recordSnapshotIfChanged(state.ledger, state.ledgerMeta.hive_head_block);
         }
       }
 
       async function loadLedgerLive(opts = {}) {
+        if (L1_ONLY) return toast("L1-only mode is enabled.", true);
         const silent = Boolean(opts.silent);
         if (!silent) $("ledgerSourceLabel").textContent = "Loading live balances...";
         try {
@@ -2134,7 +2216,11 @@
               timestamp: new Date().toISOString()
             },
             "Live Hive-Engine",
-            { authority: "live", force: true }
+            {
+              authority: "live",
+              force: true,
+              preserveEvents: Boolean(opts.preserveEvents && state.ledgerEvents.length > 0)
+            }
           );
         } catch (e) {
           if (!silent) {
@@ -2216,7 +2302,7 @@
       async function loadPendingUnstakes() {
         const user = state.user || normalizeAccount($("accountInput").value);
         if (!user) return toast("Enter or sign in with a username first.", true);
-        if (state.mode === "json" || state.mode === "l1") {
+        if (state.mode === "json" || state.mode === "l1" || L1_ONLY) {
           const rows = state.pendingUnstakesLocal.filter(u => u.account === user);
           $("pendingUnstakesWrap").style.display = "block";
           $("pendingUnstakesBody").innerHTML = rows.length
@@ -2267,7 +2353,7 @@
         const cleanTx = String(txID || "").trim();
         if (!cleanTx) return toast("Enter or pick an unstake receipt to cancel.", true);
 
-        if (state.mode === "json" || state.mode === "l1") {
+        if (state.mode === "json" || state.mode === "l1" || L1_ONLY) {
           const exists = state.pendingUnstakesLocal.find(u => u.txID === cleanTx && u.account === user);
           if (!exists) return toast("Unstake receipt not found.", true);
           const ok = await appendLedgerEvent({
@@ -2321,7 +2407,7 @@
           state.fulfilledCodes = parsedFills.codes;
           persistFulfilledOrders();
         } catch (e) {
-          if (state.mode === "live") throw e;
+          if (state.mode === "live" && !L1_ONLY) throw e;
           $("queueDebugLabel").textContent = "Showing saved deposits";
         }
 
@@ -2429,7 +2515,12 @@
       });
 
       $("ledgerModeSelect").addEventListener("change", (e) => {
-        state.mode = e.target.value;
+        const nextMode = e.target.value;
+        if (L1_ONLY && nextMode === "live") {
+          e.target.value = "l1";
+          return toast("L1-only mode is enabled.", true);
+        }
+        state.mode = nextMode;
         try { localStorage.setItem(MODE_KEY, state.mode); } catch (_) {}
         updateModeUI();
         syncDeskData();
@@ -2448,8 +2539,8 @@
       $("refreshBtn").addEventListener("click", syncDeskData);
       $("syncHeToL1Btn").addEventListener("click", syncHeToL1Checkpoint);
       $("scanQueueBtn").addEventListener("click", () => scanQueue().catch(e => toast(e.message, true)));
-      $("loadLedgerLiveBtn").addEventListener("click", () => loadLedgerLive({ silent: false }));
-      $("syncL1Btn").addEventListener("click", () => syncLedgerFromLayer1({ silent: false }));
+      $("loadLedgerLiveBtn").addEventListener("click", () => loadLedgerLive({ silent: false, preserveEvents: false }));
+      $("syncL1Btn").addEventListener("click", () => syncLedgerFromLayer1({ silent: false, fullHistory: true }));
       $("loadLedgerJsonBtn").addEventListener("click", loadLedgerJson);
       $("exportLedgerBtn").addEventListener("click", exportLedgerJson);
       $("exportHistoryBtn").addEventListener("click", exportAllHistory);
@@ -2458,6 +2549,7 @@
       $("bannerExportLatestBtn").addEventListener("click", exportLatestSnapshot);
       $("bannerExportHistoryBtn").addEventListener("click", exportAllHistory);
       $("bannerDismissBtn").addEventListener("click", () => { $("adminExportBanner").style.display = "none"; });
+      $("replayWarnDismissBtn").addEventListener("click", () => { $("replayWarnBanner").style.display = "none"; });
       $("scanPayoutsBtn").addEventListener("click", scanPayouts);
       $("payoutSearchInput").addEventListener("input", renderPayouts);
       $("payoutTypeFilter").addEventListener("change", renderPayouts);
@@ -2474,9 +2566,10 @@
         await dbClearSnapshots();
         state.snapshots = [];
         setLastExportedId(0);
+        try { localStorage.removeItem(L1_CURSOR_KEY); } catch (_) {}
         renderSnapshotHistory();
         updateAdminExportBanner();
-        toast("Cleared saved copies.");
+        toast("Cleared saved copies and sync cursor.");
       });
 
       $("snapshotHistoryBody").addEventListener("click", async (e) => {
@@ -2522,7 +2615,7 @@
           $("keychainBtn").textContent = `@${state.user}`;
           $("switchAccountBtn").style.display = "inline-block";
           await syncDeskData();
-          if (CO_ADMINS.includes(state.user) && state.mode === "live") scanQueue().catch(() => {});
+          if (CO_ADMINS.includes(state.user)) scanQueue().catch(() => {});
           updateAdminExportBanner();
         });
       });
@@ -2545,7 +2638,8 @@
         const qty = num($("buyQty").value);
         if (qty <= 0) return toast("Enter how much ELIXIR to buy.", true);
 
-        if (state.mode === "json" || state.mode === "l1") {
+        // Offline JSON mode: local-only simulation
+        if (state.mode === "json") {
           const treasury = state.config.treasury || TOKEN_ISSUER;
           const fromRow = getRow(treasury);
           if (qty > fromRow.liquid + 1e-9) {
@@ -2560,7 +2654,7 @@
             quantity: floorP(qty, state.precision),
             order_code: orderCode,
             tx_id: localTx
-          }, `Buy ${qty} for @${user}`, { signer: user, auth: "Active", localOnly: state.mode === "json" });
+          }, `Buy ${qty} for @${user}`, { signer: user, auth: "Active", localOnly: true });
           if (ok) {
             markOrderFulfilled(localTx, orderCode, true);
             toast(`Recorded purchase of ${qty.toFixed(state.precision)} ELIXIR for @${user}.`);
@@ -2568,6 +2662,7 @@
           return;
         }
 
+        // Live and L1 modes: send HIVE on L1; admin fulfills from queue
         if (state.busy) return;
         if (!window.hive_keychain) return toast("Hive Keychain is not installed or unlocked.", true);
         await syncDeskData();
@@ -2580,7 +2675,7 @@
         window.hive_keychain.requestTransfer(user, state.config.treasury, cost, memo, "HIVE", (res) => {
           state.busy = false;
           if (!res?.success) return toast(res?.message || "Payment cancelled.", true);
-          toast(`Sent ${cost} HIVE to @${state.config.treasury}.`);
+          toast(`Sent ${cost} HIVE to @${state.config.treasury}. An admin will fulfill your order shortly.`);
           setTimeout(syncDeskData, 4000);
         });
       });
@@ -2591,7 +2686,7 @@
         const qty = num($("stakeQtyInput").value);
         if (qty <= 0) return toast("Enter an amount to stake.", true);
 
-        if (state.mode === "json" || state.mode === "l1") {
+        if (state.mode === "json" || state.mode === "l1" || L1_ONLY) {
           const row = getRow(user);
           if (qty > row.liquid + 1e-9) {
             return toast(`Not enough available ELIXIR (${row.liquid.toFixed(state.precision)}).`, true);
@@ -2624,7 +2719,7 @@
         const qty = num($("stakeQtyInput").value);
         if (qty <= 0) return toast("Enter an amount to unstake.", true);
 
-        if (state.mode === "json" || state.mode === "l1") {
+        if (state.mode === "json" || state.mode === "l1" || L1_ONLY) {
           const row = getRow(user);
           if (qty > row.staked + 1e-9) {
             return toast(`Not enough staked ELIXIR (${row.staked.toFixed(state.precision)}).`, true);
@@ -2658,7 +2753,7 @@
       });
 
       $("adjTransferBtn").addEventListener("click", async () => {
-        if (state.mode === "live") return toast("Switch to Hive Backup or Offline File to send a backup transfer.", true);
+        if (state.mode === "live" && !L1_ONLY) return toast("Switch to Hive Backup or Offline File to send a backup transfer.", true);
         const fromAcc = normalizeAccount($("adjFromInput").value);
         const toAcc = normalizeAccount($("adjToInput").value);
         const qty = num($("adjQtyInput").value);
@@ -2691,8 +2786,8 @@
           return;
         }
         if (!window.hive_keychain || !CO_ADMINS.includes(state.user)) return toast("Admin sign-in required.", true);
-        const customId = state.mode === "l1" ? LEDGER_CUSTOM_JSON_ID : MARKET_CUSTOM_JSON_ID;
-        const body = state.mode === "l1" ? { v: 1, app: TOKEN_SYMBOL, ...payload } : payload;
+        const customId = (state.mode === "l1" || L1_ONLY) ? LEDGER_CUSTOM_JSON_ID : MARKET_CUSTOM_JSON_ID;
+        const body = (state.mode === "l1" || L1_ONLY) ? { v: 1, app: TOKEN_SYMBOL, ...payload } : payload;
         if (customId === MARKET_CUSTOM_JSON_ID) {
           state.busy = true;
           window.hive_keychain.requestCustomJson(state.user, MARKET_CUSTOM_JSON_ID, "Active", JSON.stringify(payload), "Update ELIXIR Sale Settings", (r) => {
@@ -2723,11 +2818,11 @@
           return toast("Admin sign-in required.", true);
         }
 
-        const treasury = state.config.treasury || TOKEN_ISSUER;
+        const treasury = normalizeAccount(state.config.treasury || TOKEN_ISSUER);
         const sendQty = num(qty);
         const qtyStr = floorP(sendQty, state.precision).toFixed(state.precision);
 
-        // Offline JSON mode: local ledger only (no internet / no Keychain)
+        // Offline JSON mode: local ledger only
         if (state.mode === "json") {
           const fromRow = getRow(treasury);
           if (sendQty > fromRow.liquid + 1e-9) {
@@ -2748,7 +2843,29 @@
           return;
         }
 
-        // Live & L1 modes: send ELIXIR on Hive-Engine AND update parallel ledger atomically
+        // L1-only mode: record sale directly on Hive L1 backup
+        if (L1_ONLY || state.mode === "l1") {
+          const ok = await appendLedgerEvent({
+            type: "sale",
+            from: treasury,
+            to: buyer,
+            quantity: floorP(sendQty, state.precision),
+            order_code: code,
+            tx_id: tx
+          }, `Fulfill ${code} for @${buyer}`, {
+            signer: state.user,
+            auth: "Active",
+            forceBroadcastL1: true
+          });
+          if (ok) {
+            markOrderFulfilled(tx, code, true);
+            renderQueue();
+            toast(`Recorded order ${code} on Hive L1 backup for @${buyer}.`);
+          }
+          return;
+        }
+
+        // Dual Live mode: send ELIXIR on Hive-Engine AND update parallel ledger atomically using treasury as `from`
         ensureGenesisEvent();
         const nextSeq = state.lastEventSeq + 1;
         const ledgerPayload = {
@@ -2756,7 +2873,7 @@
           app: TOKEN_SYMBOL,
           op: "sale",
           seq: nextSeq,
-          from: state.user,
+          from: treasury,
           to: buyer,
           quantity: qtyStr,
           order_code: code,
@@ -2773,7 +2890,7 @@
 
         await appendLedgerEvent({
           type: "sale",
-          from: state.user,
+          from: treasury,
           to: buyer,
           quantity: floorP(sendQty, state.precision),
           order_code: code,
@@ -2793,7 +2910,7 @@
       });
 
       setInterval(() => {
-        if ((state.mode === "json" || state.mode === "l1") && (state.pendingUnstakesLocal || []).length > 0) {
+        if ((state.mode === "json" || state.mode === "l1" || L1_ONLY) && (state.pendingUnstakesLocal || []).length > 0) {
           renderReconcileTable();
           if ($("pendingUnstakesWrap").style.display !== "none" && state.user) {
             loadPendingUnstakes();
@@ -2807,8 +2924,8 @@
         await refreshSnapshotHistory();
         updateModeUI();
         renderDesk();
-        if (state.mode === "live") syncDeskData();
-        else if (state.mode === "l1") syncLedgerFromLayer1({ silent: true });
+        if (state.mode === "live" && !L1_ONLY) syncDeskData();
+        else if (state.mode === "l1" || L1_ONLY) syncLedgerFromLayer1({ silent: true, fullHistory: false });
       })();
     })();
   </script>
