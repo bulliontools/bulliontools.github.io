@@ -293,7 +293,7 @@
         <div class="brand-badge">ELX</div>
         <div>
           <h1>ELIXIR Market &amp; Ledger</h1>
-          <div class="subtitle">Live Hive-Engine + Self-Contained JSON Ledger Mode</div>
+          <div class="subtitle">Live Hive-Engine + Standalone Event-Log JSON Ledger Mode</div>
         </div>
       </div>
       <div class="row">
@@ -309,7 +309,7 @@
       <div class="row" style="justify-content:space-between; gap:12px;">
         <div>
           <strong id="modeTitle" style="color:var(--cyan);">Mode: Live Hive-Engine</strong>
-          <div id="modeDesc" class="subtitle" style="color:var(--text);">Switch to Self-Contained JSON Mode to keep recording sales, transfers, stakes, unstakes, and cancel-unstakes locally in <code>ledger.json</code> if Hive-Engine goes offline.</div>
+          <div id="modeDesc" class="subtitle" style="color:var(--text);">Switch to Self-Contained JSON Mode to run 100% independently of Hive-Engine using an immutable, integer-exact event log in <code>ledger.json</code>.</div>
         </div>
         <div class="row">
           <select id="ledgerModeSelect" style="width:auto; min-width:210px;">
@@ -392,7 +392,7 @@
         </div>
 
         <div id="buyModeInfo" class="info-box">
-          In <strong>Live Mode</strong>, sends HIVE via Keychain with a unique memo ID. In <strong>JSON Mode</strong>, updates <code>state.ledger</code> directly (moves ELIXIR from treasury to buyer) and saves a snapshot you can copy/export as <code>ledger.json</code>.
+          In <strong>Live Mode</strong>, sends HIVE via Keychain with a unique memo ID. In <strong>JSON Mode</strong>, appends a deduplicated <code>sale</code> event to the standalone event log and recomputes all balances using integer micro-units.
         </div>
 
         <button id="buyBtn" class="btn-green" type="button" style="width:100%;">Buy ELIXIR</button>
@@ -423,7 +423,7 @@
         <hr style="border:0; border-top:1px solid var(--border); margin:14px 0;" />
         <div style="margin-bottom:10px;">
           <strong style="color:var(--cyan); font-size:0.88rem;">Manual JSON Ledger Transfer / Adjustment</strong>
-          <div class="subtitle">Directly updates <code>state.ledger</code> in Self-Contained JSON Mode and saves a new snapshot.</div>
+          <div class="subtitle">Appends a <code>transfer</code> event in Self-Contained JSON Mode and saves a new snapshot.</div>
         </div>
         <div class="row" style="margin-bottom:10px;">
           <div class="field-group">
@@ -445,7 +445,7 @@
         <div class="row" style="justify-content:space-between; margin-bottom:10px;">
           <div>
             <strong style="color:var(--amber); font-size:0.88rem;">Ready Unstakes (Awaiting Reconciliation)</strong>
-            <div class="subtitle">Shows unstakes whose 7-day timer has elapsed. Reconcile moves them from Pending Unstake to Liquid in <code>ledger.json</code>.</div>
+            <div class="subtitle">Shows unstakes whose 7-day timer has elapsed. Reconcile moves them from Pending Unstake to Liquid via an audited event in <code>ledger.json</code>.</div>
           </div>
           <button id="reconcileAllBtn" class="btn-green btn-sm" type="button">Reconcile All Ready</button>
         </div>
@@ -500,7 +500,7 @@
         <div class="card-header">
           <div>
             <h2 class="card-title">Stake, Unstake &amp; Cancel Unstake</h2>
-            <div class="subtitle">Works live on Hive-Engine OR directly against <code>ledger.json</code> in Self-Contained JSON Mode</div>
+            <div class="subtitle">Works live on Hive-Engine OR directly against the standalone event log in <code>ledger.json</code></div>
           </div>
         </div>
         <div class="row">
@@ -563,7 +563,8 @@
           <strong>Issuer:</strong> <code>@nectarbytes</code> &bull;
           <strong>Supply Cap:</strong> <code>200,000</code> &bull;
           <strong>Precision:</strong> <code>6</code> &bull;
-          <strong>Staking:</strong> <code>Yes</code> (7-day unstake cooldown)
+          <strong>Staking:</strong> <code>Yes</code> (7-day unstake cooldown) &bull;
+          <strong>Event Log Seq:</strong> <code id="ledgerEventSeqLabel">0</code>
         </div>
 
         <div class="stats-grid">
@@ -584,7 +585,7 @@
             <div id="ledgerEligibleStat" class="stat-val" style="color:var(--amber);">—</div>
           </div>
           <div class="stat-box">
-            <div class="stat-label">Hive Block / Rev</div>
+            <div class="stat-label">Hive Block / Seq</div>
             <div id="ledgerBlockStat" class="stat-val">—</div>
           </div>
           <div class="stat-box">
@@ -627,7 +628,7 @@
         <div class="card-header">
           <div>
             <h2 class="card-title" style="color:var(--purple);">Snapshot History (Local Browser DB)</h2>
-            <div class="subtitle">Automatically records a snapshot whenever ELIXIR balances change.</div>
+            <div class="subtitle">Automatically records a snapshot whenever ELIXIR balances or events change.</div>
           </div>
           <button id="clearHistoryBtn" class="btn-sm" type="button">Clear History</button>
         </div>
@@ -636,7 +637,7 @@
             <thead>
               <tr>
                 <th>Captured (UTC)</th>
-                <th class="num">Block / Rev</th>
+                <th class="num">Block / Seq</th>
                 <th class="num">Holders</th>
                 <th class="num">Total Liquid</th>
                 <th class="num">Total Staked</th>
@@ -844,6 +845,8 @@
 
       const state = {
         mode: "live", // "live" | "json"
+        authority: "none", // "live" | "local" | "none"
+        lastLiveBlock: 0,
         activeHe: null,
         activeHive: null,
         user: null,
@@ -857,7 +860,9 @@
         localFulfilledCodes: new Set(),
         queueRows: [],
         ledger: [],
-        pendingUnstakesLocal: [], // [{ txID, account, quantity, created_at, unlocks_at }]
+        ledgerEvents: [],
+        lastEventSeq: 0,
+        pendingUnstakesLocal: [],
         ledgerMeta: null,
         snapshots: [],
         payoutRows: [],
@@ -867,8 +872,237 @@
       const $ = (id) => document.getElementById(id);
       const num = (v) => (Number.isFinite(parseFloat(v)) ? parseFloat(v) : 0);
       const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+      const normalizeAccount = (acc) => String(acc || "").trim().toLowerCase().replace(/^@/, "");
       const floorP = (v, p) => Math.floor((num(v) + 1e-12) * Math.pow(10, p)) / Math.pow(10, p);
       const codeFromMemo = (m) => (String(m || "").match(ORDER_CODE_RE)?.[1] || "").toLowerCase();
+
+      // --- STANDALONE INTEGER-UNIT EVENT REPLAY ENGINE ---
+      const getScale = () => Math.pow(10, state.precision);
+      const toUnits = (v) => Math.round(num(v) * getScale());
+      const fromUnits = (u) => u / getScale();
+
+      function replayLedgerEvents(events) {
+        const balances = new Map();
+        const pendingUnstakes = [];
+        const seenEventIds = new Set();
+        const seenOrderCodes = new Set();
+        const seenTxIds = new Set();
+        let soldUnits = 0;
+
+        const getAcc = (acc) => {
+          const clean = normalizeAccount(acc);
+          if (!balances.has(clean)) {
+            balances.set(clean, { account: clean, liquid: 0, staked: 0, pendingUnstake: 0 });
+          }
+          return balances.get(clean);
+        };
+
+        const ordered = [...(events || [])].sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0));
+
+        for (const ev of ordered) {
+          if (!ev || !ev.id || seenEventIds.has(ev.id)) continue;
+          seenEventIds.add(ev.id);
+
+          const qty = toUnits(ev.quantity);
+
+          switch (ev.type) {
+            case "genesis": {
+              for (const row of ev.balances || []) {
+                const acc = normalizeAccount(row.account);
+                if (!acc) continue;
+                const r = getAcc(acc);
+                r.liquid = Math.max(0, toUnits(row.liquid ?? row.balance));
+                r.staked = Math.max(0, toUnits(row.staked ?? row.stake));
+                r.pendingUnstake = Math.max(0, toUnits(row.pendingUnstake ?? row.pending_unstake));
+              }
+              if (Array.isArray(ev.pending_unstakes)) {
+                pendingUnstakes.length = 0;
+                for (const u of ev.pending_unstakes) {
+                  pendingUnstakes.push({
+                    txID: String(u.txID || u.tx_id || ""),
+                    account: normalizeAccount(u.account),
+                    quantity: num(u.quantity),
+                    qtyUnits: Math.max(0, toUnits(u.quantity)),
+                    created_at: u.created_at || ev.timestamp,
+                    unlocks_at: u.unlocks_at
+                  });
+                }
+              }
+              if (Number.isFinite(Number(ev.sold_in_tranche)) && Number(ev.sold_in_tranche) >= 0) {
+                soldUnits = toUnits(ev.sold_in_tranche);
+              }
+              break;
+            }
+            case "sale": {
+              const code = String(ev.order_code || "").trim().toLowerCase();
+              const tx = String(ev.tx_id || "").trim().toLowerCase();
+              if ((code && seenOrderCodes.has(code)) || (tx && seenTxIds.has(tx))) continue;
+              if (code) seenOrderCodes.add(code);
+              if (tx) seenTxIds.add(tx);
+
+              const from = getAcc(ev.from || state.config.treasury || TOKEN_ISSUER);
+              const to = getAcc(ev.to);
+              if (qty > 0 && from.liquid >= qty) {
+                from.liquid -= qty;
+                to.liquid += qty;
+                soldUnits += qty;
+              }
+              break;
+            }
+            case "transfer": {
+              const from = getAcc(ev.from);
+              const to = getAcc(ev.to);
+              if (qty > 0 && from.liquid >= qty) {
+                from.liquid -= qty;
+                to.liquid += qty;
+              }
+              break;
+            }
+            case "stake": {
+              const r = getAcc(ev.account);
+              if (qty > 0 && r.liquid >= qty) {
+                r.liquid -= qty;
+                r.staked += qty;
+              }
+              break;
+            }
+            case "unstake": {
+              const r = getAcc(ev.account);
+              if (qty > 0 && r.staked >= qty) {
+                r.staked -= qty;
+                r.pendingUnstake += qty;
+                pendingUnstakes.push({
+                  txID: ev.tx_id || ev.id,
+                  account: r.account,
+                  quantity: fromUnits(qty),
+                  qtyUnits: qty,
+                  created_at: ev.timestamp,
+                  unlocks_at: ev.unlocks_at
+                });
+              }
+              break;
+            }
+            case "cancel_unstake": {
+              const targetAcc = normalizeAccount(ev.account);
+              const idx = pendingUnstakes.findIndex(u => u.txID === ev.tx_id && u.account === targetAcc);
+              if (idx !== -1) {
+                const entry = pendingUnstakes[idx];
+                const r = getAcc(entry.account);
+                const move = Math.min(r.pendingUnstake, entry.qtyUnits);
+                r.pendingUnstake -= move;
+                r.staked += move;
+                pendingUnstakes.splice(idx, 1);
+              }
+              break;
+            }
+            case "reconcile_unstake": {
+              const idx = pendingUnstakes.findIndex(u => u.txID === ev.tx_id);
+              if (idx !== -1) {
+                const entry = pendingUnstakes[idx];
+                const r = getAcc(entry.account);
+                const move = Math.min(r.pendingUnstake, entry.qtyUnits);
+                r.pendingUnstake -= move;
+                r.liquid += move;
+                pendingUnstakes.splice(idx, 1);
+              }
+              break;
+            }
+            case "set_balance": {
+              const r = getAcc(ev.account);
+              r.liquid = Math.max(0, toUnits(ev.liquid));
+              r.staked = Math.max(0, toUnits(ev.staked));
+              r.pendingUnstake = Math.max(0, toUnits(ev.pendingUnstake));
+              break;
+            }
+          }
+        }
+
+        const treasury = normalizeAccount(state.config.treasury || TOKEN_ISSUER);
+        const finalRows = [...balances.values()]
+          .map(r => ({
+            account: r.account,
+            liquid: fromUnits(r.liquid),
+            staked: fromUnits(r.staked),
+            pendingUnstake: fromUnits(r.pendingUnstake),
+            total: fromUnits(r.liquid + r.staked + r.pendingUnstake)
+          }))
+          .filter(r => r.total > 0 || r.account === treasury)
+          .sort((a, b) => b.total - a.total);
+
+        const maxSeq = ordered.reduce((m, e) => Math.max(m, Number(e.seq) || 0), 0);
+
+        return {
+          balances: finalRows,
+          pending_unstakes: pendingUnstakes.map(({ qtyUnits, ...rest }) => rest),
+          sold_in_tranche: fromUnits(soldUnits),
+          seenOrderCodes,
+          seenTxIds,
+          maxSeq
+        };
+      }
+
+      function ensureGenesisEvent() {
+        if (!state.ledgerEvents.length && state.ledger.length) {
+          state.lastEventSeq = 1;
+          state.ledgerEvents.push({
+            seq: 1,
+            id: `genesis-${Date.now()}`,
+            type: "genesis",
+            timestamp: state.ledgerMeta?.timestamp || new Date().toISOString(),
+            balances: state.ledger,
+            pending_unstakes: state.pendingUnstakesLocal,
+            sold_in_tranche: state.soldInTranche
+          });
+        }
+      }
+
+      async function appendLedgerEvent(eventData, reason) {
+        if (!state.ledger.length && !state.ledgerEvents.length) {
+          toast("Load live balances, ledger.json, or paste JSON first.", true);
+          return false;
+        }
+        ensureGenesisEvent();
+        state.lastEventSeq += 1;
+        const ev = {
+          seq: state.lastEventSeq,
+          id: eventData.id || `ev-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+          timestamp: new Date().toISOString(),
+          ...eventData
+        };
+
+        state.ledgerEvents.push(ev);
+        const replayed = replayLedgerEvents(state.ledgerEvents);
+        state.ledger = replayed.balances;
+        state.pendingUnstakesLocal = replayed.pending_unstakes;
+        state.soldInTranche = replayed.sold_in_tranche;
+        state.lastEventSeq = Math.max(state.lastEventSeq, replayed.maxSeq);
+        state.authority = "local";
+
+        state.ledgerMeta = {
+          ...(state.ledgerMeta || {}),
+          symbol: TOKEN_SYMBOL,
+          issuer: TOKEN_ISSUER,
+          precision: state.precision,
+          supply_cap: TOKEN_SUPPLY_CAP,
+          staking: true,
+          unstake_days: UNSTAKE_DAYS,
+          unstake_transactions: UNSTAKE_TRANSACTIONS,
+          token_delegation: TOKEN_DELEGATION_ENABLED,
+          authority: "local",
+          source: `Standalone Event Log (${reason || ev.type})`,
+          hive_head_block: `seq-${state.lastEventSeq}`,
+          timestamp: ev.timestamp
+        };
+
+        syncTreasuryFromLedger();
+        $("exportLedgerBtn").disabled = false;
+        renderLedger();
+        updateTopBalancesFromState();
+        renderDesk();
+        renderQueue();
+        await recordSnapshotIfChanged(state.ledger, state.ledgerMeta.hive_head_block, true);
+        return true;
+      }
 
       function loadPersistedFulfilled() {
         try {
@@ -947,7 +1181,7 @@
         const p = (pending || []).map(u => `${u.txID}:${u.account}:${num(u.quantity).toFixed(precision)}`).join(",");
         const fTx = [...state.localFulfilledTxIds].sort().join(",");
         const fCd = [...state.localFulfilledCodes].sort().join(",");
-        return `${b}#${p}#${fTx}#${fCd}`;
+        return `${state.lastEventSeq}#${b}#${p}#${fTx}#${fCd}`;
       }
 
       function toast(msg, isErr = false) {
@@ -990,7 +1224,7 @@
       $("pasteModalApplyBtn").addEventListener("click", async () => {
         try {
           const data = JSON.parse($("pasteModalText").value.trim());
-          await applyLedgerData(data, "Pasted ledger.json");
+          await applyLedgerData(data, "Pasted ledger.json", { force: true });
           $("pasteModal").style.display = "none";
           $("pasteModalText").value = "";
           toast("Loaded pasted ledger.json.");
@@ -1020,36 +1254,24 @@
       function updateModeUI() {
         $("ledgerModeSelect").value = state.mode;
         if (state.mode === "json") {
-          $("modeTitle").textContent = "Mode: Self-Contained JSON Ledger (Offline Ready)";
+          $("modeTitle").textContent = "Mode: Self-Contained JSON Ledger (Standalone Event Log)";
           $("modeTitle").style.color = "var(--amber)";
-          $("modeDesc").innerHTML = "All buys, transfers, stakes, unstakes, and cancel-unstakes update <code>state.ledger</code> directly, persist to IndexedDB, and can be copied/exported as <code>ledger.json</code> without Hive-Engine.";
+          $("modeDesc").innerHTML = "All buys, transfers, stakes, unstakes, and cancel-unstakes append to <code>events</code>, replay with integer micro-units, persist to IndexedDB, and work permanently without Hive-Engine.";
           $("buyBtn").textContent = "Buy ELIXIR";
           $("heDot").className = "dot ok";
           $("heNodeLabel").textContent = "Offline / JSON Mode";
         } else {
           $("modeTitle").textContent = "Mode: Live Hive-Engine";
           $("modeTitle").style.color = "var(--cyan)";
-          $("modeDesc").innerHTML = "Switch to Self-Contained JSON Mode to keep recording sales, transfers, stakes, unstakes, and cancel-unstakes locally in <code>ledger.json</code> if Hive-Engine goes offline.";
+          $("modeDesc").innerHTML = "Switch to Self-Contained JSON Mode to run 100% independently of Hive-Engine using an immutable, integer-exact event log in <code>ledger.json</code>.";
           $("buyBtn").textContent = "Buy ELIXIR";
         }
         updateTopBalancesFromState();
       }
 
-      function getOrCreateRow(account) {
-        const clean = String(account || "").toLowerCase().replace(/^@/, "");
-        let row = state.ledger.find(r => r.account === clean);
-        if (!row) {
-          row = { account: clean, liquid: 0, staked: 0, pendingUnstake: 0, total: 0 };
-          state.ledger.push(row);
-        }
-        return row;
-      }
-
-      function recalcRow(row) {
-        row.liquid = Math.max(0, floorP(row.liquid, state.precision));
-        row.staked = Math.max(0, floorP(row.staked, state.precision));
-        row.pendingUnstake = Math.max(0, floorP(row.pendingUnstake, state.precision));
-        row.total = floorP(row.liquid + row.staked + row.pendingUnstake, state.precision);
+      function getRow(account) {
+        const clean = normalizeAccount(account);
+        return state.ledger.find(r => r.account === clean) || { account: clean, liquid: 0, staked: 0, pendingUnstake: 0, total: 0 };
       }
 
       function updateTopBalancesFromState() {
@@ -1063,43 +1285,9 @@
       }
 
       function syncTreasuryFromLedger() {
-        const treasury = state.config.treasury || TOKEN_ISSUER;
+        const treasury = normalizeAccount(state.config.treasury || TOKEN_ISSUER);
         const row = state.ledger.find(r => r.account === treasury);
         if (row) state.treasuryElx = row.liquid;
-      }
-
-      async function mutateJsonLedger(reason, fn) {
-        if (!state.ledger.length) {
-          return toast("Load live balances, ledger.json, or paste JSON first.", true);
-        }
-        const ok = fn();
-        if (ok === false) return;
-        state.ledger = state.ledger.filter(r => {
-          recalcRow(r);
-          return r.total > 0 || r.account === (state.config.treasury || TOKEN_ISSUER);
-        }).sort((a, b) => b.total - a.total);
-
-        syncTreasuryFromLedger();
-        state.ledgerMeta = {
-          ...(state.ledgerMeta || {}),
-          symbol: TOKEN_SYMBOL,
-          issuer: TOKEN_ISSUER,
-          precision: state.precision,
-          supply_cap: TOKEN_SUPPLY_CAP,
-          staking: true,
-          unstake_days: UNSTAKE_DAYS,
-          unstake_transactions: UNSTAKE_TRANSACTIONS,
-          token_delegation: TOKEN_DELEGATION_ENABLED,
-          source: `JSON Ledger (${reason})`,
-          hive_head_block: `local-${Date.now()}`,
-          timestamp: new Date().toISOString()
-        };
-        $("exportLedgerBtn").disabled = false;
-        renderLedger();
-        updateTopBalancesFromState();
-        renderDesk();
-        renderQueue();
-        await recordSnapshotIfChanged(state.ledger, state.ledgerMeta.hive_head_block, true);
       }
 
       async function postJson(url, body, ms = 6000) {
@@ -1151,7 +1339,7 @@
       }
 
       async function fetchHistory(acc, limit = 500) {
-        const clean = String(acc || "").toLowerCase().replace(/^@/, "");
+        const clean = normalizeAccount(acc);
         if (!clean) return [];
         const res = await hiveCall("condenser_api.get_account_history", [clean, -1, limit, WALLET_OP_FILTER_LOW, 0]);
         return Array.isArray(res) ? res : [];
@@ -1236,7 +1424,7 @@
       }
 
       async function reconcileUnstakes(targetTxID = null) {
-        if (!CO_ADMINS.includes(String(state.user || "").toLowerCase())) {
+        if (!CO_ADMINS.includes(normalizeAccount(state.user))) {
           return toast("Co-admin login (@bulliontools or @nectarbytes) required.", true);
         }
         const readyList = (state.pendingUnstakesLocal || []).filter(u => {
@@ -1245,20 +1433,17 @@
         });
         if (!readyList.length) return toast("No ready unstakes to reconcile.", true);
 
-        await mutateJsonLedger(targetTxID ? `Reconcile ${targetTxID}` : `Reconcile ${readyList.length} Unstakes`, () => {
-          let count = 0;
-          for (const entry of readyList) {
-            const idx = state.pendingUnstakesLocal.findIndex(u => u.txID === entry.txID);
-            if (idx === -1) continue;
-            const row = getOrCreateRow(entry.account);
-            const qty = Math.min(row.pendingUnstake, num(entry.quantity));
-            row.pendingUnstake -= qty;
-            row.liquid += qty;
-            state.pendingUnstakesLocal.splice(idx, 1);
-            count++;
-          }
-          toast(`Reconciled ${count} completed unstake(s) to Liquid ELIXIR.`);
-        });
+        let count = 0;
+        for (const entry of readyList) {
+          const ok = await appendLedgerEvent({
+            type: "reconcile_unstake",
+            tx_id: entry.txID,
+            account: entry.account,
+            quantity: num(entry.quantity)
+          }, `Reconcile ${entry.txID}`);
+          if (ok) count++;
+        }
+        toast(`Reconciled ${count} completed unstake(s) to Liquid ELIXIR.`);
         renderReconcileTable();
         if (state.user) loadPendingUnstakes();
       }
@@ -1277,7 +1462,7 @@
         $("adminTreasuryInput").value = state.config.treasury;
         const qty = num($("buyQty").value);
         $("buyHiveCost").value = qty > 0 ? `${(qty * ask).toFixed(3)} HIVE` : "";
-        const isAdmin = CO_ADMINS.includes(String(state.user || "").toLowerCase());
+        const isAdmin = CO_ADMINS.includes(normalizeAccount(state.user));
         $("adminCard").style.display = isAdmin ? "block" : "none";
         updatePayoutCalc();
         updateAdminExportBanner();
@@ -1293,7 +1478,7 @@
             const j = JSON.parse(raw);
             if (num(j.ask_hive) > 0) state.config.ask_hive = num(j.ask_hive);
             if (num(j.tranche_limit) >= 0) state.config.tranche_limit = num(j.tranche_limit);
-            if (j.treasury) state.config.treasury = String(j.treasury).toLowerCase();
+            if (j.treasury) state.config.treasury = normalizeAccount(j.treasury);
           }
           const savedMode = localStorage.getItem(MODE_KEY);
           if (savedMode === "live" || savedMode === "json") state.mode = savedMode;
@@ -1309,29 +1494,7 @@
           state.snapshots = await dbGetAllSnapshots();
           if (!state.ledger.length && state.snapshots.length) {
             const latest = state.snapshots[state.snapshots.length - 1];
-            state.ledger = latest.balances || [];
-            state.pendingUnstakesLocal = latest.pending_unstakes || [];
-            if (Array.isArray(latest.fulfilled_tx_ids)) {
-              latest.fulfilled_tx_ids.forEach(id => {
-                const c = String(id || "").toLowerCase();
-                if (c) { state.localFulfilledTxIds.add(c); state.settledTxIds.add(c); }
-              });
-            }
-            if (Array.isArray(latest.fulfilled_codes)) {
-              latest.fulfilled_codes.forEach(code => {
-                const c = String(code || "").toLowerCase();
-                if (c) { state.localFulfilledCodes.add(c); state.fulfilledCodes.add(c); }
-              });
-            }
-            state.ledgerMeta = {
-              symbol: latest.symbol, issuer: latest.issuer, precision: latest.precision,
-              supply_cap: latest.supply_cap, staking: latest.staking, unstake_days: latest.unstake_days,
-              unstake_transactions: latest.unstake_transactions, token_delegation: latest.token_delegation,
-              source: `Restored Snapshot #${latest.id}`, hive_head_block: latest.hive_head_block, timestamp: latest.timestamp
-            };
-            syncTreasuryFromLedger();
-            $("exportLedgerBtn").disabled = false;
-            renderLedger();
+            await applyLedgerData(latest, `Restored Snapshot #${latest.id}`, { force: true, skipSnapshot: true });
           }
         } catch (_) {
           state.snapshots = [];
@@ -1368,7 +1531,7 @@
       }
 
       function updateAdminExportBanner() {
-        const isAdmin = CO_ADMINS.includes(String(state.user || "").toLowerCase());
+        const isAdmin = CO_ADMINS.includes(normalizeAccount(state.user));
         const lastExported = getLastExportedId();
         const unexported = state.snapshots.filter(s => s.id > lastExported);
         if (isAdmin && unexported.length > 0) {
@@ -1395,7 +1558,10 @@
           unstake_days: UNSTAKE_DAYS,
           unstake_transactions: UNSTAKE_TRANSACTIONS,
           token_delegation: TOKEN_DELEGATION_ENABLED,
+          authority: state.authority,
           hive_head_block: blockNum,
+          sold_in_tranche: state.soldInTranche,
+          last_seq: state.lastEventSeq,
           timestamp: new Date().toISOString(),
           fingerprint,
           total_liquid: rows.reduce((s, r) => s + r.liquid, 0),
@@ -1403,6 +1569,7 @@
           pending_unstakes: state.pendingUnstakesLocal,
           fulfilled_tx_ids: [...state.localFulfilledTxIds],
           fulfilled_codes: [...state.localFulfilledCodes],
+          events: state.ledgerEvents,
           balances: rows
         };
 
@@ -1469,14 +1636,14 @@
           for (const [, entry] of hist) {
             const [opType, opData] = entry.op || [];
             if (opType === "custom_json" && opData?.id === MARKET_CUSTOM_JSON_ID) {
-              const signer = (opData.required_auths?.[0] || "").toLowerCase();
+              const signer = normalizeAccount(opData.required_auths?.[0]);
               if (CO_ADMINS.includes(signer)) {
                 try {
                   const j = JSON.parse(opData.json);
                   if (j?.op === "config") {
                     if (num(j.ask_hive) > 0) state.config.ask_hive = num(j.ask_hive);
                     if (j.tranche_limit !== undefined && num(j.tranche_limit) >= 0) state.config.tranche_limit = num(j.tranche_limit);
-                    if (j.treasury) state.config.treasury = String(j.treasury).toLowerCase();
+                    if (j.treasury) state.config.treasury = normalizeAccount(j.treasury);
                     saveLocalConfig();
                   }
                 } catch (_) {}
@@ -1506,54 +1673,102 @@
         loadLedgerLive({ silent: true });
       }
 
-      async function applyLedgerData(data, sourceLabel) {
-        const list = Array.isArray(data) ? data : (data.balances || []);
-        state.ledger = list
-          .map(b => {
-            const liquid = num(b.liquid ?? b.balance);
-            const staked = num(b.staked ?? b.stake);
-            const pendingUnstake = num(b.pendingUnstake ?? b.pending_unstake);
-            return {
-              account: String(b.account || "").toLowerCase(),
-              liquid, staked, pendingUnstake, total: liquid + staked + pendingUnstake
-            };
-          })
-          .filter(r => r.total > 0)
-          .sort((a, b) => b.total - a.total);
-        state.pendingUnstakesLocal = Array.isArray(data.pending_unstakes) ? data.pending_unstakes : [];
-        if (Array.isArray(data.fulfilled_tx_ids)) {
+      async function applyLedgerData(data, sourceLabel, opts = {}) {
+        const precision = Number.isInteger(data?.precision)
+          ? Math.max(0, Math.min(8, data.precision))
+          : state.precision;
+        state.precision = precision;
+
+        const incomingAuthority = opts.authority || data?.authority || "local";
+        const incBlock = Number(data?.hive_head_block) || 0;
+
+        if (
+          !opts.force &&
+          state.authority === "live" &&
+          incomingAuthority !== "live" &&
+          state.lastLiveBlock > 0
+        ) {
+          toast("Skipped older local snapshot to protect newer live state.", true);
+          return;
+        }
+
+        if (Array.isArray(data?.events) && data.events.length) {
+          state.ledgerEvents = data.events;
+        } else {
+          const rawList = Array.isArray(data) ? data : (data?.balances || []);
+          const byAcc = new Map();
+          for (const b of rawList) {
+            const acc = normalizeAccount(b.account);
+            if (!acc) continue;
+            byAcc.set(acc, {
+              account: acc,
+              liquid: num(b.liquid ?? b.balance),
+              staked: num(b.staked ?? b.stake),
+              pendingUnstake: num(b.pendingUnstake ?? b.pending_unstake)
+            });
+          }
+          state.ledgerEvents = [{
+            seq: 1,
+            id: `genesis-${data?.hive_head_block || Date.now()}`,
+            type: "genesis",
+            timestamp: data?.timestamp || new Date().toISOString(),
+            balances: [...byAcc.values()],
+            pending_unstakes: Array.isArray(data?.pending_unstakes) ? data.pending_unstakes : [],
+            sold_in_tranche: Number.isFinite(Number(data?.sold_in_tranche)) ? num(data.sold_in_tranche) : 0
+          }];
+        }
+
+        const replayed = replayLedgerEvents(state.ledgerEvents);
+        state.ledger = replayed.balances;
+        state.pendingUnstakesLocal = replayed.pending_unstakes;
+        state.soldInTranche = replayed.sold_in_tranche;
+        state.lastEventSeq = Math.max(Number(data?.last_seq) || 0, replayed.maxSeq);
+
+        if (Array.isArray(data?.fulfilled_tx_ids)) {
           data.fulfilled_tx_ids.forEach(id => {
             const c = String(id || "").toLowerCase();
             if (c) { state.localFulfilledTxIds.add(c); state.settledTxIds.add(c); }
           });
         }
-        if (Array.isArray(data.fulfilled_codes)) {
+        if (Array.isArray(data?.fulfilled_codes)) {
           data.fulfilled_codes.forEach(code => {
             const c = String(code || "").toLowerCase();
             if (c) { state.localFulfilledCodes.add(c); state.fulfilledCodes.add(c); }
           });
         }
+        replayed.seenTxIds.forEach(id => { state.localFulfilledTxIds.add(id); state.settledTxIds.add(id); });
+        replayed.seenOrderCodes.forEach(code => { state.localFulfilledCodes.add(code); state.fulfilledCodes.add(code); });
         persistFulfilledOrders();
+
+        state.authority = incomingAuthority;
+        if (incomingAuthority === "live" && incBlock > state.lastLiveBlock) {
+          state.lastLiveBlock = incBlock;
+        }
+
         state.ledgerMeta = {
-          symbol: data.symbol || TOKEN_SYMBOL,
-          issuer: data.issuer || TOKEN_ISSUER,
-          precision: Number.isInteger(data.precision) ? data.precision : state.precision,
-          supply_cap: data.supply_cap || TOKEN_SUPPLY_CAP,
-          staking: data.staking !== undefined ? data.staking : true,
-          unstake_days: data.unstake_days || UNSTAKE_DAYS,
-          unstake_transactions: data.unstake_transactions || UNSTAKE_TRANSACTIONS,
-          token_delegation: data.token_delegation !== undefined ? data.token_delegation : TOKEN_DELEGATION_ENABLED,
+          symbol: data?.symbol || TOKEN_SYMBOL,
+          issuer: data?.issuer || TOKEN_ISSUER,
+          precision,
+          supply_cap: data?.supply_cap || TOKEN_SUPPLY_CAP,
+          staking: data?.staking !== undefined ? data.staking : true,
+          unstake_days: data?.unstake_days || UNSTAKE_DAYS,
+          unstake_transactions: data?.unstake_transactions || UNSTAKE_TRANSACTIONS,
+          token_delegation: data?.token_delegation !== undefined ? data.token_delegation : TOKEN_DELEGATION_ENABLED,
+          authority: incomingAuthority,
           source: sourceLabel,
-          hive_head_block: data.hive_head_block || "—",
-          timestamp: data.timestamp || new Date().toISOString()
+          hive_head_block: data?.hive_head_block || `seq-${state.lastEventSeq}`,
+          timestamp: data?.timestamp || new Date().toISOString()
         };
+
         syncTreasuryFromLedger();
         $("exportLedgerBtn").disabled = false;
         renderLedger();
         updateTopBalancesFromState();
         renderDesk();
         renderQueue();
-        await recordSnapshotIfChanged(state.ledger, state.ledgerMeta.hive_head_block);
+        if (!opts.skipSnapshot) {
+          await recordSnapshotIfChanged(state.ledger, state.ledgerMeta.hive_head_block);
+        }
       }
 
       async function loadLedgerLive(opts = {}) {
@@ -1580,7 +1795,17 @@
             const props = await hiveCall("condenser_api.get_dynamic_global_properties", []);
             if (props?.head_block_number) blockNum = props.head_block_number;
           } catch (_) {}
-          await applyLedgerData({ balances: all, hive_head_block: blockNum, timestamp: new Date().toISOString() }, "Live Hive-Engine RPC");
+          await applyLedgerData(
+            {
+              balances: all,
+              hive_head_block: blockNum,
+              authority: "live",
+              sold_in_tranche: state.soldInTranche,
+              timestamp: new Date().toISOString()
+            },
+            "Live Hive-Engine RPC",
+            { authority: "live", force: true }
+          );
         } catch (e) {
           if (!silent) {
             $("ledgerSourceLabel").textContent = `Live RPC failed (${e.message}). Try "Load ledger.json" or switch to JSON Mode.`;
@@ -1595,7 +1820,7 @@
           const r = await fetch("./ledger.json", { cache: "no-store" });
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
           const data = await r.json();
-          await applyLedgerData(data, "ledger.json snapshot");
+          await applyLedgerData(data, "ledger.json snapshot", { force: true });
         } catch (e) {
           $("ledgerSourceLabel").textContent = `Could not load ./ledger.json (${e.message})`;
           toast("No ./ledger.json found next to this HTML file. Try Paste JSON.", true);
@@ -1604,7 +1829,7 @@
 
       function renderLedger() {
         const p = state.precision;
-        const q = $("ledgerSearchInput").value.trim().toLowerCase().replace(/^@/, "");
+        const q = normalizeAccount($("ledgerSearchInput").value);
         const eligibleOnly = $("eligibleOnlyChk").checked;
         const filtered = state.ledger.filter(r => (!q || r.account.includes(q)) && (!eligibleOnly || r.staked >= MIN_DIVIDEND_STAKE));
         $("ledgerHoldersStat").textContent = String(filtered.length);
@@ -1612,6 +1837,7 @@
         $("ledgerStakedStat").textContent = filtered.reduce((s, r) => s + r.staked, 0).toFixed(p);
         $("ledgerEligibleStat").textContent = String(filtered.filter(r => r.staked >= MIN_DIVIDEND_STAKE).length);
         $("ledgerBlockStat").textContent = String(state.ledgerMeta?.hive_head_block || "—");
+        $("ledgerEventSeqLabel").textContent = String(state.lastEventSeq);
         $("ledgerSourceLabel").textContent = state.ledgerMeta
           ? `${state.ledgerMeta.source}${state.ledgerMeta.timestamp ? " • " + state.ledgerMeta.timestamp.replace("T", " ").slice(0, 19) + " UTC" : ""}`
           : "Not loaded yet";
@@ -1631,6 +1857,7 @@
 
       function exportLedgerJson() {
         if (!state.ledger.length) return;
+        ensureGenesisEvent();
         const payload = {
           symbol: TOKEN_SYMBOL,
           issuer: TOKEN_ISSUER,
@@ -1640,11 +1867,15 @@
           unstake_days: UNSTAKE_DAYS,
           unstake_transactions: UNSTAKE_TRANSACTIONS,
           token_delegation: TOKEN_DELEGATION_ENABLED,
+          authority: state.authority,
           hive_head_block: state.ledgerMeta?.hive_head_block || null,
+          sold_in_tranche: state.soldInTranche,
+          last_seq: state.lastEventSeq,
           timestamp: new Date().toISOString(),
           pending_unstakes: state.pendingUnstakesLocal,
           fulfilled_tx_ids: [...state.localFulfilledTxIds],
           fulfilled_codes: [...state.localFulfilledCodes],
+          events: state.ledgerEvents,
           balances: state.ledger
         };
         downloadJsonFile(payload, "ledger.json");
@@ -1653,7 +1884,7 @@
       }
 
       async function loadPendingUnstakes() {
-        const user = state.user || $("accountInput").value.trim().toLowerCase().replace(/^@/, "");
+        const user = state.user || normalizeAccount($("accountInput").value);
         if (!user) return toast("Enter or log in with a username first.", true);
         if (state.mode === "json") {
           const rows = state.pendingUnstakesLocal.filter(u => u.account === user);
@@ -1701,25 +1932,25 @@
       }
 
       async function executeCancelUnstake(txID) {
-        const user = state.user || $("accountInput").value.trim().toLowerCase().replace(/^@/, "");
+        const user = state.user || normalizeAccount($("accountInput").value);
         if (!user) return toast("Enter or log in with a username first.", true);
         const cleanTx = String(txID || "").trim();
         if (!cleanTx) return toast("Enter or select an unstake txID to cancel.", true);
 
         if (state.mode === "json") {
-          await mutateJsonLedger("Cancel Unstake", () => {
-            const idx = state.pendingUnstakesLocal.findIndex(u => u.txID === cleanTx && u.account === user);
-            if (idx === -1) { toast("Pending unstake txID not found in local JSON ledger.", true); return false; }
-            const entry = state.pendingUnstakesLocal[idx];
-            const row = getOrCreateRow(user);
-            const qty = Math.min(row.pendingUnstake, num(entry.quantity));
-            row.pendingUnstake -= qty;
-            row.staked += qty;
-            state.pendingUnstakesLocal.splice(idx, 1);
+          const exists = state.pendingUnstakesLocal.find(u => u.txID === cleanTx && u.account === user);
+          if (!exists) return toast("Pending unstake txID not found in local JSON ledger.", true);
+          const ok = await appendLedgerEvent({
+            type: "cancel_unstake",
+            account: user,
+            tx_id: cleanTx,
+            quantity: num(exists.quantity)
+          }, `Cancel Unstake @${user}`);
+          if (ok) {
             $("cancelUnstakeTxInput").value = "";
-            toast(`Cancelled unstake of ${qty.toFixed(state.precision)} ${TOKEN_SYMBOL} in JSON ledger.`);
+            toast(`Cancelled unstake of ${num(exists.quantity).toFixed(state.precision)} ${TOKEN_SYMBOL} in JSON ledger.`);
             setTimeout(loadPendingUnstakes, 50);
-          });
+          }
           return;
         }
 
@@ -1767,7 +1998,7 @@
         const firstByCode = new Map();
         for (const [, entry] of hist) {
           const [opType, opData] = entry.op || [];
-          if (opType === "transfer" && String(opData?.to || "").toLowerCase() === treasury && String(opData?.amount || "").endsWith(" HIVE")) {
+          if (opType === "transfer" && normalizeAccount(opData?.to) === treasury && String(opData?.amount || "").endsWith(" HIVE")) {
             const memo = String(opData.memo || "");
             if (memo.toUpperCase().startsWith("ELIXIR:BUY")) {
               const code = codeFromMemo(memo);
@@ -1779,7 +2010,7 @@
         const rows = [];
         for (const [, entry] of [...hist].reverse()) {
           const [opType, opData] = entry.op || [];
-          if (opType !== "transfer" || String(opData?.to || "").toLowerCase() !== treasury || !String(opData?.amount || "").endsWith(" HIVE")) continue;
+          if (opType !== "transfer" || normalizeAccount(opData?.to) !== treasury || !String(opData?.amount || "").endsWith(" HIVE")) continue;
           const memo = String(opData.memo || "").trim();
           if (memo.toUpperCase().startsWith("ELIXIR:PAID:")) continue;
           const txLower = String(entry.trx_id || "").toLowerCase();
@@ -1795,14 +2026,13 @@
             unique,
             qty,
             ts: entry.timestamp,
-            user: String(opData.from || "").toLowerCase(),
+            user: normalizeAccount(opData.from),
             amt: opData.amount,
             memo,
             settled
           });
         }
 
-        // Also include any locally recorded fulfilled orders not already in chain history
         for (const txId of state.localFulfilledTxIds) {
           if (!rows.some(r => r.txLower === txId)) {
             rows.push({
@@ -1845,13 +2075,13 @@
           const rows = [];
           for (const [, entry] of [...hist].reverse()) {
             const [opType, opData] = entry.op || [];
-            if (opType === "transfer" && String(opData?.from || "").toLowerCase() === treasury && String(opData?.amount || "").endsWith(" HIVE")) {
-              rows.push({ ts: entry.timestamp, recipient: String(opData.to || "").toLowerCase(), type: "staker", amount: num(opData.amount.split(" ")[0]), symbol: "HIVE", memo: String(opData.memo || "") });
+            if (opType === "transfer" && normalizeAccount(opData?.from) === treasury && String(opData?.amount || "").endsWith(" HIVE")) {
+              rows.push({ ts: entry.timestamp, recipient: normalizeAccount(opData.to), type: "staker", amount: num(opData.amount.split(" ")[0]), symbol: "HIVE", memo: String(opData.memo || "") });
             } else if (opType === "custom_json" && opData?.id === "ssc-mainnet-hive") {
               try {
                 const j = JSON.parse(opData.json);
                 const cp = j?.contractPayload || {};
-                const recipient = String(cp.to || "").toLowerCase();
+                const recipient = normalizeAccount(cp.to);
                 const memo = String(cp.memo || "");
                 if (j?.contractName === "tokens" && j?.contractAction === "transfer" && String(cp.symbol || "") === TOKEN_SYMBOL && !EXCLUDED_DELEGATORS.has(recipient) && !memo.toUpperCase().startsWith("ELIXIR:FILLED:")) {
                   rows.push({ ts: entry.timestamp, recipient, type: "delegator", amount: num(cp.quantity), symbol: TOKEN_SYMBOL, memo });
@@ -1869,7 +2099,7 @@
 
       function renderPayouts() {
         const p = state.precision;
-        const q = $("payoutSearchInput").value.trim().toLowerCase().replace(/^@/, "");
+        const q = normalizeAccount($("payoutSearchInput").value);
         const tf = $("payoutTypeFilter").value;
         const filtered = state.payoutRows.filter(r => (tf === "all" || r.type === tf) && (!q || r.recipient.includes(q)));
         $("payoutTotalElxStat").textContent = filtered.filter(r => r.type === "delegator").reduce((s, r) => s + r.amount, 0).toFixed(p);
@@ -1938,38 +2168,13 @@
         toast("Cleared local snapshot history.");
       });
 
-      $("snapshotHistoryBody").addEventListener("click", (e) => {
+      $("snapshotHistoryBody").addEventListener("click", async (e) => {
         const loadBtn = e.target.closest("button[data-load-snap]");
         const dlBtn = e.target.closest("button[data-dl-snap]");
         if (loadBtn) {
           const snap = state.snapshots.find(s => s.id === parseInt(loadBtn.dataset.loadSnap, 10));
           if (!snap) return;
-          state.ledger = snap.balances || [];
-          state.pendingUnstakesLocal = snap.pending_unstakes || [];
-          if (Array.isArray(snap.fulfilled_tx_ids)) {
-            snap.fulfilled_tx_ids.forEach(id => {
-              const c = String(id || "").toLowerCase();
-              if (c) { state.localFulfilledTxIds.add(c); state.settledTxIds.add(c); }
-            });
-          }
-          if (Array.isArray(snap.fulfilled_codes)) {
-            snap.fulfilled_codes.forEach(code => {
-              const c = String(code || "").toLowerCase();
-              if (c) { state.localFulfilledCodes.add(c); state.fulfilledCodes.add(c); }
-            });
-          }
-          persistFulfilledOrders();
-          state.ledgerMeta = {
-            symbol: snap.symbol, issuer: snap.issuer, precision: snap.precision,
-            supply_cap: snap.supply_cap, staking: snap.staking, unstake_days: snap.unstake_days,
-            unstake_transactions: snap.unstake_transactions, token_delegation: snap.token_delegation,
-            source: `Snapshot #${snap.id}`, hive_head_block: snap.hive_head_block, timestamp: snap.timestamp
-          };
-          syncTreasuryFromLedger();
-          $("exportLedgerBtn").disabled = false;
-          renderLedger();
-          updateTopBalancesFromState();
-          renderQueue();
+          await applyLedgerData(snap, `Snapshot #${snap.id}`, { force: true, skipSnapshot: true });
           toast(`Viewing snapshot #${snap.id}`);
         } else if (dlBtn) {
           const snap = state.snapshots.find(s => s.id === parseInt(dlBtn.dataset.dlSnap, 10));
@@ -1983,7 +2188,7 @@
       });
 
       $("localLoginBtn").addEventListener("click", () => {
-        const cand = $("accountInput").value.trim().toLowerCase().replace(/^@/, "");
+        const cand = normalizeAccount($("accountInput").value);
         if (!cand) return toast("Type a Hive username first.", true);
         state.user = cand;
         $("accountInput").value = state.user;
@@ -1996,12 +2201,12 @@
 
       $("keychainBtn").addEventListener("click", () => {
         if (!window.hive_keychain) return toast("Hive Keychain not detected. Use 'Use Offline' for JSON Mode.", true);
-        const cand = $("accountInput").value.trim().toLowerCase().replace(/^@/, "");
+        const cand = normalizeAccount($("accountInput").value);
         state.busy = true;
         window.hive_keychain.requestSignBuffer(cand || null, `ELIXIR Desk Login ${Date.now()}`, "Posting", async (res) => {
           state.busy = false;
           if (!res?.success) return toast(res?.message || "Login cancelled.", true);
-          state.user = String(res.data?.username || cand || "").toLowerCase().replace(/^@/, "");
+          state.user = normalizeAccount(res.data?.username || cand);
           $("accountInput").value = state.user;
           $("keychainBtn").textContent = `@${state.user}`;
           $("switchAccountBtn").style.display = "inline-block";
@@ -2024,28 +2229,31 @@
       });
 
       $("buyBtn").addEventListener("click", async () => {
-        const user = state.user || $("accountInput").value.trim().toLowerCase().replace(/^@/, "");
+        const user = state.user || normalizeAccount($("accountInput").value);
         if (!user) return toast("Enter or log in with a username first.", true);
         const qty = num($("buyQty").value);
         if (qty <= 0) return toast("Enter an ELIXIR quantity.", true);
 
         if (state.mode === "json") {
           const treasury = state.config.treasury || TOKEN_ISSUER;
+          const fromRow = getRow(treasury);
+          if (qty > fromRow.liquid + 1e-9) {
+            return toast(`Insufficient @${treasury} liquid balance (${fromRow.liquid.toFixed(state.precision)}).`, true);
+          }
           const orderCode = genCode();
           const localTx = `local-sale-${Date.now()}-${orderCode}`;
-          await mutateJsonLedger(`Sale ${qty} to @${user}`, () => {
-            const fromRow = getOrCreateRow(treasury);
-            if (qty > fromRow.liquid + 1e-9) {
-              toast(`Insufficient @${treasury} liquid balance (${fromRow.liquid.toFixed(state.precision)}).`, true);
-              return false;
-            }
-            const toRow = getOrCreateRow(user);
-            fromRow.liquid -= qty;
-            toRow.liquid += qty;
-            state.soldInTranche += qty;
+          const ok = await appendLedgerEvent({
+            type: "sale",
+            from: treasury,
+            to: user,
+            quantity: floorP(qty, state.precision),
+            order_code: orderCode,
+            tx_id: localTx
+          }, `Sale ${qty} to @${user}`);
+          if (ok) {
             markOrderFulfilled(localTx, orderCode, true);
-            toast(`Recorded purchase of ${qty.toFixed(state.precision)} ELIXIR for @${user} in JSON ledger.`);
-          });
+            toast(`Recorded purchase of ${qty.toFixed(state.precision)} ELIXIR for @${user} in JSON event log.`);
+          }
           return;
         }
 
@@ -2067,19 +2275,22 @@
       });
 
       $("stakeBtn").addEventListener("click", async () => {
-        const user = state.user || $("accountInput").value.trim().toLowerCase().replace(/^@/, "");
+        const user = state.user || normalizeAccount($("accountInput").value);
         if (!user) return toast("Enter or log in with a username first.", true);
         const qty = num($("stakeQtyInput").value);
         if (qty <= 0) return toast("Enter an ELIXIR quantity to stake.", true);
 
         if (state.mode === "json") {
-          await mutateJsonLedger(`Stake @${user}`, () => {
-            const row = getOrCreateRow(user);
-            if (qty > row.liquid + 1e-9) { toast(`Insufficient liquid ELIXIR (${row.liquid.toFixed(state.precision)}).`, true); return false; }
-            row.liquid -= qty;
-            row.staked += qty;
-            toast(`Staked ${qty.toFixed(state.precision)} ELIXIR for @${user} in JSON ledger.`);
-          });
+          const row = getRow(user);
+          if (qty > row.liquid + 1e-9) {
+            return toast(`Insufficient liquid ELIXIR (${row.liquid.toFixed(state.precision)}).`, true);
+          }
+          const ok = await appendLedgerEvent({
+            type: "stake",
+            account: user,
+            quantity: floorP(qty, state.precision)
+          }, `Stake @${user}`);
+          if (ok) toast(`Staked ${qty.toFixed(state.precision)} ELIXIR for @${user} in JSON event log.`);
           return;
         }
 
@@ -2097,26 +2308,28 @@
       });
 
       $("unstakeBtn").addEventListener("click", async () => {
-        const user = state.user || $("accountInput").value.trim().toLowerCase().replace(/^@/, "");
+        const user = state.user || normalizeAccount($("accountInput").value);
         if (!user) return toast("Enter or log in with a username first.", true);
         const qty = num($("stakeQtyInput").value);
         if (qty <= 0) return toast("Enter an ELIXIR quantity to unstake.", true);
 
         if (state.mode === "json") {
-          await mutateJsonLedger(`Unstake @${user}`, () => {
-            const row = getOrCreateRow(user);
-            if (qty > row.staked + 1e-9) { toast(`Insufficient staked ELIXIR (${row.staked.toFixed(state.precision)}).`, true); return false; }
-            row.staked -= qty;
-            row.pendingUnstake += qty;
-            const txID = `local-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
-            state.pendingUnstakesLocal.push({
-              txID, account: user, quantity: floorP(qty, state.precision),
-              created_at: new Date().toISOString(),
-              unlocks_at: new Date(Date.now() + UNSTAKE_DAYS * 86400000).toISOString()
-            });
+          const row = getRow(user);
+          if (qty > row.staked + 1e-9) {
+            return toast(`Insufficient staked ELIXIR (${row.staked.toFixed(state.precision)}).`, true);
+          }
+          const txID = `local-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+          const ok = await appendLedgerEvent({
+            type: "unstake",
+            account: user,
+            tx_id: txID,
+            quantity: floorP(qty, state.precision),
+            unlocks_at: new Date(Date.now() + UNSTAKE_DAYS * 86400000).toISOString()
+          }, `Unstake @${user}`);
+          if (ok) {
             toast(`Unstaked ${qty.toFixed(state.precision)} ELIXIR for @${user} (txID: ${txID}).`);
             setTimeout(loadPendingUnstakes, 50);
-          });
+          }
           return;
         }
 
@@ -2135,25 +2348,28 @@
 
       $("adjTransferBtn").addEventListener("click", async () => {
         if (state.mode !== "json") return toast("Switch to Self-Contained JSON Mode to apply manual ledger transfers.", true);
-        const fromAcc = $("adjFromInput").value.trim().toLowerCase().replace(/^@/, "");
-        const toAcc = $("adjToInput").value.trim().toLowerCase().replace(/^@/, "");
+        const fromAcc = normalizeAccount($("adjFromInput").value);
+        const toAcc = normalizeAccount($("adjToInput").value);
         const qty = num($("adjQtyInput").value);
         if (!fromAcc || !toAcc || qty <= 0) return toast("Fill in From, To, and Amount.", true);
-        await mutateJsonLedger(`Transfer @${fromAcc} -> @${toAcc}`, () => {
-          const fromRow = getOrCreateRow(fromAcc);
-          if (qty > fromRow.liquid + 1e-9) { toast(`Insufficient @${fromAcc} liquid balance.`, true); return false; }
-          const toRow = getOrCreateRow(toAcc);
-          fromRow.liquid -= qty;
-          toRow.liquid += qty;
+        const fromRow = getRow(fromAcc);
+        if (qty > fromRow.liquid + 1e-9) return toast(`Insufficient @${fromAcc} liquid balance.`, true);
+        const ok = await appendLedgerEvent({
+          type: "transfer",
+          from: fromAcc,
+          to: toAcc,
+          quantity: floorP(qty, state.precision)
+        }, `Transfer @${fromAcc} -> @${toAcc}`);
+        if (ok) {
           $("adjQtyInput").value = "";
           toast(`Transferred ${qty.toFixed(state.precision)} ELIXIR from @${fromAcc} to @${toAcc}.`);
-        });
+        }
       });
 
       $("saveConfigBtn").addEventListener("click", () => {
         const ask = num($("adminAskInput").value);
         const tranche = Math.max(0, num($("adminTrancheInput").value));
-        const treasury = ($("adminTreasuryInput").value || TOKEN_ISSUER).trim().toLowerCase().replace(/^@/, "");
+        const treasury = normalizeAccount($("adminTreasuryInput").value || TOKEN_ISSUER);
         if (ask <= 0) return toast("Ask price must be > 0.", true);
         const payload = { op: "config", treasury, ask_hive: ask.toFixed(3), tranche_limit: tranche };
         if (state.mode === "json") {
@@ -2182,22 +2398,25 @@
         if (!code) return;
 
         if (state.mode === "json") {
-          if (!CO_ADMINS.includes(String(state.user || "").toLowerCase())) return toast("Co-admin login required.", true);
+          if (!CO_ADMINS.includes(normalizeAccount(state.user))) return toast("Co-admin login required.", true);
           const treasury = state.config.treasury || TOKEN_ISSUER;
           const sendQty = num(qty);
-          await mutateJsonLedger(`Fulfill ${code} for @${buyer}`, () => {
-            const fromRow = getOrCreateRow(treasury);
-            if (sendQty > fromRow.liquid + 1e-9) {
-              toast(`Insufficient @${treasury} liquid balance (${fromRow.liquid.toFixed(state.precision)}).`, true);
-              return false;
-            }
-            const toRow = getOrCreateRow(buyer);
-            fromRow.liquid -= sendQty;
-            toRow.liquid += sendQty;
-            state.soldInTranche += sendQty;
+          const fromRow = getRow(treasury);
+          if (sendQty > fromRow.liquid + 1e-9) {
+            return toast(`Insufficient @${treasury} liquid balance (${fromRow.liquid.toFixed(state.precision)}).`, true);
+          }
+          const ok = await appendLedgerEvent({
+            type: "sale",
+            from: treasury,
+            to: buyer,
+            quantity: floorP(sendQty, state.precision),
+            order_code: code,
+            tx_id: tx
+          }, `Fulfill ${code} for @${buyer}`);
+          if (ok) {
             markOrderFulfilled(tx, code, true);
-            toast(`Marked order ${code} fulfilled for @${buyer} in local ledger.`);
-          });
+            toast(`Marked order ${code} fulfilled for @${buyer} in standalone event log.`);
+          }
           return;
         }
 
