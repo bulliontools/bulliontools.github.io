@@ -932,7 +932,7 @@
               if (Array.isArray(ev.pending_unstakes)) {
                 for (const u of ev.pending_unstakes) {
                   pendingUnstakes.push({
-                    txID: String(u.txID || u.tx_id || ""),
+                    txID: String(u.txID || u.tx_id || "").trim().toLowerCase(),
                     account: normalizeAccount(u.account),
                     quantity: num(u.quantity),
                     qtyUnits: Math.max(0, toUnits(u.quantity)),
@@ -985,7 +985,7 @@
                 r.staked -= qty;
                 r.pendingUnstake += qty;
                 pendingUnstakes.push({
-                  txID: ev.tx_id || ev.id,
+                  txID: String(ev.tx_id || ev.id || "").trim().toLowerCase(),
                   account: r.account,
                   quantity: fromUnits(qty),
                   qtyUnits: qty,
@@ -997,7 +997,9 @@
             }
             case "cancel_unstake": {
               const targetAcc = normalizeAccount(ev.account);
-              const idx = pendingUnstakes.findIndex(u => u.txID === ev.tx_id && u.account === targetAcc);
+              const evTx = String(ev.tx_id || "").trim().toLowerCase();
+              if (!evTx) continue;
+              const idx = pendingUnstakes.findIndex(u => String(u.txID || "").trim().toLowerCase() === evTx && u.account === targetAcc);
               if (idx !== -1) {
                 const entry = pendingUnstakes[idx];
                 const r = getAcc(entry.account);
@@ -1009,7 +1011,9 @@
               break;
             }
             case "reconcile_unstake": {
-              const idx = pendingUnstakes.findIndex(u => u.txID === ev.tx_id);
+              const evTx = String(ev.tx_id || "").trim().toLowerCase();
+              if (!evTx) continue;
+              const idx = pendingUnstakes.findIndex(u => String(u.txID || "").trim().toLowerCase() === evTx);
               if (idx !== -1) {
                 const entry = pendingUnstakes[idx];
                 const r = getAcc(entry.account);
@@ -1098,10 +1102,15 @@
         ensureGenesisEvent();
         const nextSeq = state.lastEventSeq + 1;
 
+        const isAdminEvent = ["genesis", "checkpoint", "sale", "transfer", "reconcile_unstake", "set_balance"].includes(eventData.type);
         if (state.mode === "l1" && !opts.localOnly) {
           const signer = opts.signer || state.user;
           if (!signer) {
             toast("Sign in first to save changes to Hive.", true);
+            return false;
+          }
+          if (isAdminEvent && !canManage(signer)) {
+            toast("Host sign-in required for this Hive backup action.", true);
             return false;
           }
           const payload = {
@@ -1430,8 +1439,9 @@
         const all = new Map();
         let start = -1;
         let fetched = 0;
+        const cursorKey = `${L1_CURSOR_KEY}:${clean}`;
         let cursor = 0;
-        try { cursor = parseInt(localStorage.getItem(L1_CURSOR_KEY) || "0", 10) || 0; } catch (_) {}
+        try { cursor = parseInt(localStorage.getItem(cursorKey) || "0", 10) || 0; } catch (_) {}
 
         while (fetched < maxOps) {
           const batchSize = Math.min(500, maxOps - fetched);
@@ -1455,7 +1465,7 @@
         if (list.length) {
           const topIdx = Number(list[list.length - 1][0]);
           if (Number.isFinite(topIdx) && topIdx > cursor) {
-            try { localStorage.setItem(L1_CURSOR_KEY, String(topIdx)); } catch (_) {}
+            try { localStorage.setItem(cursorKey, String(topIdx)); } catch (_) {}
           }
         }
         return list;
@@ -1545,7 +1555,7 @@
               timestamp: new Date().toISOString()
             },
             "Hive Backup (Auto-Sync)",
-            { authority: "l1", force: true }
+            { authority: "l1", force: true, trustFulfilled: true }
           );
           if (!silent) toast(`Synced ${l1Events.length} update(s) from Hive.`);
           return true;
@@ -1683,8 +1693,10 @@
       }
 
       function formatRemaining(unlockIso) {
+        if (!unlockIso) return { ready: false, label: "Pending date" };
         const ms = new Date(unlockIso).getTime() - Date.now();
-        if (!Number.isFinite(ms) || ms <= 0) return { ready: true, label: "Ready to release" };
+        if (!Number.isFinite(ms)) return { ready: false, label: "Pending date" };
+        if (ms <= 0) return { ready: true, label: "Ready to release" };
         const totalSec = Math.floor(ms / 1000);
         const d = Math.floor(totalSec / 86400);
         const h = Math.floor((totalSec % 86400) / 3600);
@@ -1949,8 +1961,8 @@
           for (const [, entry] of hist) {
             const [opType, opData] = entry.op || [];
             if (opType === "custom_json" && opData?.id === MARKET_CUSTOM_JSON_ID) {
-              const signer = normalizeAccount(opData.required_auths?.[0]);
-              if (canSetSales(signer)) {
+              const activeSigners = (opData.required_auths || []).map(normalizeAccount);
+              if (activeSigners.some(a => canSetSales(a))) {
                 try {
                   const j = JSON.parse(opData.json);
                   if (j?.op === "config") {
@@ -2037,17 +2049,19 @@
         state.soldInTranche = replayed.sold_in_tranche;
         state.lastEventSeq = Math.max(Number(data?.last_seq) || 0, replayed.maxSeq);
 
-        if (Array.isArray(data?.fulfilled_tx_ids)) {
-          data.fulfilled_tx_ids.forEach(id => {
-            const c = String(id || "").toLowerCase();
-            if (c) { state.localFulfilledTxIds.add(c); state.settledTxIds.add(c); }
-          });
-        }
-        if (Array.isArray(data?.fulfilled_codes)) {
-          data.fulfilled_codes.forEach(code => {
-            const c = String(code || "").toLowerCase();
-            if (c) { state.localFulfilledCodes.add(c); state.fulfilledCodes.add(c); }
-          });
+        if (opts.trustFulfilled) {
+          if (Array.isArray(data?.fulfilled_tx_ids)) {
+            data.fulfilled_tx_ids.forEach(id => {
+              const c = String(id || "").toLowerCase();
+              if (c) { state.localFulfilledTxIds.add(c); state.settledTxIds.add(c); }
+            });
+          }
+          if (Array.isArray(data?.fulfilled_codes)) {
+            data.fulfilled_codes.forEach(code => {
+              const c = String(code || "").toLowerCase();
+              if (c) { state.localFulfilledCodes.add(c); state.fulfilledCodes.add(c); }
+            });
+          }
         }
         replayed.seenTxIds.forEach(id => { state.localFulfilledTxIds.add(id); state.settledTxIds.add(id); });
         replayed.seenOrderCodes.forEach(code => { state.localFulfilledCodes.add(code); state.fulfilledCodes.add(code); });
@@ -2234,11 +2248,11 @@
       async function executeCancelUnstake(txID) {
         const user = state.user || normalizeAccount($("accountInput").value);
         if (!user) return toast("Enter or sign in with a username first.", true);
-        const cleanTx = String(txID || "").trim();
+        const cleanTx = String(txID || "").trim().toLowerCase();
         if (!cleanTx) return toast("Enter or pick a receipt code to cancel.", true);
 
         if (state.mode === "json" || state.mode === "l1") {
-          const exists = state.pendingUnstakesLocal.find(u => u.txID === cleanTx && u.account === user);
+          const exists = state.pendingUnstakesLocal.find(u => String(u.txID || "").trim().toLowerCase() === cleanTx && u.account === user);
           if (!exists) return toast("Couldn't find that unstake receipt.", true);
           const ok = await appendLedgerEvent({
             type: "cancel_unstake",
@@ -2335,12 +2349,11 @@
 
       function renderQueue() {
         const openOnly = $("openOnlyChk").checked;
-        const normalizedRows = state.queueRows.map(r => {
+        const displayRows = state.queueRows.map(r => {
           const settled = r.settled || isOrderCompleted(r.txLower, r.code, r.unique);
           return { ...r, settled, actionHtml: buildQueueActionHtml({ ...r, settled }) };
         });
-        state.queueRows = normalizedRows;
-        const rows = normalizedRows.filter(r => !openOnly || !r.settled);
+        const rows = displayRows.filter(r => !openOnly || !r.settled);
         $("queueDebugLabel").textContent = `${rows.filter(r => !r.settled).length} unpaid`;
         $("queueBody").innerHTML = rows.length
           ? rows.map(r => `<tr><td>${esc(r.ts)}</td><td><strong>@${esc(r.user)}</strong></td><td><code>${esc(r.code || r.txLower.slice(0, 8))}</code></td><td class="num">${esc(r.amt)}</td><td><code>${esc(r.memo || "—")}</code></td><td>${r.actionHtml}</td></tr>`).join("")
