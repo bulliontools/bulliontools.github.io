@@ -421,10 +421,11 @@
 
       <div id="adminCard" class="card" style="display:none; border-color:var(--purple);">
         <div class="card-header">
-          <h2 class="card-title" style="color:var(--purple);">Admin Tools</h2>
+          <h2 class="card-title" style="color:var(--purple);">Admin Tools (@bulliontools &amp; @nectarbytes)</h2>
           <div class="row">
             <button id="syncHeToL1Btn" class="btn-amber btn-sm" type="button">Match Backup to Hive-Engine</button>
             <button id="forceReplaceFromHeBtn" class="btn-red btn-sm" type="button">Replace From Hive-Engine</button>
+            <button id="scanRequestsBtn" class="btn-cyan btn-sm" type="button">Scan Stake/Unstake Requests</button>
             <button id="scanQueueBtn" class="btn-sm" type="button">Check Deposits</button>
           </div>
         </div>
@@ -446,6 +447,32 @@
           </div>
         </div>
         <button id="saveConfigBtn" class="btn-purple" type="button" style="margin-bottom:14px;">Update Sale Settings</button>
+
+        <hr style="border:0; border-top:1px solid var(--border); margin:14px 0;" />
+        <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+          <div>
+            <strong style="color:var(--cyan); font-size:0.88rem;">User Stake / Unstake Requests (L1 Intent Queue)</strong>
+            <div class="subtitle">Users broadcast requests on L1; only @bulliontools and @nectarbytes can apply them to the ledger.</div>
+          </div>
+          <span id="requestsDebugLabel" class="subtitle">Not scanned yet</span>
+        </div>
+        <div class="table-wrap" style="margin-bottom:14px;">
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>User</th>
+                <th>Request</th>
+                <th class="num">Amount</th>
+                <th>Receipt / Ref</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="requestsBody">
+              <tr><td colspan="6" style="text-align:center;color:var(--muted);padding:12px;">Click "Scan Stake/Unstake Requests" to review pending user intents.</td></tr>
+            </tbody>
+          </table>
+        </div>
 
         <hr style="border:0; border-top:1px solid var(--border); margin:14px 0;" />
         <div style="margin-bottom:10px;">
@@ -527,7 +554,7 @@
         <div class="card-header">
           <div>
             <h2 class="card-title">Stake &amp; Unstake ELIXIR</h2>
-            <div class="subtitle">Lock ELIXIR to earn rewards, or start a 7-day unstake.</div>
+            <div class="subtitle">In Backup/Offline mode, actions broadcast an L1 request for @bulliontools &amp; @nectarbytes to apply.</div>
           </div>
         </div>
         <div class="row">
@@ -589,6 +616,7 @@
 
         <div class="info-box">
           <strong>Issuer:</strong> <code>@nectarbytes</code> &bull;
+          <strong>Admins:</strong> <code>@bulliontools</code>, <code>@nectarbytes</code> &bull;
           <strong>Max Supply:</strong> <code>200,000</code> &bull;
           <strong>Unstake Wait:</strong> <code>7 days</code> &bull;
           <strong>Update #:</strong> <code id="ledgerEventSeqLabel">0</code>
@@ -803,6 +831,7 @@
       const TOKEN_DELEGATION_ENABLED = false;
       const MARKET_CUSTOM_JSON_ID = "elixir_hive_market";
       const LEDGER_CUSTOM_JSON_ID = "elixir_ledger_v1";
+      const USER_REQUEST_CUSTOM_JSON_ID = "elixir_user_requests_v1";
       const CO_ADMINS = ["nectarbytes", "bulliontools"];
       const MIN_DIVIDEND_STAKE = 50;
       const EXCLUDED_DELEGATORS = new Set(["bulliontools"]);
@@ -889,6 +918,8 @@
         fulfilledCodes: new Set(),
         localFulfilledTxIds: new Set(),
         localFulfilledCodes: new Set(),
+        appliedRequestIds: new Set(),
+        pendingRequests: [],
         queueRows: [],
         ledger: [],
         ledgerEvents: [],
@@ -1133,7 +1164,7 @@
         }
       }
 
-      async function broadcastL1Event(signer, payload, title, auth = "Active") {
+      async function broadcastCustomJson(signer, customId, payload, title, auth = "Active") {
         if (!window.hive_keychain) {
           return { ok: false, error: "Hive Keychain is not installed or unlocked." };
         }
@@ -1141,7 +1172,7 @@
           state.busy = true;
           window.hive_keychain.requestCustomJson(
             signer,
-            LEDGER_CUSTOM_JSON_ID,
+            customId,
             auth,
             JSON.stringify(payload),
             title,
@@ -1202,9 +1233,9 @@
         const shouldBroadcastL1 = !opts.localOnly && (state.mode === "l1" || opts.forceBroadcastL1);
 
         if (shouldBroadcastL1) {
-          const signer = opts.signer || state.user;
-          if (!signer) {
-            toast("Sign in with Hive Keychain to save to the Hive backup.", true);
+          const signer = normalizeAccount(opts.signer || state.user);
+          if (!CO_ADMINS.includes(signer)) {
+            toast("Only @bulliontools and @nectarbytes can publish ledger updates.", true);
             return false;
           }
           const payload = {
@@ -1219,12 +1250,13 @@
             order_code: eventData.order_code,
             hive_tx: eventData.tx_id,
             tx_id: eventData.tx_id,
+            request_id: eventData.request_id,
             unlocks_at: eventData.unlocks_at,
             balances: eventData.balances,
             pending_unstakes: eventData.pending_unstakes,
             sold_in_tranche: eventData.sold_in_tranche
           };
-          const res = await broadcastL1Event(signer, payload, reason || `ELIXIR ${eventData.type}`, opts.auth || "Active");
+          const res = await broadcastCustomJson(signer, LEDGER_CUSTOM_JSON_ID, payload, reason || `ELIXIR ${eventData.type}`, opts.auth || "Active");
           if (!res.ok) {
             toast(res.error, true);
             return false;
@@ -1286,6 +1318,7 @@
         updateTopBalancesFromState();
         renderDesk();
         renderQueue();
+        renderRequests();
         await recordSnapshotIfChanged(state.ledger, state.ledgerMeta.hive_head_block, true);
         return true;
       }
@@ -1342,7 +1375,7 @@
       function isOrderCompleted(txLower, code, unique) {
         const cleanTx = normalizeTx(txLower);
         const cleanCode = String(code || "").toLowerCase();
-        if (cleanTx && (state.settledTxIds.has(cleanTx) || state.localFulfilledTxIds.has(cleanTx))) {
+        if (cleanTx && (state.settledTxIds.has(cleanTx) || state.localFulfilledTxIds.add ? state.localFulfilledTxIds.has(cleanTx) : false)) {
           return true;
         }
         if (cleanCode && (state.localFulfilledCodes.has(cleanCode) || (state.fulfilledCodes.has(cleanCode) && unique))) {
@@ -1588,6 +1621,7 @@
       function parseL1LedgerEvents(hist, treasury) {
         const events = [];
         const seenTx = new Set();
+        const appliedReqIds = new Set();
         const ordered = [...hist].sort((a, b) => a[0] - b[0]);
 
         for (const [opIndex, entry] of ordered) {
@@ -1598,19 +1632,13 @@
           if (!txId || seenTx.has(txId)) continue;
 
           const activeSigners = (opData.required_auths || []).map(normalizeAccount);
-          const postingSigners = (opData.required_posting_auths || []).map(normalizeAccount);
+          // Strict admin-only authority: only bulliontools and nectarbytes can write elixir_ledger_v1.
+          const adminSigned = activeSigners.some(a => CO_ADMINS.includes(a));
+          if (!adminSigned) continue;
 
           let payload;
           try { payload = JSON.parse(opData.json); } catch (_) { continue; }
           if (!payload || payload.app !== TOKEN_SYMBOL) continue;
-
-          const adminSigned = activeSigners.some(a => CO_ADMINS.includes(a));
-          const account = normalizeAccount(payload.account);
-          const userSigned = account && (activeSigners.includes(account) || postingSigners.includes(account));
-
-          const isAdminOp = ["genesis", "checkpoint", "sale", "transfer", "reconcile_unstake", "config"].includes(payload.op);
-          const isUserOp = ["stake", "unstake", "cancel_unstake"].includes(payload.op);
-          if ((isAdminOp && !adminSigned) || (isUserOp && !userSigned)) continue;
 
           seenTx.add(txId);
 
@@ -1622,15 +1650,18 @@
             continue;
           }
 
+          if (payload.request_id) appliedReqIds.add(normalizeTx(payload.request_id));
+
           events.push({
             seq: Number(payload.seq) || opIndex,
             id: txId,
             tx_id: normalizeTx(payload.hive_tx || payload.tx_id || txId),
+            request_id: normalizeTx(payload.request_id),
             type: payload.op,
             timestamp: entry.timestamp,
             from: normalizeAccount(payload.from || treasury),
             to: normalizeAccount(payload.to),
-            account,
+            account: normalizeAccount(payload.account),
             quantity: num(payload.quantity),
             order_code: String(payload.order_code || "").toLowerCase(),
             unlocks_at: payload.unlocks_at,
@@ -1639,7 +1670,156 @@
             sold_in_tranche: payload.sold_in_tranche
           });
         }
-        return events;
+        return { events, appliedReqIds };
+      }
+
+      function parseUserRequestsFromHistory(hist, targetAccount = null) {
+        const out = [];
+        const seen = new Set();
+        for (const [, entry] of [...hist].sort((a, b) => b[0] - a[0])) {
+          const [opType, opData] = entry.op || [];
+          if (opType !== "custom_json" || opData?.id !== USER_REQUEST_CUSTOM_JSON_ID) continue;
+          const txId = normalizeTx(entry.trx_id);
+          if (!txId || seen.has(txId)) continue;
+
+          const signers = [
+            ...(opData.required_auths || []),
+            ...(opData.required_posting_auths || [])
+          ].map(normalizeAccount);
+
+          let payload;
+          try { payload = JSON.parse(opData.json); } catch (_) { continue; }
+          if (!payload || payload.app !== TOKEN_SYMBOL) continue;
+
+          const reqOp = String(payload.req_op || "").toLowerCase();
+          if (!["stake_request", "unstake_request", "cancel_unstake_request"].includes(reqOp)) continue;
+
+          const account = normalizeAccount(payload.account);
+          if (!account || !signers.includes(account)) continue;
+          if (targetAccount && account !== normalizeAccount(targetAccount)) continue;
+
+          seen.add(txId);
+          out.push({
+            reqId: txId,
+            ts: entry.timestamp,
+            account,
+            reqOp,
+            ledgerOp: reqOp === "stake_request" ? "stake" : (reqOp === "unstake_request" ? "unstake" : "cancel_unstake"),
+            quantity: num(payload.quantity),
+            targetTxId: normalizeTx(payload.tx_id || payload.target_tx_id || "")
+          });
+        }
+        return out;
+      }
+
+      async function scanUserRequests() {
+        $("requestsDebugLabel").textContent = "Scanning L1 requests...";
+        try {
+          const accountsToScan = new Set([
+            ...CO_ADMINS,
+            normalizeAccount(state.config.treasury || TOKEN_ISSUER),
+            ...state.ledger.slice(0, 25).map(r => r.account)
+          ]);
+          const allHist = [];
+          for (const acc of accountsToScan) {
+            if (!acc) continue;
+            try {
+              const h = await fetchHistory(acc, 300);
+              allHist.push(...h);
+            } catch (_) {}
+          }
+          const parsedLedger = parseL1LedgerEvents(allHist, normalizeAccount(state.config.treasury || TOKEN_ISSUER));
+          parsedLedger.appliedReqIds.forEach(id => state.appliedRequestIds.add(id));
+
+          const reqs = parseUserRequestsFromHistory(allHist);
+          state.pendingRequests = reqs.filter(r => !state.appliedRequestIds.has(r.reqId));
+          renderRequests();
+          toast(`Found ${state.pendingRequests.length} pending request(s).`);
+        } catch (e) {
+          $("requestsDebugLabel").textContent = "Request scan failed";
+          toast(e.message, true);
+        }
+      }
+
+      function renderRequests() {
+        const tbody = $("requestsBody");
+        if (!tbody) return;
+        const rows = state.pendingRequests || [];
+        $("requestsDebugLabel").textContent = `${rows.length} pending`;
+        if (!rows.length) {
+          tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--muted);padding:12px;">No pending user stake/unstake requests.</td></tr>`;
+          return;
+        }
+        tbody.innerHTML = rows.map(r => `
+          <tr>
+            <td>${esc((r.ts || "").replace("T", " ").slice(0, 19))}</td>
+            <td><strong>@${esc(r.account)}</strong></td>
+            <td><span class="badge-cyan">${esc(r.reqOp)}</span></td>
+            <td class="num">${r.quantity.toFixed(state.precision)} ${TOKEN_SYMBOL}</td>
+            <td><code>${esc(r.targetTxId ? r.targetTxId.slice(0, 12) + "…" : r.reqId.slice(0, 12) + "…")}</code></td>
+            <td>
+              <button class="btn-green btn-sm" type="button" data-apply-req="${esc(r.reqId)}">Apply to Ledger</button>
+            </td>
+          </tr>
+        `).join("");
+      }
+
+      async function applyUserRequestToLedger(reqId) {
+        if (!CO_ADMINS.includes(normalizeAccount(state.user))) {
+          return toast("Only @bulliontools and @nectarbytes can apply requests.", true);
+        }
+        const req = state.pendingRequests.find(r => r.reqId === normalizeTx(reqId));
+        if (!req) return toast("Request not found.", true);
+
+        const row = getRow(req.account);
+        if (req.ledgerOp === "stake" && req.quantity > row.liquid + 1e-9) {
+          return toast(`@${req.account} only has ${row.liquid.toFixed(state.precision)} available.`, true);
+        }
+        if (req.ledgerOp === "unstake" && req.quantity > row.staked + 1e-9) {
+          return toast(`@${req.account} only has ${row.staked.toFixed(state.precision)} staked.`, true);
+        }
+        if (req.ledgerOp === "cancel_unstake") {
+          const exists = state.pendingUnstakesLocal.find(u => normalizeTx(u.txID) === req.targetTxId && u.account === req.account);
+          if (!exists) return toast(`Pending unstake ${req.targetTxId} not found for @${req.account}.`, true);
+        }
+
+        const eventData = req.ledgerOp === "unstake"
+          ? {
+              type: "unstake",
+              account: req.account,
+              tx_id: `unstake-${req.reqId.slice(0, 16)}`,
+              request_id: req.reqId,
+              quantity: floorP(req.quantity, state.precision),
+              unlocks_at: new Date(Date.now() + UNSTAKE_DAYS * 86400000).toISOString()
+            }
+          : req.ledgerOp === "cancel_unstake"
+            ? {
+                type: "cancel_unstake",
+                account: req.account,
+                tx_id: req.targetTxId,
+                request_id: req.reqId,
+                quantity: floorP(req.quantity, state.precision)
+              }
+            : {
+                type: "stake",
+                account: req.account,
+                request_id: req.reqId,
+                quantity: floorP(req.quantity, state.precision)
+              };
+
+        const ok = await appendLedgerEvent(eventData, `Apply ${req.reqOp} @${req.account}`, {
+          signer: state.user,
+          auth: "Active",
+          forceBroadcastL1: state.mode !== "json",
+          localOnly: state.mode === "json",
+          deferResyncMs: 12000
+        });
+        if (ok) {
+          state.appliedRequestIds.add(req.reqId);
+          state.pendingRequests = state.pendingRequests.filter(x => x.reqId !== req.reqId);
+          renderRequests();
+          toast(`Applied ${req.reqOp} for @${req.account}.`);
+        }
       }
 
       async function syncLedgerFromLayer1(opts = {}) {
@@ -1650,7 +1830,10 @@
         try {
           const treasury = normalizeAccount(state.config.treasury || TOKEN_ISSUER);
           const hist = await fetchPagedHistory(treasury, 2000, fullHistory);
-          const l1Events = parseL1LedgerEvents(hist, treasury);
+          const parsed = parseL1LedgerEvents(hist, treasury);
+          const l1Events = parsed.events;
+          parsed.appliedReqIds.forEach(id => state.appliedRequestIds.add(id));
+
           if (!l1Events.length) {
             if (!silent) toast("No backup updates found yet.", true);
             return false;
@@ -1670,6 +1853,11 @@
             "Hive Backup",
             { authority: "l1", force: true }
           );
+
+          const reqs = parseUserRequestsFromHistory(hist);
+          state.pendingRequests = reqs.filter(r => !state.appliedRequestIds.has(r.reqId));
+          renderRequests();
+
           if (!silent) {
             if (state.skippedEvents.length) {
               toast(`Synced ${l1Events.length} event(s), but ${state.skippedEvents.length} were skipped (see warning).`, true);
@@ -1949,6 +2137,7 @@
         updatePayoutCalc();
         updateAdminExportBanner();
         renderReconcileTable();
+        renderRequests();
         const snapCard = $("snapshotHistoryCard");
         if (snapCard) snapCard.style.display = isAdmin ? "block" : "none";
       }
@@ -2454,17 +2643,28 @@
         if (state.mode === "json" || state.mode === "l1" || L1_ONLY) {
           const exists = state.pendingUnstakesLocal.find(u => normalizeTx(u.txID) === cleanTx && u.account === user);
           if (!exists) return toast("Unstake receipt not found.", true);
-          const ok = await appendLedgerEvent({
-            type: "cancel_unstake",
+          const payload = {
+            v: 1,
+            app: TOKEN_SYMBOL,
+            req_op: "cancel_unstake_request",
             account: user,
             tx_id: cleanTx,
-            quantity: num(exists.quantity)
-          }, `Cancel unstake @${user}`, { signer: user, auth: "Active", localOnly: state.mode === "json" });
-          if (ok) {
-            $("cancelUnstakeTxInput").value = "";
-            toast(`Cancelled unstake of ${num(exists.quantity).toFixed(state.precision)} ${TOKEN_SYMBOL}.`);
-            setTimeout(loadPendingUnstakes, 50);
-          }
+            quantity: num(exists.quantity).toFixed(state.precision)
+          };
+          const res = await broadcastCustomJson(user, USER_REQUEST_CUSTOM_JSON_ID, payload, `Request Cancel Unstake ${TOKEN_SYMBOL}`, "Active");
+          if (!res.ok) return toast(res.error, true);
+          state.pendingRequests.unshift({
+            reqId: normalizeTx(res.txId) || `req-${Date.now()}`,
+            ts: new Date().toISOString(),
+            account: user,
+            reqOp: "cancel_unstake_request",
+            ledgerOp: "cancel_unstake",
+            quantity: num(exists.quantity),
+            targetTxId: cleanTx
+          });
+          renderRequests();
+          $("cancelUnstakeTxInput").value = "";
+          toast("Cancel-unstake request broadcast on L1 for admin approval.");
           return;
         }
 
@@ -2637,6 +2837,7 @@
       $("refreshBtn").addEventListener("click", syncDeskData);
       $("syncHeToL1Btn").addEventListener("click", syncHeToL1Checkpoint);
       $("forceReplaceFromHeBtn").addEventListener("click", forceReplaceFromHiveEngine);
+      $("scanRequestsBtn").addEventListener("click", scanUserRequests);
       $("scanQueueBtn").addEventListener("click", () => scanQueue().catch(e => toast(e.message, true)));
       $("loadLedgerLiveBtn").addEventListener("click", () => loadLedgerLive({ silent: false, preserveEvents: false }));
       $("syncL1Btn").addEventListener("click", () => syncLedgerFromLayer1({ silent: false, fullHistory: true }));
@@ -2658,6 +2859,10 @@
       $("pendingUnstakesBody").addEventListener("click", (e) => {
         const btn = e.target.closest("button[data-cancel-tx]");
         if (btn) executeCancelUnstake(btn.dataset.cancelTx);
+      });
+      $("requestsBody").addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-apply-req]");
+        if (btn) applyUserRequestToLedger(btn.dataset.applyReq);
       });
 
       $("clearHistoryBtn").addEventListener("click", async () => {
@@ -2714,7 +2919,10 @@
           $("keychainBtn").textContent = `@${state.user}`;
           $("switchAccountBtn").style.display = "inline-block";
           await syncDeskData();
-          if (CO_ADMINS.includes(state.user)) scanQueue().catch(() => {});
+          if (CO_ADMINS.includes(state.user)) {
+            scanQueue().catch(() => {});
+            scanUserRequests().catch(() => {});
+          }
           updateAdminExportBanner();
         });
       });
@@ -2788,12 +2996,21 @@
           if (qty > row.liquid + 1e-9) {
             return toast(`Not enough available ELIXIR (${row.liquid.toFixed(state.precision)}).`, true);
           }
-          const ok = await appendLedgerEvent({
-            type: "stake",
+          const qtyStr = floorP(qty, state.precision).toFixed(state.precision);
+          const payload = { v: 1, app: TOKEN_SYMBOL, req_op: "stake_request", account: user, quantity: qtyStr };
+          const res = await broadcastCustomJson(user, USER_REQUEST_CUSTOM_JSON_ID, payload, `Request Stake ${qtyStr} ${TOKEN_SYMBOL}`, "Active");
+          if (!res.ok) return toast(res.error, true);
+          state.pendingRequests.unshift({
+            reqId: normalizeTx(res.txId) || `req-${Date.now()}`,
+            ts: new Date().toISOString(),
             account: user,
-            quantity: floorP(qty, state.precision)
-          }, `Stake @${user}`, { signer: user, auth: "Posting", localOnly: state.mode === "json" });
-          if (ok) toast(`Staked ${qty.toFixed(state.precision)} ELIXIR.`);
+            reqOp: "stake_request",
+            ledgerOp: "stake",
+            quantity: num(qtyStr),
+            targetTxId: ""
+          });
+          renderRequests();
+          toast(`Stake request of ${qtyStr} ELIXIR broadcast on L1 for admin approval.`);
           return;
         }
 
@@ -2821,18 +3038,21 @@
           if (qty > row.staked + 1e-9) {
             return toast(`Not enough staked ELIXIR (${row.staked.toFixed(state.precision)}).`, true);
           }
-          const txID = `unstake-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
-          const ok = await appendLedgerEvent({
-            type: "unstake",
+          const qtyStr = floorP(qty, state.precision).toFixed(state.precision);
+          const payload = { v: 1, app: TOKEN_SYMBOL, req_op: "unstake_request", account: user, quantity: qtyStr };
+          const res = await broadcastCustomJson(user, USER_REQUEST_CUSTOM_JSON_ID, payload, `Request Unstake ${qtyStr} ${TOKEN_SYMBOL}`, "Active");
+          if (!res.ok) return toast(res.error, true);
+          state.pendingRequests.unshift({
+            reqId: normalizeTx(res.txId) || `req-${Date.now()}`,
+            ts: new Date().toISOString(),
             account: user,
-            tx_id: txID,
-            quantity: floorP(qty, state.precision),
-            unlocks_at: new Date(Date.now() + UNSTAKE_DAYS * 86400000).toISOString()
-          }, `Unstake @${user}`, { signer: user, auth: "Posting", localOnly: state.mode === "json" });
-          if (ok) {
-            toast(`Started 7-day unstake for ${qty.toFixed(state.precision)} ELIXIR.`);
-            setTimeout(loadPendingUnstakes, 50);
-          }
+            reqOp: "unstake_request",
+            ledgerOp: "unstake",
+            quantity: num(qtyStr),
+            targetTxId: ""
+          });
+          renderRequests();
+          toast(`Unstake request of ${qtyStr} ELIXIR broadcast on L1 for admin approval.`);
           return;
         }
 
@@ -2850,6 +3070,7 @@
       });
 
       $("adjTransferBtn").addEventListener("click", async () => {
+        if (!CO_ADMINS.includes(normalizeAccount(state.user))) return toast("Admin sign-in required.", true);
         if (state.mode === "live" && !L1_ONLY) return toast("Switch to Hive Backup or Offline File to send a backup transfer.", true);
         const fromAcc = normalizeAccount($("adjFromInput").value);
         const toAcc = normalizeAccount($("adjToInput").value);
@@ -2882,7 +3103,7 @@
           toast("Saved sale settings locally.");
           return;
         }
-        if (!window.hive_keychain || !CO_ADMINS.includes(state.user)) return toast("Admin sign-in required.", true);
+        if (!window.hive_keychain || !CO_ADMINS.includes(normalizeAccount(state.user))) return toast("Admin sign-in required.", true);
         const customId = (state.mode === "l1" || L1_ONLY) ? LEDGER_CUSTOM_JSON_ID : MARKET_CUSTOM_JSON_ID;
         const body = (state.mode === "l1" || L1_ONLY) ? { v: 1, app: TOKEN_SYMBOL, ...payload } : payload;
         if (customId === MARKET_CUSTOM_JSON_ID) {
@@ -2897,7 +3118,7 @@
           });
           return;
         }
-        const res = await broadcastL1Event(state.user, body, "Update ELIXIR Sale Settings", "Active");
+        const res = await broadcastCustomJson(state.user, customId, body, "Update ELIXIR Sale Settings", "Active");
         if (!res.ok) return toast(res.error, true);
         state.config = payload;
         saveLocalConfig();
