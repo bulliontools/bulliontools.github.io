@@ -127,6 +127,7 @@
     .btn-cyan { background: rgba(56, 189, 248, 0.15); border-color: var(--cyan); color: var(--cyan); }
     .btn-purple { background: rgba(168, 85, 247, 0.15); border-color: var(--purple); color: var(--purple); }
     .btn-amber { background: rgba(251, 191, 36, 0.16); border-color: var(--amber); color: var(--amber); }
+    .btn-red { background: rgba(248, 113, 113, 0.16); border-color: var(--red); color: var(--red); }
     .btn-sm { padding: 4px 9px; font-size: 0.78rem; }
 
     .tabs {
@@ -423,6 +424,7 @@
           <h2 class="card-title" style="color:var(--purple);">Admin Tools</h2>
           <div class="row">
             <button id="syncHeToL1Btn" class="btn-amber btn-sm" type="button">Match Backup to Hive-Engine</button>
+            <button id="forceReplaceFromHeBtn" class="btn-red btn-sm" type="button">Replace From Hive-Engine</button>
             <button id="scanQueueBtn" class="btn-sm" type="button">Check Deposits</button>
           </div>
         </div>
@@ -896,13 +898,15 @@
         ledgerMeta: null,
         snapshots: [],
         payoutRows: [],
-        busy: false
+        busy: false,
+        skipNextL1ResyncAt: 0
       };
 
       const $ = (id) => document.getElementById(id);
       const num = (v) => (Number.isFinite(parseFloat(v)) ? parseFloat(v) : 0);
       const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
       const normalizeAccount = (acc) => String(acc || "").trim().toLowerCase().replace(/^@/, "");
+      const normalizeTx = (tx) => String(tx || "").trim().toLowerCase();
       const floorP = (v, p) => Math.floor((num(v) + 1e-12) * Math.pow(10, p)) / Math.pow(10, p);
       const codeFromMemo = (m) => (String(m || "").match(ORDER_CODE_RE)?.[1] || "").toLowerCase();
 
@@ -923,10 +927,10 @@
       function replayLedgerEvents(events) {
         const balances = new Map();
         const pendingUnstakes = [];
-        const seenEventIds = new Set();
-        const seenOrderCodes = new Set();
-        const seenTxIds = new Set();
-        const skippedEvents = [];
+        let seenEventIds = new Set();
+        let seenOrderCodes = new Set();
+        let seenTxIds = new Set();
+        let skippedEvents = [];
         let soldUnits = 0;
 
         const getAcc = (acc) => {
@@ -937,10 +941,19 @@
           return balances.get(clean);
         };
 
-        const ordered = [...(events || [])].sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0));
+        const ordered = [...(events || [])].sort((a, b) => {
+          const seqDiff = (Number(a.seq) || 0) - (Number(b.seq) || 0);
+          if (seqDiff !== 0) return seqDiff;
+          const tA = Date.parse(a.timestamp || 0) || 0;
+          const tB = Date.parse(b.timestamp || 0) || 0;
+          if (tA !== tB) return tA - tB;
+          return String(a.id || "").localeCompare(String(b.id || ""));
+        });
 
         for (const ev of ordered) {
-          if (!ev || !ev.id || seenEventIds.has(ev.id)) continue;
+          if (!ev || !ev.id) continue;
+          const isAnchor = ev.type === "genesis" || ev.type === "checkpoint";
+          if (!isAnchor && seenEventIds.has(ev.id)) continue;
           seenEventIds.add(ev.id);
 
           const qty = toUnits(ev.quantity);
@@ -950,9 +963,11 @@
             case "checkpoint": {
               balances.clear();
               pendingUnstakes.length = 0;
-              seenOrderCodes.clear();
-              seenTxIds.clear();
-              skippedEvents.length = 0;
+              seenEventIds = new Set([ev.id]);
+              seenOrderCodes = new Set();
+              seenTxIds = new Set();
+              skippedEvents = [];
+              soldUnits = 0;
               for (const row of ev.balances || []) {
                 const acc = normalizeAccount(row.account);
                 if (!acc) continue;
@@ -964,7 +979,7 @@
               if (Array.isArray(ev.pending_unstakes)) {
                 for (const u of ev.pending_unstakes) {
                   pendingUnstakes.push({
-                    txID: String(u.txID || u.tx_id || ""),
+                    txID: normalizeTx(u.txID || u.tx_id || ""),
                     account: normalizeAccount(u.account),
                     quantity: num(u.quantity),
                     qtyUnits: Math.max(0, toUnits(u.quantity)),
@@ -980,7 +995,7 @@
             }
             case "sale": {
               const code = String(ev.order_code || "").trim().toLowerCase();
-              const tx = String(ev.tx_id || "").trim().toLowerCase();
+              const tx = normalizeTx(ev.tx_id);
               if ((code && seenOrderCodes.has(code)) || (tx && seenTxIds.has(tx))) continue;
               if (code) seenOrderCodes.add(code);
               if (tx) seenTxIds.add(tx);
@@ -1025,7 +1040,7 @@
                 r.staked -= qty;
                 r.pendingUnstake += qty;
                 pendingUnstakes.push({
-                  txID: ev.tx_id || ev.id,
+                  txID: normalizeTx(ev.tx_id || ev.id),
                   account: r.account,
                   quantity: fromUnits(qty),
                   qtyUnits: qty,
@@ -1039,7 +1054,8 @@
             }
             case "cancel_unstake": {
               const targetAcc = normalizeAccount(ev.account);
-              const idx = pendingUnstakes.findIndex(u => u.txID === ev.tx_id && u.account === targetAcc);
+              const targetTx = normalizeTx(ev.tx_id);
+              const idx = pendingUnstakes.findIndex(u => normalizeTx(u.txID) === targetTx && u.account === targetAcc);
               if (idx !== -1) {
                 const entry = pendingUnstakes[idx];
                 const r = getAcc(entry.account);
@@ -1053,7 +1069,8 @@
               break;
             }
             case "reconcile_unstake": {
-              const idx = pendingUnstakes.findIndex(u => u.txID === ev.tx_id);
+              const targetTx = normalizeTx(ev.tx_id);
+              const idx = pendingUnstakes.findIndex(u => normalizeTx(u.txID) === targetTx);
               if (idx !== -1) {
                 const entry = pendingUnstakes[idx];
                 const r = getAcc(entry.account);
@@ -1213,7 +1230,16 @@
             return false;
           }
           toast("Saved to Hive backup.");
-          setTimeout(() => syncLedgerFromLayer1({ silent: true, fullHistory: eventData.type === "checkpoint" }), 3500);
+          if (opts.deferResyncMs) {
+            state.skipNextL1ResyncAt = Date.now() + opts.deferResyncMs;
+            setTimeout(() => {
+              if (Date.now() >= state.skipNextL1ResyncAt) {
+                syncLedgerFromLayer1({ silent: true, fullHistory: true });
+              }
+            }, opts.deferResyncMs);
+          } else {
+            setTimeout(() => syncLedgerFromLayer1({ silent: true, fullHistory: eventData.type === "checkpoint" }), 3500);
+          }
         }
 
         state.lastEventSeq = nextSeq;
@@ -1224,7 +1250,11 @@
           ...eventData
         };
 
-        state.ledgerEvents.push(ev);
+        if (eventData.type === "checkpoint" && opts.replaceEvents) {
+          state.ledgerEvents = [ev];
+        } else {
+          state.ledgerEvents.push(ev);
+        }
         const replayed = replayLedgerEvents(state.ledgerEvents);
         state.ledger = replayed.balances;
         state.pendingUnstakesLocal = replayed.pending_unstakes;
@@ -1268,7 +1298,7 @@
           if (Array.isArray(parsed.txIds)) {
             parsed.txIds.forEach(id => {
               if (id) {
-                const clean = String(id).toLowerCase();
+                const clean = normalizeTx(id);
                 state.localFulfilledTxIds.add(clean);
                 state.settledTxIds.add(clean);
               }
@@ -1296,7 +1326,7 @@
       }
 
       function markOrderFulfilled(txId, code, isLocalLedger = false) {
-        const cleanTx = String(txId || "").trim().toLowerCase();
+        const cleanTx = normalizeTx(txId);
         const cleanCode = String(code || "").trim().toLowerCase();
         if (cleanTx) {
           state.settledTxIds.add(cleanTx);
@@ -1310,7 +1340,7 @@
       }
 
       function isOrderCompleted(txLower, code, unique) {
-        const cleanTx = String(txLower || "").toLowerCase();
+        const cleanTx = normalizeTx(txLower);
         const cleanCode = String(code || "").toLowerCase();
         if (cleanTx && (state.settledTxIds.has(cleanTx) || state.localFulfilledTxIds.has(cleanTx))) {
           return true;
@@ -1334,7 +1364,7 @@
           .sort((a, b) => a.account.localeCompare(b.account))
           .map(r => `${r.account}:${r.liquid.toFixed(precision)}:${r.staked.toFixed(precision)}:${r.pendingUnstake.toFixed(precision)}`)
           .join("|");
-        const p = (pending || []).map(u => `${u.txID}:${u.account}:${num(u.quantity).toFixed(precision)}`).join(",");
+        const p = (pending || []).map(u => `${normalizeTx(u.txID)}:${u.account}:${num(u.quantity).toFixed(precision)}`).join(",");
         const fTx = [...state.localFulfilledTxIds].sort().join(",");
         const fCd = [...state.localFulfilledCodes].sort().join(",");
         return `${state.lastEventSeq}#${b}#${p}#${fTx}#${fCd}`;
@@ -1521,7 +1551,9 @@
         let start = -1;
         let fetched = 0;
         let cursor = 0;
-        if (!ignoreCursor) {
+        if (ignoreCursor) {
+          try { localStorage.removeItem(L1_CURSOR_KEY); } catch (_) {}
+        } else {
           try { cursor = parseInt(localStorage.getItem(L1_CURSOR_KEY) || "0", 10) || 0; } catch (_) {}
         }
 
@@ -1562,7 +1594,7 @@
           const [opType, opData] = entry.op || [];
           if (opType !== "custom_json" || opData?.id !== LEDGER_CUSTOM_JSON_ID) continue;
 
-          const txId = String(entry.trx_id || "").toLowerCase();
+          const txId = normalizeTx(entry.trx_id);
           if (!txId || seenTx.has(txId)) continue;
 
           const activeSigners = (opData.required_auths || []).map(normalizeAccount);
@@ -1593,7 +1625,7 @@
           events.push({
             seq: Number(payload.seq) || opIndex,
             id: txId,
-            tx_id: payload.hive_tx || payload.tx_id || txId,
+            tx_id: normalizeTx(payload.hive_tx || payload.tx_id || txId),
             type: payload.op,
             timestamp: entry.timestamp,
             from: normalizeAccount(payload.from || treasury),
@@ -1611,11 +1643,13 @@
       }
 
       async function syncLedgerFromLayer1(opts = {}) {
+        if (Date.now() < state.skipNextL1ResyncAt) return false;
         const silent = Boolean(opts.silent);
+        const fullHistory = Boolean(opts.fullHistory);
         if (!silent) $("ledgerSourceLabel").textContent = "Syncing Hive backup...";
         try {
           const treasury = normalizeAccount(state.config.treasury || TOKEN_ISSUER);
-          const hist = await fetchPagedHistory(treasury, 2000, Boolean(opts.fullHistory));
+          const hist = await fetchPagedHistory(treasury, 2000, fullHistory);
           const l1Events = parseL1LedgerEvents(hist, treasury);
           if (!l1Events.length) {
             if (!silent) toast("No backup updates found yet.", true);
@@ -1623,7 +1657,7 @@
           }
 
           const hasAnchor = l1Events.some(e => e.type === "genesis" || e.type === "checkpoint");
-          const baseEvents = (!hasAnchor && state.ledgerEvents.length)
+          const baseEvents = (!hasAnchor && !fullHistory && state.ledgerEvents.length)
             ? state.ledgerEvents.filter(e => e.type === "genesis" || e.type === "checkpoint")
             : [];
 
@@ -1636,7 +1670,13 @@
             "Hive Backup",
             { authority: "l1", force: true }
           );
-          if (!silent) toast(`Synced ${l1Events.length} backup update(s).`);
+          if (!silent) {
+            if (state.skippedEvents.length) {
+              toast(`Synced ${l1Events.length} event(s), but ${state.skippedEvents.length} were skipped (see warning).`, true);
+            } else {
+              toast(`Synced ${l1Events.length} backup update(s).`);
+            }
+          }
           return true;
         } catch (e) {
           if (!silent) {
@@ -1647,33 +1687,53 @@
         }
       }
 
+      async function fetchHiveEngineSnapshot() {
+        let offset = 0;
+        const allBalances = [];
+        while (true) {
+          const batch = await heCall("find", {
+            contract: "tokens", table: "balances", query: { symbol: TOKEN_SYMBOL }, limit: 1000, offset
+          });
+          if (!Array.isArray(batch) || !batch.length) break;
+          allBalances.push(...batch);
+          if (batch.length < 1000) break;
+          offset += 1000;
+        }
+        const pending = await heCall("find", {
+          contract: "tokens", table: "pendingUnstakes", query: { symbol: TOKEN_SYMBOL }, limit: 1000
+        });
+
+        const heRows = allBalances.map(b => ({
+          account: normalizeAccount(b.account),
+          liquid: num(b.balance),
+          staked: num(b.stake),
+          pendingUnstake: num(b.pendingUnstake)
+        }));
+
+        const localUnstakeByTx = new Map(
+          (state.pendingUnstakesLocal || []).map(u => [normalizeTx(u.txID), u])
+        );
+        const pendingFormatted = (Array.isArray(pending) ? pending : []).map(u => {
+          const tx = normalizeTx(u.txID);
+          const prev = localUnstakeByTx.get(tx);
+          return {
+            txID: tx,
+            account: normalizeAccount(u.account),
+            quantity: num(u.quantityLeft ?? u.quantity),
+            unlocks_at: u.unlocks_at || prev?.unlocks_at
+          };
+        });
+
+        return { heRows, pendingFormatted };
+      }
+
       async function syncHeToL1Checkpoint() {
         if (L1_ONLY) return toast("L1-only mode is enabled.", true);
         if (!CO_ADMINS.includes(normalizeAccount(state.user))) {
           return toast("Admin sign-in (@bulliontools or @nectarbytes) required.", true);
         }
         try {
-          let offset = 0;
-          const allBalances = [];
-          while (true) {
-            const batch = await heCall("find", {
-              contract: "tokens", table: "balances", query: { symbol: TOKEN_SYMBOL }, limit: 1000, offset
-            });
-            if (!Array.isArray(batch) || !batch.length) break;
-            allBalances.push(...batch);
-            if (batch.length < 1000) break;
-            offset += 1000;
-          }
-          const pending = await heCall("find", {
-            contract: "tokens", table: "pendingUnstakes", query: { symbol: TOKEN_SYMBOL }, limit: 1000
-          });
-
-          const heRows = allBalances.map(b => ({
-            account: normalizeAccount(b.account),
-            liquid: num(b.balance),
-            staked: num(b.stake),
-            pendingUnstake: num(b.pendingUnstake)
-          }));
+          const { heRows, pendingFormatted } = await fetchHiveEngineSnapshot();
 
           const p = state.precision;
           const diffs = [];
@@ -1701,12 +1761,6 @@
             driftBox.innerHTML = `<strong style="color:var(--amber);">Found ${diffs.length} Difference(s):</strong><br/><code>${esc(diffs.slice(0, 6).join(" • "))}</code>`;
           }
 
-          const pendingFormatted = (Array.isArray(pending) ? pending : []).map(u => ({
-            txID: String(u.txID || ""),
-            account: normalizeAccount(u.account),
-            quantity: num(u.quantityLeft ?? u.quantity)
-          }));
-
           const ok = await appendLedgerEvent({
             type: "checkpoint",
             balances: heRows,
@@ -1716,7 +1770,8 @@
             signer: state.user,
             auth: "Active",
             forceBroadcastL1: state.mode !== "json",
-            localOnly: state.mode === "json"
+            localOnly: state.mode === "json",
+            deferResyncMs: 12000
           });
 
           if (ok) {
@@ -1726,6 +1781,49 @@
           }
         } catch (e) {
           toast(`Sync failed: ${e.message}`, true);
+        }
+      }
+
+      async function forceReplaceFromHiveEngine() {
+        if (L1_ONLY) return toast("L1-only mode is enabled.", true);
+        if (!CO_ADMINS.includes(normalizeAccount(state.user))) {
+          return toast("Admin sign-in (@bulliontools or @nectarbytes) required.", true);
+        }
+        try {
+          const { heRows, pendingFormatted } = await fetchHiveEngineSnapshot();
+          let blockNum = "—";
+          try {
+            const props = await hiveCall("condenser_api.get_dynamic_global_properties", []);
+            if (props?.head_block_number) blockNum = props.head_block_number;
+          } catch (_) {}
+
+          state.localFulfilledTxIds.clear();
+          state.localFulfilledCodes.clear();
+          persistFulfilledOrders();
+          try { localStorage.removeItem(L1_CURSOR_KEY); } catch (_) {}
+
+          const ok = await appendLedgerEvent({
+            type: "checkpoint",
+            balances: heRows,
+            pending_unstakes: pendingFormatted,
+            sold_in_tranche: state.soldInTranche
+          }, "Hard Replace From Hive-Engine", {
+            signer: state.user,
+            auth: "Active",
+            forceBroadcastL1: state.mode !== "json",
+            localOnly: state.mode === "json",
+            replaceEvents: true,
+            deferResyncMs: 15000
+          });
+
+          if (ok) {
+            state.ledgerMeta.hive_head_block = blockNum;
+            $("heDriftBox").style.display = "block";
+            $("heDriftBox").innerHTML = `<strong style="color:var(--green);">Replaced From Hive-Engine</strong> — stale in-house replay events cleared at block <code>${esc(blockNum)}</code>.`;
+            toast("Replaced in-house ledger with clean Hive-Engine snapshot.");
+          }
+        } catch (e) {
+          toast(`Replace failed: ${e.message}`, true);
         }
       }
 
@@ -1745,7 +1843,7 @@
                 const c = codeFromMemo(memo);
                 if (c) codes.add(c);
                 const parts = memo.split(":");
-                const refTx = String(parts[3] || "").trim().toLowerCase();
+                const refTx = normalizeTx(parts[3]);
                 if (refTx) settled.add(refTx);
                 const txM = memo.match(/([a-f0-9]{40})/i);
                 if (txM) settled.add(txM[1].toLowerCase());
@@ -1812,7 +1910,7 @@
           return toast("Admin sign-in (@bulliontools or @nectarbytes) required.", true);
         }
         const readyList = (state.pendingUnstakesLocal || []).filter(u => {
-          if (targetTxID && u.txID !== targetTxID) return false;
+          if (targetTxID && normalizeTx(u.txID) !== normalizeTx(targetTxID)) return false;
           return formatRemaining(u.unlocks_at).ready;
         });
         if (!readyList.length) return toast("No finished unstakes to release.", true);
@@ -1821,7 +1919,7 @@
         for (const entry of readyList) {
           const ok = await appendLedgerEvent({
             type: "reconcile_unstake",
-            tx_id: entry.txID,
+            tx_id: normalizeTx(entry.txID),
             account: entry.account,
             quantity: num(entry.quantity)
           }, `Release ${entry.txID}`, { signer: state.user, auth: "Active" });
@@ -2139,7 +2237,7 @@
 
         if (Array.isArray(data?.fulfilled_tx_ids)) {
           data.fulfilled_tx_ids.forEach(id => {
-            const c = String(id || "").toLowerCase();
+            const c = normalizeTx(id);
             if (c) { state.localFulfilledTxIds.add(c); state.settledTxIds.add(c); }
           });
         }
@@ -2350,11 +2448,11 @@
       async function executeCancelUnstake(txID) {
         const user = state.user || normalizeAccount($("accountInput").value);
         if (!user) return toast("Enter or sign in with a username first.", true);
-        const cleanTx = String(txID || "").trim();
+        const cleanTx = normalizeTx(txID);
         if (!cleanTx) return toast("Enter or pick an unstake receipt to cancel.", true);
 
         if (state.mode === "json" || state.mode === "l1" || L1_ONLY) {
-          const exists = state.pendingUnstakesLocal.find(u => u.txID === cleanTx && u.account === user);
+          const exists = state.pendingUnstakesLocal.find(u => normalizeTx(u.txID) === cleanTx && u.account === user);
           if (!exists) return toast("Unstake receipt not found.", true);
           const ok = await appendLedgerEvent({
             type: "cancel_unstake",
@@ -2418,7 +2516,7 @@
             const memo = String(opData.memo || "");
             if (memo.toUpperCase().startsWith("ELIXIR:BUY")) {
               const code = codeFromMemo(memo);
-              if (code && !firstByCode.has(code)) firstByCode.set(code, String(entry.trx_id || "").toLowerCase());
+              if (code && !firstByCode.has(code)) firstByCode.set(code, normalizeTx(entry.trx_id));
             }
           }
         }
@@ -2429,7 +2527,7 @@
           if (opType !== "transfer" || normalizeAccount(opData?.to) !== treasury || !String(opData?.amount || "").endsWith(" HIVE")) continue;
           const memo = String(opData.memo || "").trim();
           if (memo.toUpperCase().startsWith("ELIXIR:PAID:")) continue;
-          const txLower = String(entry.trx_id || "").toLowerCase();
+          const txLower = normalizeTx(entry.trx_id);
           const code = codeFromMemo(memo);
           const unique = Boolean(code && firstByCode.get(code) === txLower);
           const settled = isOrderCompleted(txLower, code, unique);
@@ -2538,6 +2636,7 @@
       $("openOnlyChk").addEventListener("change", renderQueue);
       $("refreshBtn").addEventListener("click", syncDeskData);
       $("syncHeToL1Btn").addEventListener("click", syncHeToL1Checkpoint);
+      $("forceReplaceFromHeBtn").addEventListener("click", forceReplaceFromHiveEngine);
       $("scanQueueBtn").addEventListener("click", () => scanQueue().catch(e => toast(e.message, true)));
       $("loadLedgerLiveBtn").addEventListener("click", () => loadLedgerLive({ silent: false, preserveEvents: false }));
       $("syncL1Btn").addEventListener("click", () => syncLedgerFromLayer1({ silent: false, fullHistory: true }));
@@ -2638,7 +2737,6 @@
         const qty = num($("buyQty").value);
         if (qty <= 0) return toast("Enter how much ELIXIR to buy.", true);
 
-        // Offline JSON mode: local-only simulation
         if (state.mode === "json") {
           const treasury = state.config.treasury || TOKEN_ISSUER;
           const fromRow = getRow(treasury);
@@ -2662,7 +2760,6 @@
           return;
         }
 
-        // Live and L1 modes: send HIVE on L1; admin fulfills from queue
         if (state.busy) return;
         if (!window.hive_keychain) return toast("Hive Keychain is not installed or unlocked.", true);
         await syncDeskData();
@@ -2822,7 +2919,6 @@
         const sendQty = num(qty);
         const qtyStr = floorP(sendQty, state.precision).toFixed(state.precision);
 
-        // Offline JSON mode: local ledger only
         if (state.mode === "json") {
           const fromRow = getRow(treasury);
           if (sendQty > fromRow.liquid + 1e-9) {
@@ -2834,7 +2930,7 @@
             to: buyer,
             quantity: floorP(sendQty, state.precision),
             order_code: code,
-            tx_id: tx
+            tx_id: normalizeTx(tx)
           }, `Fulfill ${code} for @${buyer}`, { localOnly: true });
           if (ok) {
             markOrderFulfilled(tx, code, true);
@@ -2843,7 +2939,6 @@
           return;
         }
 
-        // L1-only mode: record sale directly on Hive L1 backup
         if (L1_ONLY || state.mode === "l1") {
           const ok = await appendLedgerEvent({
             type: "sale",
@@ -2851,11 +2946,12 @@
             to: buyer,
             quantity: floorP(sendQty, state.precision),
             order_code: code,
-            tx_id: tx
+            tx_id: normalizeTx(tx)
           }, `Fulfill ${code} for @${buyer}`, {
             signer: state.user,
             auth: "Active",
-            forceBroadcastL1: true
+            forceBroadcastL1: true,
+            deferResyncMs: 12000
           });
           if (ok) {
             markOrderFulfilled(tx, code, true);
@@ -2865,7 +2961,6 @@
           return;
         }
 
-        // Dual Live mode: send ELIXIR on Hive-Engine AND update parallel ledger atomically using treasury as `from`
         ensureGenesisEvent();
         const nextSeq = state.lastEventSeq + 1;
         const ledgerPayload = {
@@ -2877,13 +2972,13 @@
           to: buyer,
           quantity: qtyStr,
           order_code: code,
-          hive_tx: tx,
-          tx_id: tx
+          hive_tx: normalizeTx(tx),
+          tx_id: normalizeTx(tx)
         };
 
         const res = await broadcastSaleAndLedger(
           state.user,
-          { buyer, qtyStr, code, tx },
+          { buyer, qtyStr, code, tx: normalizeTx(tx) },
           ledgerPayload
         );
         if (!res.ok) return toast(res.error, true);
@@ -2894,7 +2989,7 @@
           to: buyer,
           quantity: floorP(sendQty, state.precision),
           order_code: code,
-          tx_id: tx
+          tx_id: normalizeTx(tx)
         }, `Fulfill ${code} for @${buyer}`, { localOnly: true });
 
         markOrderFulfilled(tx, code, true);
