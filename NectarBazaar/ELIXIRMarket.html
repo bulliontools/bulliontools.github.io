@@ -1085,6 +1085,44 @@
         });
       }
 
+      async function broadcastSaleAndLedger(signer, { buyer, qtyStr, code, tx }, ledgerPayload) {
+        if (!window.hive_keychain) {
+          return { ok: false, error: "Hive Keychain is not installed or unlocked." };
+        }
+        const hePayload = {
+          contractName: "tokens",
+          contractAction: "transfer",
+          contractPayload: {
+            to: buyer,
+            symbol: TOKEN_SYMBOL,
+            quantity: qtyStr,
+            memo: `ELIXIR:FILLED:${code}:${tx}`
+          }
+        };
+        const operations = [
+          ["custom_json", {
+            required_auths: [signer],
+            required_posting_auths: [],
+            id: "ssc-mainnet-hive",
+            json: JSON.stringify(hePayload)
+          }],
+          ["custom_json", {
+            required_auths: [signer],
+            required_posting_auths: [],
+            id: LEDGER_CUSTOM_JSON_ID,
+            json: JSON.stringify(ledgerPayload)
+          }]
+        ];
+        return new Promise((resolve) => {
+          state.busy = true;
+          window.hive_keychain.requestBroadcast(signer, operations, "Active", (res) => {
+            state.busy = false;
+            if (!res?.success) return resolve({ ok: false, error: res?.message || "Action cancelled." });
+            resolve({ ok: true, txId: res?.result?.id || "" });
+          });
+        });
+      }
+
       async function appendLedgerEvent(eventData, reason, opts = {}) {
         if (!state.ledger.length && !state.ledgerEvents.length && eventData.type !== "checkpoint") {
           toast("Please load balances or a backup file first.", true);
@@ -2681,10 +2719,16 @@
         const { buyer, qty, tx, code } = btn.dataset;
         if (!code) return;
 
-        if (state.mode === "json" || state.mode === "l1") {
-          if (!CO_ADMINS.includes(normalizeAccount(state.user))) return toast("Admin sign-in required.", true);
-          const treasury = state.config.treasury || TOKEN_ISSUER;
-          const sendQty = num(qty);
+        if (!CO_ADMINS.includes(normalizeAccount(state.user))) {
+          return toast("Admin sign-in required.", true);
+        }
+
+        const treasury = state.config.treasury || TOKEN_ISSUER;
+        const sendQty = num(qty);
+        const qtyStr = floorP(sendQty, state.precision).toFixed(state.precision);
+
+        // Offline JSON mode: local ledger only (no internet / no Keychain)
+        if (state.mode === "json") {
           const fromRow = getRow(treasury);
           if (sendQty > fromRow.liquid + 1e-9) {
             return toast(`Not enough available ELIXIR in @${treasury}.`, true);
@@ -2696,25 +2740,50 @@
             quantity: floorP(sendQty, state.precision),
             order_code: code,
             tx_id: tx
-          }, `Fulfill ${code} for @${buyer}`, { signer: state.user, auth: "Active", localOnly: state.mode === "json" });
+          }, `Fulfill ${code} for @${buyer}`, { localOnly: true });
           if (ok) {
             markOrderFulfilled(tx, code, true);
-            toast(`Marked order ${code} as sent for @${buyer}.`);
+            toast(`Marked order ${code} as sent locally for @${buyer}.`);
           }
           return;
         }
 
-        if (!window.hive_keychain || !CO_ADMINS.includes(state.user)) return toast("Admin sign-in required.", true);
-        state.busy = true;
-        const payload = { contractName: "tokens", contractAction: "transfer", contractPayload: { to: buyer, symbol: TOKEN_SYMBOL, quantity: qty, memo: `ELIXIR:FILLED:${code}:${tx}` } };
-        window.hive_keychain.requestCustomJson(state.user, "ssc-mainnet-hive", "Active", JSON.stringify(payload), `Send ${qty} ELIXIR`, (res) => {
-          state.busy = false;
-          if (!res?.success) return toast(res?.message || "Cancelled.", true);
-          markOrderFulfilled(tx, code, false);
-          renderQueue();
-          toast(`Sent ${qty} ELIXIR to @${buyer}.`);
-          setTimeout(() => { syncDeskData(); scanQueue().catch(() => {}); }, 4000);
-        });
+        // Live & L1 modes: send ELIXIR on Hive-Engine AND update parallel ledger atomically
+        ensureGenesisEvent();
+        const nextSeq = state.lastEventSeq + 1;
+        const ledgerPayload = {
+          v: 1,
+          app: TOKEN_SYMBOL,
+          op: "sale",
+          seq: nextSeq,
+          from: state.user,
+          to: buyer,
+          quantity: qtyStr,
+          order_code: code,
+          hive_tx: tx,
+          tx_id: tx
+        };
+
+        const res = await broadcastSaleAndLedger(
+          state.user,
+          { buyer, qtyStr, code, tx },
+          ledgerPayload
+        );
+        if (!res.ok) return toast(res.error, true);
+
+        await appendLedgerEvent({
+          type: "sale",
+          from: state.user,
+          to: buyer,
+          quantity: floorP(sendQty, state.precision),
+          order_code: code,
+          tx_id: tx
+        }, `Fulfill ${code} for @${buyer}`, { localOnly: true });
+
+        markOrderFulfilled(tx, code, true);
+        renderQueue();
+        toast(`Sent ${qtyStr} ELIXIR to @${buyer} and updated parallel ledger.`);
+        setTimeout(() => { syncDeskData(); scanQueue().catch(() => {}); }, 4000);
       });
 
       $("reconcileAllBtn").addEventListener("click", () => reconcileUnstakes(null));
