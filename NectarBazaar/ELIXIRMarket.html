@@ -918,7 +918,7 @@
         fulfilledCodes: new Set(),
         localFulfilledTxIds: new Set(),
         localFulfilledCodes: new Set(),
-        pendingLedgerFills: new Map(), // key: txLower -> { buyer, qtyStr, code, tx, heTxId, treasury }
+        pendingLedgerFills: new Map(),
         appliedRequestIds: new Set(),
         pendingRequests: [],
         queueRows: [],
@@ -1184,39 +1184,46 @@
         }
       }
 
-      async function broadcastCustomJson(signer, customId, payload, title, auth = "Active") {
-        if (!window.hive_keychain) {
-          return { ok: false, error: "Hive Keychain is not installed or unlocked." };
-        }
+      function kcCustomJson(signer, id, auth, jsonObj, displayMsg) {
         return new Promise((resolve) => {
+          if (!window.hive_keychain) {
+            return resolve({ ok: false, error: "Hive Keychain is not installed or unlocked." });
+          }
+          const jsonStr = typeof jsonObj === "string" ? jsonObj : JSON.stringify(jsonObj);
           state.busy = true;
-          const done = (res) => {
+          let settled = false;
+          const finish = (res) => {
+            if (settled) return;
+            settled = true;
             state.busy = false;
             if (!res || res.success === false) {
-              return resolve({ ok: false, error: res?.message || res?.error || "Action cancelled." });
+              return resolve({
+                ok: false,
+                error: res?.message || res?.error || "Action cancelled."
+              });
             }
             resolve({ ok: true, txId: res?.result?.id || res?.id || "" });
           };
           try {
             window.hive_keychain.requestCustomJson(
               signer,
-              customId,
+              id,
               auth,
-              JSON.stringify(payload),
-              title,
-              done
+              jsonStr,
+              displayMsg,
+              finish
             );
           } catch (err) {
-            state.busy = false;
-            resolve({ ok: false, error: err?.message || String(err) });
+            finish({ success: false, message: err?.message || String(err) });
           }
         });
       }
 
+      async function broadcastCustomJson(signer, customId, payload, title, auth = "Active") {
+        return kcCustomJson(signer, customId, auth, payload, title);
+      }
+
       async function sendHiveEngineToken(signer, { buyer, qtyStr, code, tx }) {
-        if (!window.hive_keychain) {
-          return { ok: false, error: "Hive Keychain is not installed or unlocked." };
-        }
         const hePayload = {
           contractName: "tokens",
           contractAction: "transfer",
@@ -1227,29 +1234,13 @@
             memo: `ELIXIR:FILLED:${code}:${tx}`
           }
         };
-        return new Promise((resolve) => {
-          state.busy = true;
-          const done = (res) => {
-            state.busy = false;
-            if (!res || res.success === false) {
-              return resolve({ ok: false, error: res?.message || res?.error || "Hive-Engine transfer cancelled." });
-            }
-            resolve({ ok: true, txId: res?.result?.id || res?.id || "" });
-          };
-          try {
-            window.hive_keychain.requestCustomJson(
-              signer,
-              "ssc-mainnet-hive",
-              "Active",
-              JSON.stringify(hePayload),
-              `Fulfill ${code}: Send ${qtyStr} ${TOKEN_SYMBOL} to @${buyer}`,
-              done
-            );
-          } catch (err) {
-            state.busy = false;
-            resolve({ ok: false, error: err?.message || String(err) });
-          }
-        });
+        return kcCustomJson(
+          signer,
+          "ssc-mainnet-hive",
+          "Active",
+          hePayload,
+          `[1/2] Send ${qtyStr} ${TOKEN_SYMBOL} to @${buyer}`
+        );
       }
 
       async function appendLedgerEvent(eventData, reason, opts = {}) {
@@ -2699,24 +2690,19 @@
 
         if (state.busy) return;
         if (!window.hive_keychain) return toast("Hive Keychain is not installed or unlocked.", true);
-        state.busy = true;
         const payload = { contractName: "tokens", contractAction: "cancelUnstake", contractPayload: { txID: cleanTx } };
-        window.hive_keychain.requestCustomJson(user, "ssc-mainnet-hive", "Active", JSON.stringify(payload), `Cancel Unstake ${TOKEN_SYMBOL}`, (res) => {
-          state.busy = false;
-          if (!res?.success) return toast(res?.message || "Cancelled.", true);
-          toast("Cancel request sent.");
-          $("cancelUnstakeTxInput").value = "";
-          setTimeout(() => { syncDeskData(); loadPendingUnstakes(); }, 4000);
-        });
+        const res = await kcCustomJson(user, "ssc-mainnet-hive", "Active", payload, `Cancel Unstake ${TOKEN_SYMBOL}`);
+        if (!res.ok) return toast(res.error || "Cancelled.", true);
+        toast("Cancel request sent.");
+        $("cancelUnstakeTxInput").value = "";
+        setTimeout(() => { syncDeskData(); loadPendingUnstakes(); }, 4000);
       }
 
       function buildQueueActionHtml(row) {
-        if (row.settled && !state.pendingLedgerFills.has(row.txLower)) {
-          return '<span class="badge-settled">Sent</span>';
-        }
         if (state.pendingLedgerFills.has(row.txLower)) {
           return `<button class="btn-amber btn-sm" type="button" data-log-ledger="${esc(row.txLower)}">Log Ledger (2/2)</button>`;
         }
+        if (row.settled) return '<span class="badge-settled">Sent</span>';
         if (row.code && !row.unique) return '<span class="badge-warn">Duplicate</span>';
         if (row.unique) {
           return `<button class="btn-green btn-sm" type="button" data-buyer="${esc(row.user)}" data-qty="${esc(row.qty)}" data-tx="${esc(row.txLower)}" data-code="${esc(row.code)}">Send ${esc(row.qty)} ELIXIR</button>`;
@@ -3050,16 +3036,12 @@
         }
 
         if (state.busy) return;
-        if (!window.hive_keychain) return toast("Hive Keychain is not installed or unlocked.", true);
         const qtyStr = floorP(qty, state.precision).toFixed(state.precision);
-        state.busy = true;
         const payload = { contractName: "tokens", contractAction: "stake", contractPayload: { to: user, symbol: TOKEN_SYMBOL, quantity: qtyStr } };
-        window.hive_keychain.requestCustomJson(user, "ssc-mainnet-hive", "Active", JSON.stringify(payload), `Stake ${qtyStr} ${TOKEN_SYMBOL}`, (res) => {
-          state.busy = false;
-          if (!res?.success) return toast(res?.message || "Cancelled.", true);
-          toast(`Staked ${qtyStr} ${TOKEN_SYMBOL}.`);
-          setTimeout(syncDeskData, 4000);
-        });
+        const res = await kcCustomJson(user, "ssc-mainnet-hive", "Active", payload, `Stake ${qtyStr} ${TOKEN_SYMBOL}`);
+        if (!res.ok) return toast(res.error || "Cancelled.", true);
+        toast(`Staked ${qtyStr} ${TOKEN_SYMBOL}.`);
+        setTimeout(syncDeskData, 4000);
       });
 
       $("unstakeBtn").addEventListener("click", async () => {
@@ -3092,16 +3074,12 @@
         }
 
         if (state.busy) return;
-        if (!window.hive_keychain) return toast("Hive Keychain is not installed or unlocked.", true);
         const qtyStr = floorP(qty, state.precision).toFixed(state.precision);
-        state.busy = true;
         const payload = { contractName: "tokens", contractAction: "unstake", contractPayload: { symbol: TOKEN_SYMBOL, quantity: qtyStr } };
-        window.hive_keychain.requestCustomJson(user, "ssc-mainnet-hive", "Active", JSON.stringify(payload), `Unstake ${qtyStr} ${TOKEN_SYMBOL}`, (res) => {
-          state.busy = false;
-          if (!res?.success) return toast(res?.message || "Cancelled.", true);
-          toast(`Started 7-day unstake for ${qtyStr} ${TOKEN_SYMBOL}.`);
-          setTimeout(syncDeskData, 4000);
-        });
+        const res = await kcCustomJson(user, "ssc-mainnet-hive", "Active", payload, `Unstake ${qtyStr} ${TOKEN_SYMBOL}`);
+        if (!res.ok) return toast(res.error || "Cancelled.", true);
+        toast(`Started 7-day unstake for ${qtyStr} ${TOKEN_SYMBOL}.`);
+        setTimeout(syncDeskData, 4000);
       });
 
       $("adjTransferBtn").addEventListener("click", async () => {
@@ -3141,27 +3119,16 @@
         if (!window.hive_keychain || !CO_ADMINS.includes(normalizeAccount(state.user))) return toast("Admin sign-in required.", true);
         const customId = (state.mode === "l1" || L1_ONLY) ? LEDGER_CUSTOM_JSON_ID : MARKET_CUSTOM_JSON_ID;
         const body = (state.mode === "l1" || L1_ONLY) ? { v: 1, app: TOKEN_SYMBOL, ...payload } : payload;
-        if (customId === MARKET_CUSTOM_JSON_ID) {
-          state.busy = true;
-          window.hive_keychain.requestCustomJson(state.user, MARKET_CUSTOM_JSON_ID, "Active", JSON.stringify(payload), "Update ELIXIR Sale Settings", (r) => {
-            state.busy = false;
-            if (!r?.success) return toast(r?.message || "Cancelled.", true);
-            state.config = payload;
-            saveLocalConfig();
-            renderDesk();
-            toast("Sale settings updated.");
-          });
-          return;
-        }
-        const res = await broadcastCustomJson(state.user, customId, body, "Update ELIXIR Sale Settings", "Active");
-        if (!res.ok) return toast(res.error, true);
+        const res = await kcCustomJson(state.user, customId, "Active", body, "Update ELIXIR Sale Settings");
+        if (!res.ok) return toast(res.error || "Cancelled.", true);
         state.config = payload;
         saveLocalConfig();
         renderDesk();
-        toast("Sale settings published to Hive backup.");
+        toast(customId === LEDGER_CUSTOM_JSON_ID ? "Sale settings published to Hive backup." : "Sale settings updated.");
       });
 
       $("queueBody").addEventListener("click", async (e) => {
+        // STEP 2: Log In-House Ledger on Hive L1
         const logBtn = e.target.closest("button[data-log-ledger]");
         if (logBtn) {
           if (state.busy) return;
@@ -3192,7 +3159,7 @@
             state.user,
             LEDGER_CUSTOM_JSON_ID,
             ledgerPayload,
-            `Update In-House Ledger: ${pending.code}`,
+            `[2/2] Update In-House Ledger: ${pending.code}`,
             "Active"
           );
           if (!ledgerRes.ok) {
@@ -3210,12 +3177,14 @@
             tx_id: pending.tx,
             he_tx_id: pending.heTxId || ""
           }, `Fulfill ${pending.code} for @${pending.buyer}`, { localOnly: true });
+
           markOrderFulfilled(pending.tx, pending.code, true);
           renderQueue();
-          toast(`In-house ledger updated for ${pending.code}.`);
+          toast(`Done! In-house ledger updated for ${pending.code}.`);
           return;
         }
 
+        // STEP 1: Fulfill Sale on Hive-Engine
         const btn = e.target.closest("button[data-buyer]");
         if (!btn || state.busy) return;
         const { buyer, qty, tx, code } = btn.dataset;
@@ -3228,6 +3197,7 @@
         const treasury = normalizeAccount(state.config.treasury || TOKEN_ISSUER);
         const sendQty = num(qty);
         const qtyStr = floorP(sendQty, state.precision).toFixed(state.precision);
+        const cleanTx = normalizeTx(tx);
 
         if (state.mode === "json") {
           const fromRow = getRow(treasury);
@@ -3240,7 +3210,7 @@
             to: buyer,
             quantity: floorP(sendQty, state.precision),
             order_code: code,
-            tx_id: normalizeTx(tx)
+            tx_id: cleanTx
           }, `Fulfill ${code} for @${buyer}`, { localOnly: true });
           if (ok) {
             markOrderFulfilled(tx, code, true);
@@ -3249,14 +3219,14 @@
           return;
         }
 
-        if (L1_ONLY || state.mode === "l1") {
+        if (L1_ONLY) {
           const ok = await appendLedgerEvent({
             type: "sale",
             from: treasury,
             to: buyer,
             quantity: floorP(sendQty, state.precision),
             order_code: code,
-            tx_id: normalizeTx(tx)
+            tx_id: cleanTx
           }, `Fulfill ${code} for @${buyer}`, {
             signer: state.user,
             auth: "Active",
@@ -3271,8 +3241,6 @@
           return;
         }
 
-        const cleanTx = normalizeTx(tx);
-        // Step 1: Send the token on Hive-Engine with the matching memo code.
         const heRes = await sendHiveEngineToken(state.user, {
           buyer,
           qtyStr,
@@ -3280,10 +3248,9 @@
           tx: cleanTx
         });
         if (!heRes.ok) {
-          return toast(`Hive-Engine send failed: ${heRes.error}`, true);
+          return toast(`Step 1 (Hive-Engine) failed: ${heRes.error}`, true);
         }
 
-        // Queue Step 2 for a fresh user tap so mobile Keychain never drops the second prompt.
         state.pendingLedgerFills.set(cleanTx, {
           buyer,
           qtyStr,
@@ -3295,7 +3262,7 @@
         savePendingLedgerFills();
         markOrderFulfilled(cleanTx, code, false);
         renderQueue();
-        toast(`Sent ${qtyStr} ELIXIR on Hive-Engine. Tap "Log Ledger (2/2)" to open the ledger prompt.`);
+        toast(`Step 1 complete! Now tap "Log Ledger (2/2)" to sign the ledger update.`);
       });
 
       $("reconcileAllBtn").addEventListener("click", () => reconcileUnstakes(null));
