@@ -940,6 +940,7 @@
       const normalizeTx = (tx) => String(tx || "").trim().toLowerCase();
       const floorP = (v, p) => Math.floor((num(v) + 1e-12) * Math.pow(10, p)) / Math.pow(10, p);
       const codeFromMemo = (m) => (String(m || "").match(ORDER_CODE_RE)?.[1] || "").toLowerCase();
+      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
       const getScale = () => Math.pow(10, state.precision);
       const toUnits = (v) => Math.round(num(v) * getScale());
@@ -1206,7 +1207,7 @@
             "ssc-mainnet-hive",
             "Active",
             JSON.stringify(hePayload),
-            `Send ${qtyStr} ${TOKEN_SYMBOL} to @${buyer}`,
+            `Fulfill ${code}: Send ${qtyStr} ${TOKEN_SYMBOL} to @${buyer}`,
             (res) => {
               state.busy = false;
               if (!res?.success) return resolve({ ok: false, error: res?.message || "Hive-Engine transfer cancelled." });
@@ -1635,7 +1636,6 @@
           if (!txId || seenTx.has(txId)) continue;
 
           const activeSigners = (opData.required_auths || []).map(normalizeAccount);
-          // Strict admin-only authority: only bulliontools and nectarbytes can write elixir_ledger_v1.
           const adminSigned = activeSigners.some(a => CO_ADMINS.includes(a));
           if (!adminSigned) continue;
 
@@ -3187,19 +3187,21 @@
 
         ensureGenesisEvent();
         const nextSeq = state.lastEventSeq + 1;
+        const cleanTx = normalizeTx(tx);
 
-        // Step 1: Send the actual token on Hive-Engine ONLY.
+        // Prompt 1: Fulfill the sale on Hive-Engine with the matching memo code.
         const heRes = await sendHiveEngineToken(state.user, {
           buyer,
           qtyStr,
           code,
-          tx: normalizeTx(tx)
+          tx: cleanTx
         });
         if (!heRes.ok) return toast(`Hive-Engine send failed: ${heRes.error}`, true);
 
-        toast(`Hive-Engine transfer broadcast (${heRes.txId || "ok"}). Now recording backup ledger...`);
+        toast(`Hive-Engine transfer sent (${heRes.txId || "ok"}). Opening ledger prompt...`);
+        await sleep(800);
 
-        // Step 2: Separate in-house ledger command (only after Step 1 succeeds).
+        // Prompt 2: Separate in-house ledger update on L1.
         const ledgerPayload = {
           v: 1,
           app: TOKEN_SYMBOL,
@@ -3209,15 +3211,15 @@
           to: buyer,
           quantity: qtyStr,
           order_code: code,
-          hive_tx: normalizeTx(tx),
-          tx_id: normalizeTx(tx),
+          hive_tx: cleanTx,
+          tx_id: cleanTx,
           he_tx_id: normalizeTx(heRes.txId)
         };
 
         const ledgerRes = await sendLedgerBackupEvent(
           state.user,
           ledgerPayload,
-          `Record ${code} in ELIXIR Ledger`
+          `Update In-House Ledger: ${code}`
         );
         if (!ledgerRes.ok) {
           toast(`Tokens were sent on Hive-Engine, but ledger backup failed: ${ledgerRes.error}`, true);
@@ -3230,12 +3232,12 @@
           to: buyer,
           quantity: floorP(sendQty, state.precision),
           order_code: code,
-          tx_id: normalizeTx(tx)
+          tx_id: cleanTx
         }, `Fulfill ${code} for @${buyer}`, { localOnly: true });
 
         markOrderFulfilled(tx, code, true);
         renderQueue();
-        toast(`Sent ${qtyStr} ELIXIR on Hive-Engine and recorded ledger backup for @${buyer}.`);
+        toast(`Sent ${qtyStr} ELIXIR on Hive-Engine and updated in-house ledger for @${buyer}.`);
         setTimeout(() => { syncDeskData(); scanQueue().catch(() => {}); }, 4000);
       });
 
