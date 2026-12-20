@@ -819,7 +819,6 @@
 
   <script>
     (() => {
-      // Set to true if Hive-Engine shuts down permanently to force L1-only mode.
       const L1_ONLY = false;
 
       const TOKEN_SYMBOL = "ELIXIR";
@@ -839,6 +838,7 @@
       const MODE_KEY = "elixir_ledger_mode_v1";
       const LAST_EXPORT_KEY = "elixir_last_exported_snapshot_id_v1";
       const FULFILLED_KEY = "elixir_fulfilled_orders_v1";
+      const PENDING_LEDGER_KEY = "elixir_pending_ledger_fills_v1";
       const L1_CURSOR_KEY = "elixir_l1_cursor_v1";
       const ORDER_CODE_RE = /\b([0-9]{9,13}-[a-z0-9]{4,8})\b/i;
       const WALLET_OP_FILTER_LOW = (1 << 2) | (1 << 18);
@@ -918,6 +918,7 @@
         fulfilledCodes: new Set(),
         localFulfilledTxIds: new Set(),
         localFulfilledCodes: new Set(),
+        pendingLedgerFills: new Map(), // key: txLower -> { buyer, qtyStr, code, tx, heTxId, treasury }
         appliedRequestIds: new Set(),
         pendingRequests: [],
         queueRows: [],
@@ -940,11 +941,29 @@
       const normalizeTx = (tx) => String(tx || "").trim().toLowerCase();
       const floorP = (v, p) => Math.floor((num(v) + 1e-12) * Math.pow(10, p)) / Math.pow(10, p);
       const codeFromMemo = (m) => (String(m || "").match(ORDER_CODE_RE)?.[1] || "").toLowerCase();
-      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
       const getScale = () => Math.pow(10, state.precision);
       const toUnits = (v) => Math.round(num(v) * getScale());
       const fromUnits = (u) => u / getScale();
+
+      function loadPendingLedgerFills() {
+        try {
+          const raw = localStorage.getItem(PENDING_LEDGER_KEY);
+          if (!raw) return;
+          const arr = JSON.parse(raw);
+          if (Array.isArray(arr)) {
+            for (const item of arr) {
+              if (item?.tx) state.pendingLedgerFills.set(normalizeTx(item.tx), item);
+            }
+          }
+        } catch (_) {}
+      }
+
+      function savePendingLedgerFills() {
+        try {
+          localStorage.setItem(PENDING_LEDGER_KEY, JSON.stringify([...state.pendingLedgerFills.values()]));
+        } catch (_) {}
+      }
 
       function updateReplayWarning(skipped) {
         const banner = $("replayWarnBanner");
@@ -1171,18 +1190,26 @@
         }
         return new Promise((resolve) => {
           state.busy = true;
-          window.hive_keychain.requestCustomJson(
-            signer,
-            customId,
-            auth,
-            JSON.stringify(payload),
-            title,
-            (res) => {
-              state.busy = false;
-              if (!res?.success) return resolve({ ok: false, error: res?.message || "Action cancelled." });
-              resolve({ ok: true, txId: res?.result?.id || "" });
+          const done = (res) => {
+            state.busy = false;
+            if (!res || res.success === false) {
+              return resolve({ ok: false, error: res?.message || res?.error || "Action cancelled." });
             }
-          );
+            resolve({ ok: true, txId: res?.result?.id || res?.id || "" });
+          };
+          try {
+            window.hive_keychain.requestCustomJson(
+              signer,
+              customId,
+              auth,
+              JSON.stringify(payload),
+              title,
+              done
+            );
+          } catch (err) {
+            state.busy = false;
+            resolve({ ok: false, error: err?.message || String(err) });
+          }
         });
       }
 
@@ -1202,29 +1229,27 @@
         };
         return new Promise((resolve) => {
           state.busy = true;
-          window.hive_keychain.requestCustomJson(
-            signer,
-            "ssc-mainnet-hive",
-            "Active",
-            JSON.stringify(hePayload),
-            `Fulfill ${code}: Send ${qtyStr} ${TOKEN_SYMBOL} to @${buyer}`,
-            (res) => {
-              state.busy = false;
-              if (!res?.success) return resolve({ ok: false, error: res?.message || "Hive-Engine transfer cancelled." });
-              resolve({ ok: true, txId: res?.result?.id || "" });
+          const done = (res) => {
+            state.busy = false;
+            if (!res || res.success === false) {
+              return resolve({ ok: false, error: res?.message || res?.error || "Hive-Engine transfer cancelled." });
             }
-          );
+            resolve({ ok: true, txId: res?.result?.id || res?.id || "" });
+          };
+          try {
+            window.hive_keychain.requestCustomJson(
+              signer,
+              "ssc-mainnet-hive",
+              "Active",
+              JSON.stringify(hePayload),
+              `Fulfill ${code}: Send ${qtyStr} ${TOKEN_SYMBOL} to @${buyer}`,
+              done
+            );
+          } catch (err) {
+            state.busy = false;
+            resolve({ ok: false, error: err?.message || String(err) });
+          }
         });
-      }
-
-      async function sendLedgerBackupEvent(signer, ledgerPayload, title) {
-        return broadcastCustomJson(
-          signer,
-          LEDGER_CUSTOM_JSON_ID,
-          ledgerPayload,
-          title,
-          "Active"
-        );
       }
 
       async function appendLedgerEvent(eventData, reason, opts = {}) {
@@ -1254,6 +1279,7 @@
             order_code: eventData.order_code,
             hive_tx: eventData.tx_id,
             tx_id: eventData.tx_id,
+            he_tx_id: eventData.he_tx_id,
             request_id: eventData.request_id,
             unlocks_at: eventData.unlocks_at,
             balances: eventData.balances,
@@ -2685,7 +2711,12 @@
       }
 
       function buildQueueActionHtml(row) {
-        if (row.settled) return '<span class="badge-settled">Sent</span>';
+        if (row.settled && !state.pendingLedgerFills.has(row.txLower)) {
+          return '<span class="badge-settled">Sent</span>';
+        }
+        if (state.pendingLedgerFills.has(row.txLower)) {
+          return `<button class="btn-amber btn-sm" type="button" data-log-ledger="${esc(row.txLower)}">Log Ledger (2/2)</button>`;
+        }
         if (row.code && !row.unique) return '<span class="badge-warn">Duplicate</span>';
         if (row.unique) {
           return `<button class="btn-green btn-sm" type="button" data-buyer="${esc(row.user)}" data-qty="${esc(row.qty)}" data-tx="${esc(row.txLower)}" data-code="${esc(row.code)}">Send ${esc(row.qty)} ELIXIR</button>`;
@@ -2753,11 +2784,12 @@
       function renderQueue() {
         const openOnly = $("openOnlyChk").checked;
         const normalizedRows = state.queueRows.map(r => {
-          const settled = r.settled || isOrderCompleted(r.txLower, r.code, r.unique);
+          const hasPendingLedger = state.pendingLedgerFills.has(r.txLower);
+          const settled = (r.settled || isOrderCompleted(r.txLower, r.code, r.unique)) && !hasPendingLedger;
           return { ...r, settled, actionHtml: buildQueueActionHtml({ ...r, settled }) };
         });
         state.queueRows = normalizedRows;
-        const rows = normalizedRows.filter(r => !openOnly || !r.settled);
+        const rows = normalizedRows.filter(r => !openOnly || !r.settled || state.pendingLedgerFills.has(r.txLower));
         $("queueDebugLabel").textContent = `${rows.filter(r => !r.settled).length} unpaid`;
         $("queueBody").innerHTML = rows.length
           ? rows.map(r => `<tr><td>${esc(r.ts)}</td><td><strong>@${esc(r.user)}</strong></td><td><code>${esc(r.code || r.txLower.slice(0, 8))}</code></td><td class="num">${esc(r.amt)}</td><td><code>${esc(r.memo || "—")}</code></td><td>${r.actionHtml}</td></tr>`).join("")
@@ -3130,6 +3162,60 @@
       });
 
       $("queueBody").addEventListener("click", async (e) => {
+        const logBtn = e.target.closest("button[data-log-ledger]");
+        if (logBtn) {
+          if (state.busy) return;
+          if (!CO_ADMINS.includes(normalizeAccount(state.user))) {
+            return toast("Admin sign-in required.", true);
+          }
+          const txKey = normalizeTx(logBtn.dataset.logLedger);
+          const pending = state.pendingLedgerFills.get(txKey);
+          if (!pending) return toast("Pending ledger record not found.", true);
+
+          ensureGenesisEvent();
+          const nextSeq = state.lastEventSeq + 1;
+          const ledgerPayload = {
+            v: 1,
+            app: TOKEN_SYMBOL,
+            op: "sale",
+            seq: nextSeq,
+            from: pending.treasury,
+            to: pending.buyer,
+            quantity: pending.qtyStr,
+            order_code: pending.code,
+            hive_tx: pending.tx,
+            tx_id: pending.tx,
+            he_tx_id: pending.heTxId || ""
+          };
+
+          const ledgerRes = await broadcastCustomJson(
+            state.user,
+            LEDGER_CUSTOM_JSON_ID,
+            ledgerPayload,
+            `Update In-House Ledger: ${pending.code}`,
+            "Active"
+          );
+          if (!ledgerRes.ok) {
+            return toast(`Ledger update failed: ${ledgerRes.error}`, true);
+          }
+
+          state.pendingLedgerFills.delete(txKey);
+          savePendingLedgerFills();
+          await appendLedgerEvent({
+            type: "sale",
+            from: pending.treasury,
+            to: pending.buyer,
+            quantity: floorP(num(pending.qtyStr), state.precision),
+            order_code: pending.code,
+            tx_id: pending.tx,
+            he_tx_id: pending.heTxId || ""
+          }, `Fulfill ${pending.code} for @${pending.buyer}`, { localOnly: true });
+          markOrderFulfilled(pending.tx, pending.code, true);
+          renderQueue();
+          toast(`In-house ledger updated for ${pending.code}.`);
+          return;
+        }
+
         const btn = e.target.closest("button[data-buyer]");
         if (!btn || state.busy) return;
         const { buyer, qty, tx, code } = btn.dataset;
@@ -3185,60 +3271,31 @@
           return;
         }
 
-        ensureGenesisEvent();
-        const nextSeq = state.lastEventSeq + 1;
         const cleanTx = normalizeTx(tx);
-
-        // Prompt 1: Fulfill the sale on Hive-Engine with the matching memo code.
+        // Step 1: Send the token on Hive-Engine with the matching memo code.
         const heRes = await sendHiveEngineToken(state.user, {
           buyer,
           qtyStr,
           code,
           tx: cleanTx
         });
-        if (!heRes.ok) return toast(`Hive-Engine send failed: ${heRes.error}`, true);
-
-        toast(`Hive-Engine transfer sent (${heRes.txId || "ok"}). Opening ledger prompt...`);
-        await sleep(800);
-
-        // Prompt 2: Separate in-house ledger update on L1.
-        const ledgerPayload = {
-          v: 1,
-          app: TOKEN_SYMBOL,
-          op: "sale",
-          seq: nextSeq,
-          from: treasury,
-          to: buyer,
-          quantity: qtyStr,
-          order_code: code,
-          hive_tx: cleanTx,
-          tx_id: cleanTx,
-          he_tx_id: normalizeTx(heRes.txId)
-        };
-
-        const ledgerRes = await sendLedgerBackupEvent(
-          state.user,
-          ledgerPayload,
-          `Update In-House Ledger: ${code}`
-        );
-        if (!ledgerRes.ok) {
-          toast(`Tokens were sent on Hive-Engine, but ledger backup failed: ${ledgerRes.error}`, true);
-          return;
+        if (!heRes.ok) {
+          return toast(`Hive-Engine send failed: ${heRes.error}`, true);
         }
 
-        await appendLedgerEvent({
-          type: "sale",
-          from: treasury,
-          to: buyer,
-          quantity: floorP(sendQty, state.precision),
-          order_code: code,
-          tx_id: cleanTx
-        }, `Fulfill ${code} for @${buyer}`, { localOnly: true });
-
-        markOrderFulfilled(tx, code, true);
+        // Queue Step 2 for a fresh user tap so mobile Keychain never drops the second prompt.
+        state.pendingLedgerFills.set(cleanTx, {
+          buyer,
+          qtyStr,
+          code,
+          tx: cleanTx,
+          heTxId: normalizeTx(heRes.txId),
+          treasury
+        });
+        savePendingLedgerFills();
+        markOrderFulfilled(cleanTx, code, false);
         renderQueue();
-        toast(`Sent ${qtyStr} ELIXIR on Hive-Engine and updated in-house ledger for @${buyer}.`);
-        setTimeout(() => { syncDeskData(); scanQueue().catch(() => {}); }, 4000);
+        toast(`Sent ${qtyStr} ELIXIR on Hive-Engine. Tap "Log Ledger (2/2)" to open the ledger prompt.`);
       });
 
       $("reconcileAllBtn").addEventListener("click", () => reconcileUnstakes(null));
@@ -3259,6 +3316,7 @@
       (async () => {
         loadLocalConfig();
         loadPersistedFulfilled();
+        loadPendingLedgerFills();
         await refreshSnapshotHistory();
         updateModeUI();
         renderDesk();
