@@ -414,7 +414,7 @@
         </div>
 
         <div id="buyModeInfo" class="info-box">
-          <strong>Auto-Synced Hive Backup</strong> reads the host-signed ledger from Hive. <strong>Live Market</strong> sends HIVE with Keychain. <strong>Browser Copy</strong> keeps changes on this device only.
+          <strong>Auto-Synced Hive Backup</strong> reads the host-signed ledger from Hive. <strong>Live Market</strong> sends HIVE to <strong>@duo-curator</strong> with Keychain while DUO tokens are fulfilled from <strong>@duo-sales</strong>. <strong>Browser Copy</strong> keeps changes on this device only.
         </div>
 
         <button id="buyBtn" class="btn-green" type="button" style="width:100%;">Buy DUO</button>
@@ -447,7 +447,7 @@
             <input id="adminTreasuryInput" type="text" value="duo-sales" />
           </div>
         </div>
-        <button id="saveConfigBtn" class="btn-purple" type="button" style="margin-bottom:14px;">Save Sale Settings (@duo-sales only)</button>
+        <button id="saveConfigBtn" class="btn-purple" type="button" style="margin-bottom:14px;">Save Sale Settings (Admin)</button>
 
         <hr style="border:0; border-top:1px solid var(--border); margin:14px 0;" />
         <div class="row" style="justify-content:space-between; margin-bottom:10px;">
@@ -616,7 +616,7 @@
 
         <div class="info-box">
           <strong>Issuer:</strong> <code>@<span id="ledgerIssuerLabel">duo-sales</span></code> &bull;
-          <strong>Hosts:</strong> <code>@duo-sales</code>, <code>@duo-curator</code>, <code>@duo-promo</code>, <code>@bulliontools</code>, <code>@thebighigg</code> &bull;
+          <strong>Hosts:</strong> <code>@duo-sales</code>, <code>@duo-curator</code>, <code>@duo-promo</code>, <code>@bulliontools</code>, <code>@thebighigg</code>, <code>@gwajnberg</code> &bull;
           <strong>Supply Cap:</strong> <code id="ledgerCapLabel">200,000</code> &bull;
           <strong>Unstake Wait:</strong> <code>7 days</code> &bull;
           <strong>Sync #:</strong> <code id="ledgerEventSeqLabel">0</code>
@@ -823,6 +823,7 @@
 
       const TOKEN_SYMBOL = "DUO";
       const TOKEN_ISSUER = "duo-sales";
+      const PAYMENT_RECEIVER = "duo-curator";
       const TOKEN_PRECISION_DEFAULT = 6;
       const TOKEN_SUPPLY_CAP = 200000;
       const UNSTAKE_DAYS = 7;
@@ -832,8 +833,8 @@
       const LEDGER_CUSTOM_JSON_ID = "duo_ledger_v1";
       const USER_REQUEST_CUSTOM_JSON_ID = "duo_user_requests_v1";
 
-      const SALES_ADMINS = ["duo-sales"];
-      const MANAGEMENT_ADMINS = ["duo-sales", "duo-curator", "duo-promo", "bulliontools", "thebighigg"];
+      const SALES_ADMINS = ["duo-sales", "bulliontools", "thebighigg", "gwajnberg"];
+      const MANAGEMENT_ADMINS = ["duo-sales", "duo-curator", "duo-promo", "bulliontools", "thebighigg", "gwajnberg"];
 
       const MIN_DIVIDEND_STAKE = 50;
       const EXCLUDED_DELEGATORS = new Set(["bulliontools"]);
@@ -2711,6 +2712,9 @@
         if (row.settled) return '<span class="badge-settled">Sent</span>';
         if (row.code && !row.unique) return '<span class="badge-warn">Duplicate</span>';
         if (row.unique) {
+          if (!canSetSales(state.user)) {
+            return `<button class="btn-green btn-sm" type="button" disabled title="Only authorized sales admins can send DUO payouts">Sales admin only</button>`;
+          }
           return `<button class="btn-green btn-sm" type="button" data-buyer="${esc(row.user)}" data-qty="${esc(row.qty)}" data-tx="${esc(row.txLower)}" data-code="${esc(row.code)}">Send ${esc(row.qty)} ${TOKEN_SYMBOL}</button>`;
         }
         return '<span class="subtitle">Missing order ID</span>';
@@ -2718,14 +2722,19 @@
 
       async function scanQueue() {
         const treasury = state.config.treasury || TOKEN_ISSUER;
+        const payTo = PAYMENT_RECEIVER;
         const p = state.precision;
         const ask = num(state.config.ask_hive) || 1.0;
-        $("queueDebugLabel").textContent = `Checking @${treasury}...`;
-        let hist = [];
+        $("queueDebugLabel").textContent = `Checking @${payTo} payments & @${treasury} fills...`;
+        let paymentHist = [];
+        let treasuryHist = [];
         try {
-          hist = await fetchHistory(treasury, 500);
-          hist.sort((a, b) => a[0] - b[0]);
-          const parsedFills = extractFulfilledFromHistory(hist);
+          [paymentHist, treasuryHist] = await Promise.all([
+            fetchHistory(payTo, 500),
+            fetchHistory(treasury, 500)
+          ]);
+          paymentHist.sort((a, b) => a[0] - b[0]);
+          const parsedFills = extractFulfilledFromHistory(treasuryHist);
           state.soldInTranche = parsedFills.sold;
           state.settledTxIds = parsedFills.settled;
           state.fulfilledCodes = parsedFills.codes;
@@ -2736,9 +2745,9 @@
         }
 
         const firstByCode = new Map();
-        for (const [, entry] of hist) {
+        for (const [, entry] of paymentHist) {
           const [opType, opData] = entry.op || [];
-          if (opType === "transfer" && normalizeAccount(opData?.to) === treasury && String(opData?.amount || "").endsWith(" HIVE")) {
+          if (opType === "transfer" && normalizeAccount(opData?.to) === payTo && String(opData?.amount || "").endsWith(" HIVE")) {
             const memo = String(opData.memo || "");
             if (memo.toUpperCase().startsWith(`${TOKEN_SYMBOL}:BUY`)) {
               const code = codeFromMemo(memo);
@@ -2748,9 +2757,9 @@
         }
 
         const rows = [];
-        for (const [, entry] of [...hist].reverse()) {
+        for (const [, entry] of [...paymentHist].reverse()) {
           const [opType, opData] = entry.op || [];
-          if (opType !== "transfer" || normalizeAccount(opData?.to) !== treasury || !String(opData?.amount || "").endsWith(" HIVE")) continue;
+          if (opType !== "transfer" || normalizeAccount(opData?.to) !== payTo || !String(opData?.amount || "").endsWith(" HIVE")) continue;
           const memo = String(opData.memo || "").trim();
           if (memo.toUpperCase().startsWith(`${TOKEN_SYMBOL}:PAID:`)) continue;
           const txLower = normalizeTx(entry.trx_id);
@@ -3003,10 +3012,10 @@
         const cost = (qty * ask).toFixed(3);
         const memo = `DUO:BUY:${qty.toFixed(state.precision)}@${ask.toFixed(3)}:${genCode()}`;
         state.busy = true;
-        window.hive_keychain.requestTransfer(user, state.config.treasury, cost, memo, "HIVE", (res) => {
+        window.hive_keychain.requestTransfer(user, PAYMENT_RECEIVER, cost, memo, "HIVE", (res) => {
           state.busy = false;
           if (!res?.success) return toast(res?.message || "Payment cancelled.", true);
-          toast(`Sent ${cost} HIVE to @${state.config.treasury}. A host will fulfill your order shortly.`);
+          toast(`Sent ${cost} HIVE to @${PAYMENT_RECEIVER}. @${state.config.treasury} will fulfill your DUO order shortly.`);
           setTimeout(syncDeskData, 4000);
         });
       });
@@ -3109,7 +3118,7 @@
       });
 
       $("saveConfigBtn").addEventListener("click", async () => {
-        if (!canSetSales(state.user)) return toast("Only @duo-sales can update sale settings.", true);
+        if (!canSetSales(state.user)) return toast("Only authorized sales admins can update sale settings.", true);
         const ask = num($("adminAskInput").value);
         const tranche = Math.max(0, num($("adminTrancheInput").value));
         const treasury = normalizeAccount($("adminTreasuryInput").value || TOKEN_ISSUER);
@@ -3196,8 +3205,8 @@
         const { buyer, qty, tx, code } = btn.dataset;
         if (!code) return;
 
-        if (!canManage(state.user)) {
-          return toast("Host sign-in required.", true);
+        if (!canSetSales(state.user)) {
+          return toast("Only authorized sales admins can send DUO payouts.", true);
         }
 
         const treasury = normalizeAccount(state.config.treasury || TOKEN_ISSUER);
