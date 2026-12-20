@@ -1185,7 +1185,7 @@
         });
       }
 
-      async function broadcastSaleAndLedger(signer, { buyer, qtyStr, code, tx }, ledgerPayload) {
+      async function sendHiveEngineToken(signer, { buyer, qtyStr, code, tx }) {
         if (!window.hive_keychain) {
           return { ok: false, error: "Hive Keychain is not installed or unlocked." };
         }
@@ -1199,28 +1199,31 @@
             memo: `ELIXIR:FILLED:${code}:${tx}`
           }
         };
-        const operations = [
-          ["custom_json", {
-            required_auths: [signer],
-            required_posting_auths: [],
-            id: "ssc-mainnet-hive",
-            json: JSON.stringify(hePayload)
-          }],
-          ["custom_json", {
-            required_auths: [signer],
-            required_posting_auths: [],
-            id: LEDGER_CUSTOM_JSON_ID,
-            json: JSON.stringify(ledgerPayload)
-          }]
-        ];
         return new Promise((resolve) => {
           state.busy = true;
-          window.hive_keychain.requestBroadcast(signer, operations, "Active", (res) => {
-            state.busy = false;
-            if (!res?.success) return resolve({ ok: false, error: res?.message || "Action cancelled." });
-            resolve({ ok: true, txId: res?.result?.id || "" });
-          });
+          window.hive_keychain.requestCustomJson(
+            signer,
+            "ssc-mainnet-hive",
+            "Active",
+            JSON.stringify(hePayload),
+            `Send ${qtyStr} ${TOKEN_SYMBOL} to @${buyer}`,
+            (res) => {
+              state.busy = false;
+              if (!res?.success) return resolve({ ok: false, error: res?.message || "Hive-Engine transfer cancelled." });
+              resolve({ ok: true, txId: res?.result?.id || "" });
+            }
+          );
         });
+      }
+
+      async function sendLedgerBackupEvent(signer, ledgerPayload, title) {
+        return broadcastCustomJson(
+          signer,
+          LEDGER_CUSTOM_JSON_ID,
+          ledgerPayload,
+          title,
+          "Active"
+        );
       }
 
       async function appendLedgerEvent(eventData, reason, opts = {}) {
@@ -1375,7 +1378,7 @@
       function isOrderCompleted(txLower, code, unique) {
         const cleanTx = normalizeTx(txLower);
         const cleanCode = String(code || "").toLowerCase();
-        if (cleanTx && (state.settledTxIds.has(cleanTx) || state.localFulfilledTxIds.add ? state.localFulfilledTxIds.has(cleanTx) : false)) {
+        if (cleanTx && (state.settledTxIds.has(cleanTx) || state.localFulfilledTxIds.has(cleanTx))) {
           return true;
         }
         if (cleanCode && (state.localFulfilledCodes.has(cleanCode) || (state.fulfilledCodes.has(cleanCode) && unique))) {
@@ -3184,6 +3187,19 @@
 
         ensureGenesisEvent();
         const nextSeq = state.lastEventSeq + 1;
+
+        // Step 1: Send the actual token on Hive-Engine ONLY.
+        const heRes = await sendHiveEngineToken(state.user, {
+          buyer,
+          qtyStr,
+          code,
+          tx: normalizeTx(tx)
+        });
+        if (!heRes.ok) return toast(`Hive-Engine send failed: ${heRes.error}`, true);
+
+        toast(`Hive-Engine transfer broadcast (${heRes.txId || "ok"}). Now recording backup ledger...`);
+
+        // Step 2: Separate in-house ledger command (only after Step 1 succeeds).
         const ledgerPayload = {
           v: 1,
           app: TOKEN_SYMBOL,
@@ -3194,15 +3210,19 @@
           quantity: qtyStr,
           order_code: code,
           hive_tx: normalizeTx(tx),
-          tx_id: normalizeTx(tx)
+          tx_id: normalizeTx(tx),
+          he_tx_id: normalizeTx(heRes.txId)
         };
 
-        const res = await broadcastSaleAndLedger(
+        const ledgerRes = await sendLedgerBackupEvent(
           state.user,
-          { buyer, qtyStr, code, tx: normalizeTx(tx) },
-          ledgerPayload
+          ledgerPayload,
+          `Record ${code} in ELIXIR Ledger`
         );
-        if (!res.ok) return toast(res.error, true);
+        if (!ledgerRes.ok) {
+          toast(`Tokens were sent on Hive-Engine, but ledger backup failed: ${ledgerRes.error}`, true);
+          return;
+        }
 
         await appendLedgerEvent({
           type: "sale",
@@ -3215,7 +3235,7 @@
 
         markOrderFulfilled(tx, code, true);
         renderQueue();
-        toast(`Sent ${qtyStr} ELIXIR to @${buyer} and updated parallel ledger.`);
+        toast(`Sent ${qtyStr} ELIXIR on Hive-Engine and recorded ledger backup for @${buyer}.`);
         setTimeout(() => { syncDeskData(); scanQueue().catch(() => {}); }, 4000);
       });
 
