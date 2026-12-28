@@ -196,7 +196,7 @@
   .prize-pill.vote .k { color: var(--curation); }
   .prize-pill.bonus .k { color: var(--green); }
 
-  /* Referral Invite Bar */
+  /* Referral Invite Bar (shown when logged in) */
   .ref-bar {
     display: none;
     justify-content: space-between;
@@ -655,6 +655,7 @@
     cursor: pointer;
     border: none;
   }
+  .modal-btn:disabled { opacity: 0.55; cursor: not-allowed; }
   .modal-btn.primary { background: var(--gold); color: #0b0e14; }
   .modal-btn.secondary { background: var(--btn-bg); color: var(--text); border: 1px solid var(--btn-border); }
   .prize-hero {
@@ -2856,41 +2857,106 @@
 
   toggleSandboxBtn.addEventListener("click", () => setSandboxMode(!sandboxActive));
 
-  // === CABINET LOGIN MODAL ===
+  // === CABINET LOGIN MODAL (GUARDED + WATCHDOG) ===
+  let loginRequestTimer = null;
+  let loginAttemptSeq = 0;
+
+  function setLoginStatus(text, isError = false) {
+    let el = document.getElementById("loginStatusMsg");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "loginStatusMsg";
+      el.style.cssText = "font-size:0.74rem;margin:-4px 0 10px;min-height:16px;";
+      loginUsernameInput.insertAdjacentElement("afterend", el);
+    }
+    el.textContent = text;
+    el.style.color = isError ? "var(--danger)" : "var(--muted)";
+  }
+
+  function resetLoginRequestState() {
+    clearTimeout(loginRequestTimer);
+    loginRequestTimer = null;
+    confirmLoginBtn.disabled = false;
+  }
+
   function openLoginModal() {
     if (!window.hive_keychain) {
       log("Hive Keychain not detected — use the test buttons below.");
       return;
     }
+    loginAttemptSeq++;
+    resetLoginRequestState();
+    setLoginStatus("");
     loginUsernameInput.value = currentUser !== "guest" ? currentUser : "";
     loginModal.classList.add("open");
     loginUsernameInput.focus();
   }
+
   loginBtn.addEventListener("click", openLoginModal);
-  cancelLoginBtn.addEventListener("click", () => loginModal.classList.remove("open"));
+
+  cancelLoginBtn.addEventListener("click", () => {
+    loginAttemptSeq++;
+    resetLoginRequestState();
+    setLoginStatus("");
+    loginModal.classList.remove("open");
+  });
+
   confirmLoginBtn.addEventListener("click", () => {
     const clean = loginUsernameInput.value.trim().toLowerCase().replace(/^@/, "");
-    if (!clean) return;
-    loginModal.classList.remove("open");
-    window.hive_keychain.requestSignBuffer(clean, "Nectar Drop Login", "Posting", async res => {
-      if (res.success) {
-        currentUser = clean;
-        keychainVerified = true;
-        myReferralCode = await buildReferralCode(currentUser);
-        if (activeRefCode && activeRefCode === myReferralCode) {
-          activeRefCode = "";
-          localStorage.removeItem("nectardrop_ref_code");
+    if (!clean) {
+      setLoginStatus("Enter a Hive username first.", true);
+      return;
+    }
+    if (!window.hive_keychain || typeof window.hive_keychain.requestSignBuffer !== "function") {
+      setLoginStatus("Hive Keychain API not detected on this page.", true);
+      return;
+    }
+
+    const attemptId = ++loginAttemptSeq;
+    confirmLoginBtn.disabled = true;
+    setLoginStatus("Waiting for Hive Keychain approval...");
+
+    clearTimeout(loginRequestTimer);
+    loginRequestTimer = setTimeout(() => {
+      if (attemptId !== loginAttemptSeq) return;
+      loginAttemptSeq++;
+      confirmLoginBtn.disabled = false;
+      setLoginStatus("Keychain timed out. Unlock Keychain, check popups, and retry.", true);
+    }, 20000);
+
+    const payload = JSON.stringify({ app: "nectar-drop", account: clean, ts: Date.now() });
+
+    try {
+      window.hive_keychain.requestSignBuffer(clean, payload, "Posting", async res => {
+        if (attemptId !== loginAttemptSeq) return;
+        resetLoginRequestState();
+
+        if (res && res.success) {
+          currentUser = clean;
+          keychainVerified = true;
+          setLoginStatus("");
+          loginModal.classList.remove("open");
+          myReferralCode = await buildReferralCode(currentUser);
+          if (activeRefCode && activeRefCode === myReferralCode) {
+            activeRefCode = "";
+            localStorage.removeItem("nectardrop_ref_code");
+          }
+          loginBtn.textContent = `@${currentUser}`;
+          loginBtn.classList.toggle("admin", ADMIN_ACCOUNTS.includes(currentUser));
+          generateMemoId();
+          updateHUD();
+          fetchStakedElixir(currentUser);
+        } else {
+          keychainVerified = false;
+          const reason = (res && (res.message || res.error)) || "Signature cancelled or timed out.";
+          setLoginStatus(`Keychain: ${reason}`, true);
+          log(`❌ Keychain login failed: ${reason}`);
         }
-        loginBtn.textContent = `@${currentUser}`;
-        loginBtn.classList.toggle("admin", ADMIN_ACCOUNTS.includes(currentUser));
-        generateMemoId();
-        updateHUD();
-        fetchStakedElixir(currentUser);
-      } else {
-        keychainVerified = false;
-        log("❌ Keychain login cancelled.");
-      }
-    });
+      });
+    } catch (err) {
+      resetLoginRequestState();
+      setLoginStatus(`Keychain error: ${err?.message || err}`, true);
+    }
   });
 
   sendPayoutsBtn.addEventListener("click", () => {
