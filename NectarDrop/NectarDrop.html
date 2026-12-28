@@ -661,7 +661,7 @@
     <button class="slot-btn" data-slot="4">SLOT 5<br><small>1 PLAY</small></button>
   </div>
 
-  <canvas id="gameCanvas" width="420" height="490"></canvas>
+  <canvas id="gameCanvas" width="420" height="538"></canvas>
 
   <!-- Coin Legend -->
   <div class="legend" aria-label="Coin Legend">
@@ -811,6 +811,10 @@
   let pendingVoteClaims = [];
   let particles = [];
 
+  // Visual row/cup animation state
+  let laneShiftOffsets = [0, 0, 0, 0, 0]; // 0..1 progress of whole-row slide down
+  let cupDropAnim = null; // { type, x, y, vy, tilt, bounce, hitCup }
+
   let tray = [
     [null, "COIN", "BONUS2", "HIVE", "COIN"],
     ["COIN", "HSBI", "COIN", "CURATION", "HIVE"],
@@ -922,9 +926,10 @@
     return { price: TRANCHE_UNIT_PRICE, remaining: trancheRemaining, source: trancheSource };
   }
 
-  // === AUDIO ENGINE (LOOKAHEAD SCHEDULER + LEGATO GLIDE + SHARED BUS + SFX) ===
+  // === AUDIO ENGINE (SEPARATE BGM & SFX BUSES + DUCKING + LEGATO GLIDE) ===
   let audioCtx = null;
   let bgmBus = null;
+  let sfxBus = null;
   let bgmCompressor = null;
   let bgmEnabled = true;
   let sfxEnabled = true;
@@ -933,11 +938,11 @@
   let nextStepTime = 0;
   let noiseBuffer = null;
 
-  // Persistent legato voices for smooth note-to-note transitions
   let bassVoice = null;
   let leadVoice = null;
   let guitarLeadVoice = null;
 
+  const BGM_ACTIVE_GAIN = 0.36; // tucked well below SFX
   const GROOVE_BPM = 108;
   const STEP_SEC = 60 / GROOVE_BPM / 4;
   const LOOKAHEAD_SEC = 0.16;
@@ -949,28 +954,24 @@
     130.81, 261.63, 130.81, 261.63, 130.81, 261.63, 130.81, 246.94,
     98.00,  196.00, 98.00,  196.00, 98.00,  196.00, 110.00, 123.47
   ];
-
   const GROOVE_LEAD_HZ = [
     659.25, 0,      880.00, 783.99, 659.25, 0,      659.25, 783.99,
     587.33, 0,      523.25, 587.33, 659.25, 0,      587.33, 0,
     523.25, 0,      783.99, 659.25, 880.00, 0,      659.25, 587.33,
     659.25, 0,      523.25, 587.33, 659.25, 783.99, 659.25, 0
   ];
-
   const GROOVE_CHORDS = [
     [220.00, 261.63, 329.63],
     [174.61, 220.00, 261.63],
     [261.63, 329.63, 392.00],
     [196.00, 246.94, 293.66]
   ];
-
   const GROOVE_GUITAR_CHORDS = [
     [110.00, 164.81, 220.00],
     [87.31,  130.81, 174.61],
     [130.81, 196.00, 261.63],
     [98.00,  146.83, 196.00]
   ];
-
   const GROOVE_GUITAR_RIFF_HZ = [
     220.00, 0, 220.00, 0, 261.63, 0, 329.63, 392.00,
     174.61, 0, 174.61, 0, 220.00, 0, 261.63, 293.66,
@@ -1003,9 +1004,13 @@
       bgmCompressor.release.setValueAtTime(0.18, audioCtx.currentTime);
 
       bgmBus = audioCtx.createGain();
-      bgmBus.gain.setValueAtTime(bgmEnabled ? 0.92 : 0.0001, audioCtx.currentTime);
+      bgmBus.gain.setValueAtTime(bgmEnabled ? BGM_ACTIVE_GAIN : 0.0001, audioCtx.currentTime);
       bgmBus.connect(bgmCompressor);
       bgmCompressor.connect(audioCtx.destination);
+
+      sfxBus = audioCtx.createGain();
+      sfxBus.gain.setValueAtTime(sfxEnabled ? 1.25 : 0.0001, audioCtx.currentTime);
+      sfxBus.connect(audioCtx.destination);
     }
     if (!noiseBuffer && audioCtx) {
       const len = Math.floor(audioCtx.sampleRate * 0.2);
@@ -1017,6 +1022,14 @@
       audioCtx.resume().catch(() => {});
     }
     return audioCtx;
+  }
+
+  function duckBGM(amount = 0.14, holdSec = 0.22) {
+    if (!audioCtx || !bgmBus || !bgmEnabled) return;
+    const now = audioCtx.currentTime;
+    bgmBus.gain.cancelScheduledValues(now);
+    bgmBus.gain.setTargetAtTime(amount, now, 0.015);
+    bgmBus.gain.setTargetAtTime(BGM_ACTIVE_GAIN, now + holdSec, 0.09);
   }
 
   function initLegatoVoices(ctx, now) {
@@ -1041,7 +1054,7 @@
       osc.frequency.setValueAtTime(659.25, now);
       const filter = ctx.createBiquadFilter();
       filter.type = "lowpass";
-      filter.frequency.setValueAtTime(2800, now);
+      filter.frequency.setValueAtTime(2600, now);
       const gain = ctx.createGain();
       gain.gain.setValueAtTime(0.0001, now);
       osc.connect(filter);
@@ -1056,12 +1069,12 @@
       shaper.oversample = "2x";
       const cab = ctx.createBiquadFilter();
       cab.type = "peaking";
-      cab.frequency.setValueAtTime(1180, now);
+      cab.frequency.setValueAtTime(1100, now);
       cab.Q.setValueAtTime(1.2, now);
-      cab.gain.setValueAtTime(6, now);
+      cab.gain.setValueAtTime(5, now);
       const tone = ctx.createBiquadFilter();
       tone.type = "lowpass";
-      tone.frequency.setValueAtTime(2900, now);
+      tone.frequency.setValueAtTime(2400, now);
       const gain = ctx.createGain();
       gain.gain.setValueAtTime(0.0001, now);
       const oscA = ctx.createOscillator();
@@ -1072,7 +1085,7 @@
       oscB.frequency.setValueAtTime(220, now);
       oscB.detune.setValueAtTime(8, now);
       const mixB = ctx.createGain();
-      mixB.gain.setValueAtTime(0.45, now);
+      mixB.gain.setValueAtTime(0.4, now);
       oscA.connect(shaper);
       oscB.connect(mixB);
       mixB.connect(shaper);
@@ -1091,11 +1104,11 @@
     const { osc, filter, gain } = bassVoice;
     osc.frequency.setTargetAtTime(freq, now, 0.018);
     filter.frequency.cancelScheduledValues(now);
-    filter.frequency.setValueAtTime(920, now);
-    filter.frequency.exponentialRampToValueAtTime(420, now + STEP_SEC * 1.35);
+    filter.frequency.setValueAtTime(860, now);
+    filter.frequency.exponentialRampToValueAtTime(380, now + STEP_SEC * 1.35);
     gain.gain.cancelScheduledValues(now);
-    gain.gain.setTargetAtTime(0.032, now, 0.008);
-    gain.gain.setTargetAtTime(0.014, now + STEP_SEC * 0.65, 0.035);
+    gain.gain.setTargetAtTime(0.028, now, 0.008);
+    gain.gain.setTargetAtTime(0.012, now + STEP_SEC * 0.65, 0.035);
   }
 
   function glideLeadStep(now, freq, isContinuation) {
@@ -1103,10 +1116,10 @@
     const { osc, filter, gain } = leadVoice;
     if (freq > 0) {
       osc.frequency.setTargetAtTime(freq, now, isContinuation ? 0.022 : 0.012);
-      filter.frequency.setTargetAtTime(2900, now, 0.015);
+      filter.frequency.setTargetAtTime(2600, now, 0.015);
       gain.gain.cancelScheduledValues(now);
-      gain.gain.setTargetAtTime(isContinuation ? 0.012 : 0.015, now, 0.012);
-      gain.gain.setTargetAtTime(0.006, now + STEP_SEC * 0.85, 0.045);
+      gain.gain.setTargetAtTime(isContinuation ? 0.01 : 0.013, now, 0.012);
+      gain.gain.setTargetAtTime(0.005, now + STEP_SEC * 0.85, 0.045);
     } else {
       gain.gain.setTargetAtTime(0.0008, now, 0.045);
     }
@@ -1118,12 +1131,12 @@
     if (freq > 0) {
       oscA.frequency.setTargetAtTime(freq, now, isContinuation ? 0.024 : 0.014);
       oscB.frequency.setTargetAtTime(freq, now, isContinuation ? 0.024 : 0.014);
-      tone.frequency.setTargetAtTime(isContinuation ? 2200 : 3200, now, 0.02);
+      tone.frequency.setTargetAtTime(isContinuation ? 2000 : 2800, now, 0.02);
       gain.gain.cancelScheduledValues(now);
-      gain.gain.setTargetAtTime(isContinuation ? 0.034 : 0.048, now, 0.015);
-      gain.gain.setTargetAtTime(0.018, now + STEP_SEC * 1.15, 0.06);
+      gain.gain.setTargetAtTime(isContinuation ? 0.028 : 0.038, now, 0.015);
+      gain.gain.setTargetAtTime(0.014, now + STEP_SEC * 1.15, 0.06);
     } else {
-      gain.gain.setTargetAtTime(0.003, now, 0.065);
+      gain.gain.setTargetAtTime(0.0025, now, 0.065);
     }
   }
 
@@ -1133,10 +1146,10 @@
       shaper.curve = getGuitarDriveCurve();
       const lp = ctx.createBiquadFilter();
       lp.type = "lowpass";
-      lp.frequency.setValueAtTime(2400, now);
-      lp.frequency.exponentialRampToValueAtTime(750, now + dur);
+      lp.frequency.setValueAtTime(2100, now);
+      lp.frequency.exponentialRampToValueAtTime(700, now + dur);
       const gain = ctx.createGain();
-      const peak = i === 0 ? 0.038 : 0.025;
+      const peak = i === 0 ? 0.032 : 0.02;
       gain.gain.setValueAtTime(0.0001, now);
       gain.gain.linearRampToValueAtTime(peak, now + 0.035);
       gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
@@ -1158,10 +1171,10 @@
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = "sine";
-    osc.frequency.setValueAtTime(126, now);
+    osc.frequency.setValueAtTime(124, now);
     osc.frequency.exponentialRampToValueAtTime(48, now + 0.11);
     gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(0.065, now + 0.006);
+    gain.gain.linearRampToValueAtTime(0.055, now + 0.006);
     gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.16);
     osc.connect(gain);
     gain.connect(bgmBus);
@@ -1179,7 +1192,7 @@
     bp.Q.setValueAtTime(1.0, now);
     const gain = ctx.createGain();
     gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(0.015, now + 0.008);
+    gain.gain.linearRampToValueAtTime(0.012, now + 0.008);
     gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.12);
     src.connect(bp);
     bp.connect(gain);
@@ -1196,9 +1209,9 @@
     hp.type = "highpass";
     hp.frequency.setValueAtTime(open ? 6400 : 8400, now);
     const gain = ctx.createGain();
-    const decay = open ? 0.085 : 0.032;
+    const decay = open ? 0.08 : 0.03;
     gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(open ? 0.008 : 0.005, now + 0.004);
+    gain.gain.linearRampToValueAtTime(open ? 0.006 : 0.004, now + 0.004);
     gain.gain.exponentialRampToValueAtTime(0.0001, now + decay);
     src.connect(hp);
     hp.connect(gain);
@@ -1215,9 +1228,9 @@
       osc.type = "triangle";
       osc.frequency.setValueAtTime(freq * 2, now);
       filter.type = "lowpass";
-      filter.frequency.setValueAtTime(2000, now);
+      filter.frequency.setValueAtTime(1900, now);
       gain.gain.setValueAtTime(0.0001, now);
-      gain.gain.linearRampToValueAtTime(0.005, now + 0.02);
+      gain.gain.linearRampToValueAtTime(0.004, now + 0.02);
       gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.22);
       osc.connect(filter);
       filter.connect(gain);
@@ -1255,7 +1268,7 @@
     const ctx = ensureAudio();
     if (bgmBus) {
       bgmBus.gain.cancelScheduledValues(ctx.currentTime);
-      bgmBus.gain.setTargetAtTime(0.92, ctx.currentTime, 0.05);
+      bgmBus.gain.setTargetAtTime(BGM_ACTIVE_GAIN, ctx.currentTime, 0.05);
     }
     initLegatoVoices(ctx, ctx.currentTime);
     if (bgmTimer) return;
@@ -1307,7 +1320,7 @@
     window.addEventListener("touchstart", unlock, { passive: true });
   }
 
-  function playTone(freq, dur = 0.06, type = "triangle", vol = 0.08, delay = 0) {
+  function playTone(freq, dur = 0.07, type = "triangle", vol = 0.16, delay = 0) {
     if (!sfxEnabled) return;
     try {
       const ctx = ensureAudio();
@@ -1317,25 +1330,27 @@
       osc.type = type;
       osc.frequency.setValueAtTime(freq, start);
       gain.gain.setValueAtTime(0.0001, start);
-      gain.gain.linearRampToValueAtTime(vol, start + 0.008);
+      gain.gain.linearRampToValueAtTime(vol, start + 0.006);
       gain.gain.exponentialRampToValueAtTime(0.0001, start + dur);
       osc.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(sfxBus || ctx.destination);
       osc.start(start);
       osc.stop(start + dur + 0.02);
+      duckBGM(0.15, Math.max(0.12, delay + dur));
     } catch {}
   }
 
   function playWinSound(prize) {
     if (!sfxEnabled) return;
+    duckBGM(0.09, 0.65);
     if (prize === "ELIXIR") {
-      [523.25, 659.25, 783.99, 1046.5, 1318.5, 1567.98].forEach((f, i) => playTone(f, 0.28, "sine", 0.13, i * 0.075));
+      [523.25, 659.25, 783.99, 1046.5, 1318.5, 1567.98].forEach((f, i) => playTone(f, 0.28, "sine", 0.22, i * 0.075));
     } else if (prize === "CURATION") {
-      [587.33, 880, 1174.66].forEach((f, i) => playTone(f, 0.18, "triangle", 0.12, i * 0.08));
+      [587.33, 880, 1174.66].forEach((f, i) => playTone(f, 0.18, "triangle", 0.21, i * 0.08));
     } else if (prize === "BONUS2") {
-      [440, 554.37, 659.25, 880].forEach((f, i) => playTone(f, 0.12, "square", 0.06, i * 0.06));
+      [440, 554.37, 659.25, 880].forEach((f, i) => playTone(f, 0.13, "square", 0.14, i * 0.06));
     } else {
-      [523.25, 659.25, 783.99, 1046.5].forEach((f, i) => playTone(f, 0.16, "triangle", 0.12, i * 0.07));
+      [523.25, 659.25, 783.99, 1046.5].forEach((f, i) => playTone(f, 0.17, "triangle", 0.21, i * 0.07));
     }
   }
 
@@ -1551,10 +1566,13 @@
     sfxEnabled = !sfxEnabled;
     sfxBtn.classList.toggle("on", sfxEnabled);
     sfxBtn.classList.toggle("off", !sfxEnabled);
+    if (audioCtx && sfxBus) {
+      sfxBus.gain.setTargetAtTime(sfxEnabled ? 1.25 : 0.0001, audioCtx.currentTime, 0.02);
+    }
   });
 
   const BASE_W = 420;
-  const BASE_H = 490;
+  const BASE_H = 538;
   function setupHiDPI() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
     canvas.width = Math.round(BASE_W * dpr);
@@ -2000,6 +2018,53 @@
     }
   }
 
+  function drawPrizeCup(x, lipY, bounce = 0) {
+    const cupW = 84;
+    const cupH = 38;
+    const topY = lipY + 12 + bounce;
+
+    ctx.save();
+    // Cup shadow
+    ctx.fillStyle = "rgba(0,0,0,0.45)";
+    ctx.beginPath();
+    ctx.roundRect(x - cupW * 0.44 + 2, topY + 6, cupW * 0.88, cupH, [4, 4, 14, 14]);
+    ctx.fill();
+
+    // Cup interior back
+    ctx.fillStyle = "#060911";
+    ctx.beginPath();
+    ctx.roundRect(x - cupW * 0.46, topY, cupW * 0.92, cupH, [4, 4, 14, 14]);
+    ctx.fill();
+
+    // Cup body
+    const bodyGrad = ctx.createLinearGradient(x - cupW * 0.5, topY, x + cupW * 0.5, topY + cupH);
+    bodyGrad.addColorStop(0, "#334155");
+    bodyGrad.addColorStop(0.5, "#1e293b");
+    bodyGrad.addColorStop(1, "#0f172a");
+    ctx.fillStyle = bodyGrad;
+    ctx.beginPath();
+    ctx.moveTo(x - cupW * 0.5, topY);
+    ctx.lineTo(x + cupW * 0.5, topY);
+    ctx.lineTo(x + cupW * 0.39, topY + cupH);
+    ctx.lineTo(x - cupW * 0.39, topY + cupH);
+    ctx.closePath();
+    ctx.fill();
+
+    // Rim highlight
+    ctx.strokeStyle = "#f5b942";
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.moveTo(x - cupW * 0.53, topY);
+    ctx.lineTo(x + cupW * 0.53, topY);
+    ctx.stroke();
+
+    ctx.fillStyle = "#fde68a";
+    ctx.font = "800 8.5px system-ui";
+    ctx.textAlign = "center";
+    ctx.fillText("CUP", x, topY + cupH - 8);
+    ctx.restore();
+  }
+
   function drawBoard(activeCoin = null) {
     const W = BASE_W;
     const H = BASE_H;
@@ -2012,8 +2077,8 @@
     ctx.fillRect(0, 0, W, 192);
 
     ctx.fillStyle = "#0d1320";
-    ctx.fillRect(0, 0, 12, H);
-    ctx.fillRect(W - 12, 0, 12, H);
+    ctx.fillRect(0, 0, 12, 466);
+    ctx.fillRect(W - 12, 0, 12, 466);
 
     for (const peg of PEGS) {
       ctx.beginPath();
@@ -2045,30 +2110,37 @@
     for (let l = 0; l < 5; l++) {
       const x1 = getLaneX(l);
       const x2 = getLaneX(l + 1);
+      const shiftPx = (laneShiftOffsets[l] || 0) * rowH;
 
       ctx.fillStyle = l % 2 === 0 ? "rgba(255,255,255,0.025)" : "rgba(0,0,0,0.18)";
       ctx.fillRect(x1, trayTop, x2 - x1, trayH);
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(x1, trayTop, x2 - x1, trayH);
+      ctx.clip();
 
       for (let r = 0; r < 5; r++) {
         const item = tray[l][r];
         if (!item) continue;
         const depthT = (r + 0.5) / 5;
         const cx = (x1 + x2) * 0.5;
-        const cy = trayTop + r * rowH + rowH * 0.56;
+        const cy = trayTop + r * rowH + rowH * 0.56 + shiftPx;
         const radius = (item === "ELIXIR" ? 17.5 : 14.5) * (0.86 + depthT * 0.22);
         const depthScale = 0.74 + depthT * 0.16;
         draw3DCoin(cx, cy, radius, item, depthScale, ((l + r) % 3 - 1) * 0.05);
       }
+      ctx.restore();
     }
 
     drawLaneBarriers(trayTop, trayBottom);
 
-    const lipGrad = ctx.createLinearGradient(0, trayBottom, 0, H);
+    const lipGrad = ctx.createLinearGradient(0, trayBottom, 0, trayBottom + 24);
     lipGrad.addColorStop(0, "#ff2a4f");
-    lipGrad.addColorStop(0.45, "#b91c1c");
+    lipGrad.addColorStop(0.5, "#b91c1c");
     lipGrad.addColorStop(1, "#450a0a");
     ctx.fillStyle = lipGrad;
-    ctx.fillRect(0, trayBottom, W, H - trayBottom);
+    ctx.fillRect(0, trayBottom, W, 24);
     ctx.fillStyle = "rgba(255,255,255,0.35)";
     ctx.fillRect(0, trayBottom, W, 2);
 
@@ -2076,6 +2148,15 @@
     ctx.font = "900 10.5px system-ui";
     ctx.textAlign = "center";
     ctx.fillText("▼ PRIZE DROP LIP ▼", W / 2, trayBottom + 15);
+
+    // Prize catch cup under the lip
+    const cupX = cupDropAnim ? cupDropAnim.x : W / 2;
+    const cupBounce = cupDropAnim ? cupDropAnim.bounce : 0;
+    drawPrizeCup(cupX, trayBottom + 24, cupBounce);
+
+    if (cupDropAnim) {
+      draw3DCoin(cupDropAnim.x, cupDropAnim.y, 14.5, cupDropAnim.type, 0.88, cupDropAnim.tilt);
+    }
 
     if (activeCoin) {
       draw3DCoin(activeCoin.x, activeCoin.y, 12.5, "COIN", 0.92, activeCoin.tilt || 0);
@@ -2094,6 +2175,54 @@
       ctx.fill();
     }
     ctx.globalAlpha = 1;
+  }
+
+  async function animateRowPush(laneIdx, newBackItem) {
+    // Slide existing coins down by 1 row smoothly
+    for (let i = 1; i <= 14; i++) {
+      const t = i / 14;
+      laneShiftOffsets[laneIdx] = 1 - Math.pow(1 - t, 3);
+      drawBoard();
+      await new Promise(res => setTimeout(res, 14));
+    }
+    tray[laneIdx].pop();
+    tray[laneIdx].unshift(newBackItem);
+    laneShiftOffsets[laneIdx] = 0;
+    drawBoard();
+  }
+
+  async function animateCupDrop(prizeType, laneIdx) {
+    const startX = (getLaneX(laneIdx) + getLaneX(laneIdx + 1)) * 0.5;
+    const cupX = BASE_W / 2;
+    const cupFloorY = 516;
+    cupDropAnim = {
+      type: prizeType,
+      x: startX,
+      y: 472,
+      vy: 2.2,
+      tilt: 0,
+      bounce: 0
+    };
+    for (let f = 0; f < 26; f++) {
+      const t = f / 25;
+      cupDropAnim.x = startX + (cupX - startX) * Math.min(1, t * 1.15);
+      cupDropAnim.vy += 0.55;
+      cupDropAnim.y += cupDropAnim.vy;
+      cupDropAnim.tilt += 0.12;
+      if (cupDropAnim.y >= cupFloorY) {
+        cupDropAnim.y = cupFloorY;
+        cupDropAnim.vy = -cupDropAnim.vy * 0.28;
+        cupDropAnim.bounce = 3.5;
+        if (f > 10 && f < 16) playTone(520, 0.06, "triangle", 0.16);
+      } else {
+        cupDropAnim.bounce *= 0.65;
+      }
+      drawBoard();
+      await new Promise(res => setTimeout(res, 15));
+    }
+    spawnBurst(cupX, cupFloorY - 4, (COIN_THEMES[prizeType] || COIN_THEMES.COIN).hi, 18);
+    cupDropAnim = null;
+    drawBoard();
   }
 
   // === REALISTIC PEG-BOUNCE DROP + SELF-SUSTAINING PAYOUTS ===
@@ -2164,7 +2293,7 @@
             if (step - prevStep > 4) {
               lastHitAt.set(i, step);
               spawnBurst(peg.x + nx * peg.r, peg.y + ny * peg.r, "#fef08a", 6);
-              playTone(340 + (i % 7) * 65, 0.045, "triangle", 0.07);
+              playTone(360 + (i % 7) * 70, 0.055, "triangle", 0.18);
             }
           }
         }
@@ -2175,15 +2304,15 @@
       if (y >= 214) break;
     }
 
-    const droppedItem = tray[landLane].pop();
+    const pushedOffItem = tray[landLane][4];
     let newBackItem = "COIN";
 
     if (trancheRemaining > 0 && elixirPool >= TRANCHE_UNIT_PRICE) {
       newBackItem = "ELIXIR";
-      playTone(880, 0.25, "sine", 0.14);
+      playTone(880, 0.22, "sine", 0.2);
     } else if (hsbiPool >= HSBI_UNIT_COST && totalDrops % 7 === 0) {
       newBackItem = "HSBI";
-      playTone(620, 0.14, "sine", 0.1);
+      playTone(620, 0.14, "sine", 0.17);
     } else if (hivePool >= HIVE_REBATE_COST && totalDrops % 5 === 0) {
       newBackItem = "HIVE";
     } else if (totalDrops % 11 === 0) {
@@ -2191,28 +2320,31 @@
     } else if (totalDrops % 17 === 0) {
       newBackItem = "BONUS2";
     }
-    tray[landLane].unshift(newBackItem);
 
-    if (droppedItem && droppedItem !== "COIN") {
+    await animateRowPush(landLane, newBackItem);
+
+    if (pushedOffItem && pushedOffItem !== "COIN") {
+      await animateCupDrop(pushedOffItem, landLane);
+
       const user = currentUser === "guest" ? "demo_player" : currentUser;
-      let finalItem = droppedItem;
+      let finalItem = pushedOffItem;
 
       if (!sandboxActive) {
-        if (droppedItem === "HSBI") {
+        if (pushedOffItem === "HSBI") {
           if (hsbiPool >= HSBI_UNIT_COST) {
             hsbiPool -= HSBI_UNIT_COST;
             pendingPayouts.push({ user, prize: "HSBI", note: "1.000 HIVE → @steembasicincome (funded)" });
           } else {
             finalItem = "BONUS2";
           }
-        } else if (droppedItem === "HIVE") {
+        } else if (pushedOffItem === "HIVE") {
           if (hivePool >= HIVE_REBATE_COST) {
             hivePool -= HIVE_REBATE_COST;
             pendingPayouts.push({ user, prize: "HIVE", note: "0.250 HIVE rebate (funded)" });
           } else {
             finalItem = "BONUS2";
           }
-        } else if (droppedItem === "ELIXIR") {
+        } else if (pushedOffItem === "ELIXIR") {
           await syncTranchePrice();
           if (trancheRemaining > 0 && elixirPool >= TRANCHE_UNIT_PRICE) {
             elixirPool -= TRANCHE_UNIT_PRICE;
@@ -2244,7 +2376,6 @@
       }
 
       playWinSound(finalItem);
-      spawnBurst(targetLaneX, 460, (COIN_THEMES[finalItem] || COIN_THEMES.COIN).hi, 24);
 
       if (finalItem === "BONUS2") {
         if (!sandboxActive) {
@@ -2253,7 +2384,7 @@
         } else {
           sandboxPrizes.BONUS2 += 1;
         }
-        log(`🎉 <strong>@${user}</strong> won <strong>+2 Free Plays</strong>${droppedItem !== finalItem ? " (reserve refill)" : ""}${sandboxActive ? " (Sandbox)" : ""}!`);
+        log(`🎉 <strong>@${user}</strong> won <strong>+2 Free Plays</strong>${pushedOffItem !== finalItem ? " (reserve refill)" : ""}${sandboxActive ? " (Sandbox)" : ""}!`);
         showPrizePopup("BONUS2", user, sandboxActive);
       } else if (finalItem === "CURATION") {
         if (!sandboxActive) {
