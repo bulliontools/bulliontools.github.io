@@ -1191,14 +1191,22 @@
           if (!window.hive_keychain) {
             return resolve({ ok: false, error: "Please open or install Hive Keychain to sign this." });
           }
+          const cleanSigner = normalizeAccount(signer);
+          if (!cleanSigner) {
+            return resolve({ ok: false, error: "Sign in with Hive Keychain first." });
+          }
           const jsonStr = typeof jsonObj === "string" ? jsonObj : JSON.stringify(jsonObj);
           state.busy = true;
           let settled = false;
+          const timer = setTimeout(() => {
+            finish({ success: false, message: "Keychain timed out. Please try again." });
+          }, 60000);
           const finish = (res) => {
             if (settled) return;
             settled = true;
+            clearTimeout(timer);
             state.busy = false;
-            if (!res || res.success === false) {
+            if (!res || res.success !== true) {
               return resolve({
                 ok: false,
                 error: res?.message || res?.error || "Action cancelled."
@@ -1208,7 +1216,7 @@
           };
           try {
             window.hive_keychain.requestCustomJson(
-              signer,
+              cleanSigner,
               id,
               auth,
               jsonStr,
@@ -3146,7 +3154,9 @@
         // STEP 2: Log In-House Ledger on Hive L1
         const logBtn = e.target.closest("button[data-log-ledger]");
         if (logBtn) {
-          if (state.busy) return;
+          if (state.busy) {
+            return toast("A Keychain prompt is already open. Finish or cancel it first.", true);
+          }
           if (!canManage(state.user)) {
             return toast("Host sign-in required.", true);
           }
@@ -3201,16 +3211,23 @@
 
         // STEP 1: Fulfill Sale on Hive-Engine
         const btn = e.target.closest("button[data-buyer]");
-        if (!btn || state.busy) return;
+        if (!btn) return;
+        if (state.busy) {
+          return toast("A Keychain prompt is already open. Finish or cancel it first.", true);
+        }
         const { buyer, qty, tx, code } = btn.dataset;
-        if (!code) return;
+        if (!code) return toast("Order is missing an order code.", true);
 
         if (!canSetSales(state.user)) {
           return toast("Only authorized sales admins can send DUO payouts.", true);
         }
 
         const treasury = normalizeAccount(state.config.treasury || TOKEN_ISSUER);
+        const signer = normalizeAccount(state.user);
         const sendQty = num(qty);
+        if (sendQty <= 0) {
+          return toast("Order quantity must be greater than 0.", true);
+        }
         const qtyStr = floorP(sendQty, state.precision).toFixed(state.precision);
         const cleanTx = normalizeTx(tx);
 
@@ -3243,7 +3260,7 @@
             order_code: code,
             tx_id: cleanTx
           }, `Fulfill ${code} for @${buyer}`, {
-            signer: state.user,
+            signer,
             auth: "Active",
             forceBroadcastL1: true,
             deferResyncMs: 12000
@@ -3257,7 +3274,7 @@
         }
 
         // ALWAYS send Hive-Engine token transfer FIRST in both "live" and "l1" backup modes
-        const heRes = await sendHiveEngineToken(state.user, {
+        const heRes = await sendHiveEngineToken(signer, {
           buyer,
           qtyStr,
           code,
@@ -3273,12 +3290,11 @@
           code,
           tx: cleanTx,
           heTxId: normalizeTx(heRes.txId),
-          treasury
+          treasury: signer
         });
         savePendingLedgerFills();
-        markOrderFulfilled(cleanTx, code, false);
         renderQueue();
-        toast(`Step 1 complete! Now tap "Log Ledger (2/2)" to sign the ledger update.`);
+        toast(`Step 1 complete! Sent ${qtyStr} ${TOKEN_SYMBOL} from @${signer} to @${buyer}. Now tap "Log Ledger (2/2)".`);
       });
 
       $("reconcileAllBtn").addEventListener("click", () => reconcileUnstakes(null));
