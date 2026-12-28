@@ -121,6 +121,9 @@
     border-color: var(--green);
     color: var(--green);
   }
+  .admin-only { display: none !important; }
+  body.is-admin .admin-only { display: inline-flex !important; }
+  body.is-admin .card-actions.admin-only { display: grid !important; }
 
   /* Controls */
   .controls {
@@ -281,12 +284,12 @@
   }
   .card-actions {
     display: grid;
-    grid-template-columns: 1fr auto;
+    grid-template-columns: 1fr;
     gap: 8px;
     margin-top: 6px;
   }
-  .card-actions.single {
-    grid-template-columns: 1fr;
+  body.is-admin .card-actions.has-edit {
+    grid-template-columns: 1fr auto;
   }
   .play-btn {
     background: linear-gradient(180deg, #4ade80 0%, #16a34a 100%);
@@ -308,6 +311,7 @@
     pointer-events: none;
   }
   .edit-thumb-btn {
+    display: none;
     background: var(--panel-2);
     border: 1px solid var(--border);
     color: var(--soft);
@@ -317,6 +321,7 @@
     font-weight: 800;
     cursor: pointer;
   }
+  body.is-admin .edit-thumb-btn { display: inline-flex; align-items: center; }
   .edit-thumb-btn:hover { border-color: var(--elixir-glow); color: var(--text); }
 
   /* Modal */
@@ -365,6 +370,25 @@
     border-radius: 16px;
     color: var(--muted);
   }
+  .toast {
+    position: fixed;
+    bottom: 18px;
+    right: 18px;
+    background: var(--panel);
+    border: 1.5px solid var(--gold);
+    color: var(--text);
+    padding: 10px 14px;
+    border-radius: 12px;
+    font-size: 0.84rem;
+    font-weight: 700;
+    box-shadow: var(--shadow);
+    opacity: 0;
+    transform: translateY(8px);
+    pointer-events: none;
+    transition: opacity 0.18s, transform 0.18s;
+    z-index: 80;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
 </style>
 </head>
 <body>
@@ -377,8 +401,9 @@
       <div class="actions">
         <button id="themeBtn" class="btn" type="button">Light</button>
         <button id="keychainBtn" class="btn keychain" type="button">Connect Keychain</button>
-        <button id="addGameBtn" class="btn primary" type="button">+ Add Game</button>
-        <button id="manageJsonBtn" class="btn" type="button">Catalog JSON</button>
+        <button id="logoutBtn" class="btn admin-only" type="button">Sign Out</button>
+        <button id="addGameBtn" class="btn primary admin-only" type="button">+ Add Game</button>
+        <button id="manageJsonBtn" class="btn admin-only" type="button">Catalog JSON</button>
       </div>
     </header>
 
@@ -457,10 +482,14 @@
     </div>
   </div>
 
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
 <script>
 (() => {
   const STORAGE_KEY = "nectar_arcade_catalog_v2";
   const THEME_KEY = "nectar_arcade_theme_v1";
+  const SESSION_KEY = "nectar_arcade_keychain_session_v1";
+  const ADMIN_ACCOUNTS = new Set(["bulliontools", "nectarbytes"]);
 
   function makeSvgPromo(title, subtitle, accentA, accentB) {
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">
@@ -531,13 +560,15 @@
   let games = loadGames();
   let activeCategory = "all";
   let searchQuery = "";
-  let keyUser = "";
+  let session = loadSession(); // { user, verified }
 
   const gridEl = document.getElementById("gameGrid");
   const searchInput = document.getElementById("searchInput");
   const filterBar = document.getElementById("filterBar");
   const themeBtn = document.getElementById("themeBtn");
   const keychainBtn = document.getElementById("keychainBtn");
+  const logoutBtn = document.getElementById("logoutBtn");
+  const toastEl = document.getElementById("toast");
 
   const gameModal = document.getElementById("gameModal");
   const gameModalTitle = document.getElementById("gameModalTitle");
@@ -553,6 +584,48 @@
 
   const jsonModal = document.getElementById("jsonModal");
   const jsonTextarea = document.getElementById("jsonTextarea");
+
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add("show");
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => toastEl.classList.remove("show"), 2800);
+  }
+
+  function isAdmin() {
+    return Boolean(session?.user && session?.verified && ADMIN_ACCOUNTS.has(session.user));
+  }
+
+  function loadSession() {
+    try {
+      const parsed = JSON.parse(sessionStorage.getItem(SESSION_KEY) || "null");
+      if (parsed && typeof parsed.user === "string") return parsed;
+    } catch {}
+    return { user: "", verified: false };
+  }
+
+  function saveSession() {
+    try {
+      if (session?.user) sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+      else sessionStorage.removeItem(SESSION_KEY);
+    } catch {}
+  }
+
+  function syncAuthUI() {
+    const admin = isAdmin();
+    document.body.classList.toggle("is-admin", admin);
+    if (session?.user) {
+      keychainBtn.textContent = admin ? `@${session.user} • Admin` : `@${session.user}`;
+      keychainBtn.classList.add("connected");
+    } else {
+      keychainBtn.textContent = "Connect Keychain";
+      keychainBtn.classList.remove("connected");
+    }
+    if (!admin) {
+      gameModal.classList.remove("open");
+      jsonModal.classList.remove("open");
+    }
+  }
 
   function loadGames() {
     try {
@@ -586,14 +659,15 @@
       return;
     }
 
+    const admin = isAdmin();
     gridEl.innerHTML = filtered.map(g => {
       const isSoon = Boolean(g.comingSoon) || !g.url;
       const chipsHtml = (g.chips || []).map(c => `<span class="meta-chip">${escapeHtml(c)}</span>`).join("");
       const actionHtml = isSoon
-        ? `<div class="card-actions single"><span class="play-btn disabled">Coming Soon</span></div>`
-        : `<div class="card-actions">
+        ? `<div class="card-actions"><span class="play-btn disabled">Coming Soon</span></div>`
+        : `<div class="card-actions ${admin ? "has-edit" : ""}">
              <a class="play-btn" href="${escapeAttr(g.url)}">Play Now</a>
-             <button class="edit-thumb-btn" type="button" data-edit="${escapeAttr(g.id)}">Edit / Promo</button>
+             <button class="edit-thumb-btn admin-only" type="button" data-edit="${escapeAttr(g.id)}">Edit / Promo</button>
            </div>`;
       return `
         <article class="card ${isSoon ? "coming-soon" : ""}">
@@ -613,11 +687,15 @@
     }).join("");
 
     gridEl.querySelectorAll("[data-edit]").forEach(btn => {
-      btn.addEventListener("click", () => openGameModal(btn.dataset.edit));
+      btn.addEventListener("click", () => {
+        if (!isAdmin()) return showToast("Admin Keychain login required.");
+        openGameModal(btn.dataset.edit);
+      });
     });
   }
 
   function openGameModal(id = "") {
+    if (!isAdmin()) return showToast("Admin Keychain login required.");
     gameFileInput.value = "";
     if (id) {
       const g = games.find(item => item.id === id);
@@ -645,6 +723,7 @@
 
   gameForm.addEventListener("submit", async e => {
     e.preventDefault();
+    if (!isAdmin()) return showToast("Admin Keychain login required.");
     const existingId = gameIdInput.value;
     const existing = games.find(g => g.id === existingId);
 
@@ -685,17 +764,20 @@
     saveGames();
     render();
     gameModal.classList.remove("open");
+    showToast("Catalog saved.");
   });
 
   document.getElementById("addGameBtn").addEventListener("click", () => openGameModal(""));
   document.getElementById("closeGameModal").addEventListener("click", () => gameModal.classList.remove("open"));
 
   document.getElementById("manageJsonBtn").addEventListener("click", () => {
+    if (!isAdmin()) return showToast("Admin Keychain login required.");
     jsonTextarea.value = JSON.stringify(games, null, 2);
     jsonModal.classList.add("open");
   });
   document.getElementById("closeJsonModal").addEventListener("click", () => jsonModal.classList.remove("open"));
   document.getElementById("applyJsonBtn").addEventListener("click", () => {
+    if (!isAdmin()) return showToast("Admin Keychain login required.");
     try {
       const parsed = JSON.parse(jsonTextarea.value);
       if (!Array.isArray(parsed)) throw new Error("Must be an array");
@@ -703,15 +785,18 @@
       saveGames();
       render();
       jsonModal.classList.remove("open");
+      showToast("JSON applied.");
     } catch (err) {
       alert("Invalid JSON: " + err.message);
     }
   });
   document.getElementById("resetCatalogBtn").addEventListener("click", () => {
+    if (!isAdmin()) return showToast("Admin Keychain login required.");
     games = DEFAULT_GAMES.map(g => ({ ...g }));
     saveGames();
     jsonTextarea.value = JSON.stringify(games, null, 2);
     render();
+    showToast("Catalog reset to defaults.");
   });
 
   searchInput.addEventListener("input", () => { searchQuery = searchInput.value; render(); });
@@ -728,22 +813,46 @@
     applyTheme(document.body.classList.contains("light") ? "dark" : "light");
   });
 
+  logoutBtn.addEventListener("click", () => {
+    session = { user: "", verified: false };
+    saveSession();
+    syncAuthUI();
+    render();
+    showToast("Signed out.");
+  });
+
   keychainBtn.addEventListener("click", () => {
-    const user = (prompt("Enter Hive username for Keychain sign-in:", keyUser || "bulliontools") || "").trim().toLowerCase().replace(/^@/, "");
+    const raw = prompt("Enter Hive username for Keychain sign-in:", session.user || "bulliontools");
+    const user = (raw || "").trim().toLowerCase().replace(/^@/, "");
     if (!user) return;
-    if (window.hive_keychain?.requestSignBuffer) {
-      window.hive_keychain.requestSignBuffer(user, JSON.stringify({ app: "nectar-arcade", user, ts: Date.now() }), "Posting", res => {
-        if (res?.success) {
-          keyUser = user;
-          keychainBtn.textContent = `@${user}`;
-          keychainBtn.classList.add("connected");
-        }
-      });
-    } else {
-      keyUser = user;
-      keychainBtn.textContent = `@${user}`;
-      keychainBtn.classList.add("connected");
+
+    if (!window.hive_keychain || typeof window.hive_keychain.requestSignBuffer !== "function") {
+      session = { user: "", verified: false };
+      saveSession();
+      syncAuthUI();
+      render();
+      showToast("Hive Keychain extension/browser is required to verify login.");
+      return;
     }
+
+    const challenge = JSON.stringify({
+      app: "nectar-arcade-admin",
+      user,
+      ts: Date.now()
+    });
+
+    window.hive_keychain.requestSignBuffer(user, challenge, "Posting", res => {
+      if (res && res.success) {
+        const verifiedAdmin = ADMIN_ACCOUNTS.has(user);
+        session = { user, verified: verifiedAdmin };
+        saveSession();
+        syncAuthUI();
+        render();
+        showToast(verifiedAdmin ? `Admin access enabled for @${user}.` : `Signed in as @${user}.`);
+      } else {
+        showToast(res?.message || "Keychain signature cancelled.");
+      }
+    });
   });
 
   function escapeHtml(s) {
@@ -754,6 +863,7 @@
   }
 
   applyTheme(localStorage.getItem(THEME_KEY) || "dark");
+  syncAuthUI();
   render();
 })();
 </script>
