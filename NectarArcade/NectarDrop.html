@@ -676,8 +676,8 @@
     <button type="button" class="legend-item" data-rule="1 ELIXIR: Syncs @nectarbytes's live tranche price, buys via memo, and queues payout.">
       <i class="dot" style="background:#a855f7"></i>1 ELIXIR
     </button>
-    <button type="button" class="legend-item" data-rule="VOTE (100% Upvote): Submit a &lt;24h Hive post via Keychain for a 100% @nectarbytes vote (0 HIVE cost).">
-      <i class="dot" style="background:#38bdf8"></i>VOTE (100% Upvote)
+    <button type="button" class="legend-item" data-rule="VOTE (100% Upvote): Capped at 5 coins per 24h; submit a &lt;24h Hive post via Keychain for a 100% @nectarbytes vote.">
+      <i class="dot" style="background:#38bdf8"></i>VOTE (5/24h)
     </button>
     <button type="button" class="legend-item" data-rule="+2 Plays: Credits +2 extra plays immediately in your session.">
       <i class="dot" style="background:#22c55e"></i>+2 Plays
@@ -689,7 +689,7 @@
 
   <div class="status-row">
     <span>HSBI Pool: <strong id="hsbiCount">5.00 HIVE</strong></span>
-    <span>VOTE Vouchers: <strong id="voteCount">0</strong></span>
+    <span>VOTE (24h): <strong id="voteCount">0/5</strong></span>
     <span>Referrals: <strong id="refCount">0</strong></span>
   </div>
 
@@ -703,7 +703,7 @@
       <input id="voteUrlInput" class="redeem-input" type="url" placeholder="https://peakd.com/@user/post-slug" />
       <button id="redeemVoteBtn" class="redeem-btn" disabled>Redeem</button>
     </div>
-    <div id="redeemMsg" class="redeem-msg">Win a VOTE coin to submit a post link via Keychain.</div>
+    <div id="redeemMsg" class="redeem-msg">Win a VOTE coin (max 5 per 24h) to submit a post link via Keychain.</div>
   </div>
 
   <div id="eventLog" class="log">Ready! Seeded 10 HIVE reserves are held on @bulliontools; syncing live @nectarbytes ELIXIR tranche price.</div>
@@ -773,6 +773,11 @@
   const FALLBACK_TRANCHE_PRICE = 2.00;
   const MAX_POST_AGE_HOURS = 24;
 
+  // 24-hour VOTE coin award cap
+  const VOTE_WINDOW_MS = 24 * 60 * 60 * 1000;
+  const VOTE_DAILY_CAP = 5;
+  const VOTE_STORAGE_KEY = "nectardrop_vote_awards_24h";
+
   // === STATE ===
   let TRANCHE_UNIT_PRICE = FALLBACK_TRANCHE_PRICE;
   let trancheRemaining = 12;
@@ -806,6 +811,7 @@
   const verifiedMemoIds = new Set();
 
   let voteVouchers = [];
+  let voteAwardTimestamps = loadVoteAwardTimestamps();
   const usedVoucherIds = new Set();
   let pendingPayouts = [];
   let pendingVoteClaims = [];
@@ -822,6 +828,56 @@
     [null, "COIN", "COIN", "CURATION", "COIN"]
   ];
 
+  // === 24H VOTE COIN CAP HELPERS ===
+  function loadVoteAwardTimestamps() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(VOTE_STORAGE_KEY) || "[]");
+      if (!Array.isArray(raw)) return [];
+      const cutoff = Date.now() - VOTE_WINDOW_MS;
+      return raw.map(Number).filter(ts => Number.isFinite(ts) && ts > cutoff);
+    } catch {
+      return [];
+    }
+  }
+
+  function saveVoteAwardTimestamps() {
+    try {
+      localStorage.setItem(VOTE_STORAGE_KEY, JSON.stringify(voteAwardTimestamps));
+    } catch {}
+  }
+
+  function pruneVoteAwards(now = Date.now()) {
+    const cutoff = now - VOTE_WINDOW_MS;
+    voteAwardTimestamps = voteAwardTimestamps.filter(ts => ts > cutoff);
+    saveVoteAwardTimestamps();
+    return voteAwardTimestamps.length;
+  }
+
+  function getVotesAwardedIn24h(now = Date.now()) {
+    return pruneVoteAwards(now);
+  }
+
+  function canAwardVoteCoin(now = Date.now()) {
+    return getVotesAwardedIn24h(now) < VOTE_DAILY_CAP;
+  }
+
+  function recordVoteCoinAward(now = Date.now()) {
+    pruneVoteAwards(now);
+    voteAwardTimestamps.push(now);
+    saveVoteAwardTimestamps();
+  }
+
+  function getVoteResetText(now = Date.now()) {
+    pruneVoteAwards(now);
+    if (voteAwardTimestamps.length === 0) return "ready";
+    const oldest = Math.min(...voteAwardTimestamps);
+    const remainingMs = Math.max(0, oldest + VOTE_WINDOW_MS - now);
+    const mins = Math.ceil(remainingMs / 60000);
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return hrs > 0 ? `${hrs}h ${remMins}m` : `${remMins}m`;
+  }
+
   async function sha256(str) {
     const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(str));
     return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, "0")).join("");
@@ -833,6 +889,11 @@
     const prefix = username.replace(/[^a-z0-9]/gi, "").slice(0, 4).toUpperCase();
     const code = `ND-${prefix}-${hash.slice(0, 4).toUpperCase()}`;
     refCodeMap[code] = username;
+    try {
+      const saved = JSON.parse(localStorage.getItem("nectardrop_ref_map") || "{}");
+      saved[code] = username;
+      localStorage.setItem("nectardrop_ref_map", JSON.stringify(saved));
+    } catch {}
     return code;
   }
 
@@ -1696,20 +1757,20 @@
     redeemMsg.className = `redeem-msg ${type}`;
   }
 
-  function showPrizePopup(item, user, sandbox) {
+  function showPrizePopup(item, user, sandbox, noteOverride = "") {
     const themes = {
       HIVE:     { bg: "linear-gradient(135deg,#ff8fa3,#e31337)", color: "#fff", mark: "HIVE", title: "0.25 HIVE DROPPED!", sub: `@${user} queued a 0.250 HIVE rebate payout.` },
       HSBI:     { bg: "linear-gradient(135deg,#99f6e4,#14b8a6)", color: "#072e2a", mark: "HSBI", title: "1 HSBI DROPPED!", sub: `@${user} queued a 1.000 HIVE transfer to @steembasicincome.` },
       ELIXIR:   { bg: "linear-gradient(135deg,#e9d5ff,#9333ea)", color: "#fff", mark: "✦",    title: "ELIXIR JACKPOT!", sub: `@bulliontools buys 1 ELIXIR from @nectarbytes.` },
       CURATION: { bg: "linear-gradient(135deg,#bae6fd,#0284c7)", color: "#061826", mark: "▲",    title: "VOTE VOUCHER WON!", sub: `@${user} earned a 100% @nectarbytes upvote voucher (<24h post).` },
-      BONUS2:   { bg: "linear-gradient(135deg,#bbf7d0,#16a34a)", color: "#052e16", mark: "+2",   title: "+2 FREE PLAYS!", sub: `@${user} credited +2 extra plays immediately.` }
+      BONUS2:   { bg: "linear-gradient(135deg,#bbf7d0,#16a34a)", color: "#052e16", mark: "+2",   title: "+2 FREE PLAYS!", sub: noteOverride || `@${user} credited +2 extra plays immediately.` }
     };
     const t = themes[item] || themes.HIVE;
     prizeHero.style.background = t.bg;
     prizeHero.style.color = t.color;
     prizeHero.textContent = t.mark;
     prizeModalTitle.textContent = sandbox ? `[SANDBOX] ${t.title}` : t.title;
-    prizeModalSub.textContent = sandbox ? `${t.sub} (No real payout queued.)` : t.sub;
+    prizeModalSub.textContent = sandbox ? `${t.sub} (No real payout queued.)` : (noteOverride || t.sub);
     prizeActionBtn.style.display = (item === "CURATION" && !sandbox) ? "inline-block" : "none";
     prizeModal.classList.add("open");
   }
@@ -1729,6 +1790,7 @@
   }
 
   function updatePrizeTracker() {
+    const votes24h = getVotesAwardedIn24h();
     const hiveCnt = sandboxActive ? sandboxPrizes.HIVE : pendingPayouts.filter(p => p.prize === "HIVE").length;
     const hsbiCnt = sandboxActive ? sandboxPrizes.HSBI : pendingPayouts.filter(p => p.prize === "HSBI").length;
     const elixirCnt = sandboxActive ? sandboxPrizes.ELIXIR : pendingPayouts.filter(p => p.prize === "ELIXIR").length;
@@ -1738,7 +1800,7 @@
     cntHive.textContent = hiveCnt;
     cntHsbi.textContent = hsbiCnt;
     cntElixir.textContent = elixirCnt;
-    cntVote.textContent = voteCnt;
+    cntVote.textContent = `${voteCnt} (${votes24h}/${VOTE_DAILY_CAP})`;
     cntBonus.textContent = bonusCnt;
 
     document.getElementById("pillHive").classList.toggle("has-win", hiveCnt > 0);
@@ -1750,7 +1812,7 @@
     const totalSandboxWins = hiveCnt + hsbiCnt + elixirCnt + voteCnt + bonusCnt;
     prizeTrackerSummary.textContent = sandboxActive
       ? `${totalSandboxWins} test drops (not queued)`
-      : `${pendingPayouts.length} queued • ${voteCnt} vouchers`;
+      : `${pendingPayouts.length} queued • VOTE ${votes24h}/${VOTE_DAILY_CAP} (24h)`;
   }
 
   function updateHUD() {
@@ -1811,8 +1873,9 @@
       });
     }
 
+    const votes24h = getVotesAwardedIn24h();
     hsbiCount.textContent = `${hsbiPool.toFixed(2)} HIVE`;
-    voteCountEl.textContent = `${voteVouchers.length}`;
+    voteCountEl.textContent = `${votes24h}/${VOTE_DAILY_CAP}`;
     voucherBadge.textContent = `${voteVouchers.length} available`;
     redeemVoteBtn.disabled = voteVouchers.length === 0 || sandboxActive;
     refCountEl.textContent = `${creditedReferrees.size}`;
@@ -2315,10 +2378,12 @@
     updateHUD();
 
     try {
-      housePool += COST_PER_PLAY * SPLIT.house;
-      hivePool += COST_PER_PLAY * SPLIT.hive;
-      hsbiPool += COST_PER_PLAY * SPLIT.hsbi;
-      elixirPool += COST_PER_PLAY * SPLIT.elixir;
+      if (!sandboxActive) {
+        housePool += COST_PER_PLAY * SPLIT.house;
+        hivePool += COST_PER_PLAY * SPLIT.hive;
+        hsbiPool += COST_PER_PLAY * SPLIT.hsbi;
+        elixirPool += COST_PER_PLAY * SPLIT.elixir;
+      }
 
       const fakeBlockHash = Math.random().toString(16).slice(2) + totalDrops;
       const hash = await sha256(`${fakeBlockHash}:${slotIdx}`);
@@ -2407,7 +2472,7 @@
       const pushedOffItem = tray[landLane][4];
       let newBackItem = "COIN";
 
-      if (trancheRemaining > 0 && elixirPool >= TRANCHE_UNIT_PRICE) {
+      if (!sandboxActive && trancheRemaining > 0 && elixirPool >= TRANCHE_UNIT_PRICE) {
         newBackItem = "ELIXIR";
         playTone(880, 0.22, "sine", 0.2);
       } else if (hsbiPool >= HSBI_UNIT_COST && totalDrops % 7 === 0) {
@@ -2415,7 +2480,7 @@
         playTone(620, 0.14, "sine", 0.17);
       } else if (hivePool >= HIVE_REBATE_COST && totalDrops % 5 === 0) {
         newBackItem = "HIVE";
-      } else if (totalDrops % 11 === 0) {
+      } else if (totalDrops % 11 === 0 && canAwardVoteCoin()) {
         newBackItem = "CURATION";
       } else if (totalDrops % 17 === 0) {
         newBackItem = "BONUS2";
@@ -2428,6 +2493,7 @@
 
         const user = currentUser === "guest" ? "demo_player" : currentUser;
         let finalItem = pushedOffItem;
+        let popupNote = "";
 
         if (!sandboxActive) {
           if (pushedOffItem === "HSBI") {
@@ -2472,6 +2538,11 @@
             } else {
               finalItem = "BONUS2";
             }
+          } else if (pushedOffItem === "CURATION") {
+            if (!canAwardVoteCoin()) {
+              finalItem = "BONUS2";
+              popupNote = `24h VOTE cap (${VOTE_DAILY_CAP}/${VOTE_DAILY_CAP}) reached — credited +2 Free Plays instead (resets in ${getVoteResetText()}).`;
+            }
           }
         }
 
@@ -2484,13 +2555,15 @@
           } else {
             sandboxPrizes.BONUS2 += 1;
           }
-          log(`🎉 <strong>@${user}</strong> won <strong>+2 Free Plays</strong>${pushedOffItem !== finalItem ? " (reserve refill)" : ""}${sandboxActive ? " (Sandbox)" : ""}!`);
-          showPrizePopup("BONUS2", user, sandboxActive);
+          log(`🎉 <strong>@${user}</strong> won <strong>+2 Free Plays</strong>${pushedOffItem !== finalItem ? (pushedOffItem === "CURATION" ? " (24h VOTE cap reached)" : " (reserve refill)") : ""}${sandboxActive ? " (Sandbox)" : ""}!`);
+          showPrizePopup("BONUS2", user, sandboxActive, popupNote);
         } else if (finalItem === "CURATION") {
           if (!sandboxActive) {
+            recordVoteCoinAward();
             const vid = `vote_${Date.now().toString(36)}_${totalDrops}`;
             voteVouchers.push({ id: vid, createdAt: Date.now() });
-            log(`🎟️ <strong>@${user}</strong> won a <strong>VOTE voucher</strong> (<code>${vid}</code>) — submit a &lt;24h post below!`);
+            const votes24h = getVotesAwardedIn24h();
+            log(`🎟️ <strong>@${user}</strong> won a <strong>VOTE voucher</strong> (<code>${vid}</code>, ${votes24h}/${VOTE_DAILY_CAP} in 24h) — submit a &lt;24h post below!`);
           } else {
             sandboxPrizes.CURATION += 1;
             log(`🧪 [Sandbox] Tracked <strong>VOTE voucher</strong> in test tracker.`);
@@ -2586,7 +2659,9 @@
       const refMatch = memoToUse.match(/:ref:(ND-[A-Z0-9]{1,4}-[A-F0-9]{4})/);
       if (refMatch && currentUser !== "guest" && !creditedReferrees.has(currentUser)) {
         const code = refMatch[1];
-        const referrer = refCodeMap[code] || code;
+        let savedMap = {};
+        try { savedMap = JSON.parse(localStorage.getItem("nectardrop_ref_map") || "{}"); } catch {}
+        const referrer = refCodeMap[code] || savedMap[code] || code;
         if (referrer !== currentUser) {
           creditedReferrees.add(currentUser);
           pendingPayouts.push({
@@ -2629,6 +2704,7 @@
     for (let i = 0; i < 4; i++) {
       if (!sandboxActive && playsAvailable <= 0) break;
       await dropCoin(Math.floor(Math.random() * 5));
+      if (i < 3) await new Promise(res => setTimeout(res, 120));
     }
   });
 
@@ -2662,6 +2738,7 @@
         loginBtn.textContent = `@${currentUser}`;
         loginBtn.classList.toggle("admin", ADMIN_ACCOUNTS.includes(currentUser));
         generateMemoId();
+        updateHUD();
         fetchStakedElixir(currentUser);
       } else {
         keychainVerified = false;
@@ -2678,7 +2755,7 @@
     const ops = chainItems.map(p => {
       if (p.prize === "TRANCHE_BUY") {
         return ["transfer", {
-          from: SANDBOX_ACCOUNT,
+          from: currentUser,
           to: ELIXIR_SELLER_ACCOUNT,
           amount: `${p.amount} HIVE`,
           memo: p.memo
@@ -2710,6 +2787,7 @@
     if (window.hive_keychain) {
       window.hive_keychain.requestBroadcast(currentUser, ops, "Active", res => {
         if (res.success) { clearSent(); log("✅ Broadcasted payout & tranche ops."); }
+        else { log("❌ Payout broadcast cancelled or failed."); }
       });
     } else {
       clearSent();
@@ -2747,9 +2825,15 @@
   };
   document.getElementById("simVoteBtn").onclick = () => {
     if (sandboxActive) { log("🧪 Exit Sandbox to test real VOTE voucher submission."); return; }
+    if (!canAwardVoteCoin()) {
+      setRedeemMsg(`24h VOTE cap (${VOTE_DAILY_CAP}/${VOTE_DAILY_CAP}) reached. Resets in ${getVoteResetText()}.`, "err");
+      updateHUD();
+      return;
+    }
+    recordVoteCoinAward();
     const vid = `vote_demo_${Date.now().toString(36).slice(-4)}`;
     voteVouchers.push({ id: vid, createdAt: Date.now() });
-    setRedeemMsg(`Added voucher ${vid}. Paste a <24h Hive post URL.`, "ok");
+    setRedeemMsg(`Added voucher ${vid} (${getVotesAwardedIn24h()}/${VOTE_DAILY_CAP} in 24h). Paste a <24h Hive post URL.`, "ok");
     updateHUD();
   };
 
