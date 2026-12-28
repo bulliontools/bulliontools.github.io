@@ -922,18 +922,27 @@
     return { price: TRANCHE_UNIT_PRICE, remaining: trancheRemaining, source: trancheSource };
   }
 
-  // === AUDIO ENGINE (CHIPTUNE-LEANING PIXELATED SYNTH LOOP + AUDIBLE ELECTRIC GUITAR + SFX) ===
+  // === AUDIO ENGINE (LOOKAHEAD SCHEDULER + LEGATO GLIDE + SHARED BUS + SFX) ===
   let audioCtx = null;
+  let bgmBus = null;
+  let bgmCompressor = null;
   let bgmEnabled = true;
   let sfxEnabled = true;
   let bgmTimer = null;
   let bgmStep = 0;
+  let nextStepTime = 0;
   let noiseBuffer = null;
 
-  const GROOVE_BPM = 108; // balanced arcade pace between 98 and 116
-  const GROOVE_STEP_MS = Math.round((60 / GROOVE_BPM / 4) * 1000);
+  // Persistent legato voices for smooth note-to-note transitions
+  let bassVoice = null;
+  let leadVoice = null;
+  let guitarLeadVoice = null;
 
-  // Tightened octave synth-bass (Am -> F -> C -> G)
+  const GROOVE_BPM = 108;
+  const STEP_SEC = 60 / GROOVE_BPM / 4;
+  const LOOKAHEAD_SEC = 0.16;
+  const SCHEDULER_POLL_MS = 35;
+
   const GROOVE_BASS_HZ = [
     110.00, 220.00, 110.00, 220.00, 110.00, 220.00, 110.00, 196.00,
     87.31,  174.61, 87.31,  174.61, 87.31,  174.61, 87.31,  164.81,
@@ -941,7 +950,6 @@
     98.00,  196.00, 98.00,  196.00, 98.00,  196.00, 110.00, 123.47
   ];
 
-  // Crisp 16th-note chiptune/pixelated lead phrasing (slightly tucked so guitar breathes)
   const GROOVE_LEAD_HZ = [
     659.25, 0,      880.00, 783.99, 659.25, 0,      659.25, 783.99,
     587.33, 0,      523.25, 587.33, 659.25, 0,      587.33, 0,
@@ -949,7 +957,6 @@
     659.25, 0,      523.25, 587.33, 659.25, 783.99, 659.25, 0
   ];
 
-  // Light harmonic shimmer arpeggio/stabs
   const GROOVE_CHORDS = [
     [220.00, 261.63, 329.63],
     [174.61, 220.00, 261.63],
@@ -957,15 +964,13 @@
     [196.00, 246.94, 293.66]
   ];
 
-  // Electric guitar power chords (root + fifth + octave) per bar
   const GROOVE_GUITAR_CHORDS = [
-    [110.00, 164.81, 220.00], // A5
-    [87.31,  130.81, 174.61], // F5
-    [130.81, 196.00, 261.63], // C5
-    [98.00,  146.83, 196.00]  // G5
+    [110.00, 164.81, 220.00],
+    [87.31,  130.81, 174.61],
+    [130.81, 196.00, 261.63],
+    [98.00,  146.83, 196.00]
   ];
 
-  // Punchy syncopated electric guitar riff accents (32 16th-note steps)
   const GROOVE_GUITAR_RIFF_HZ = [
     220.00, 0, 220.00, 0, 261.63, 0, 329.63, 392.00,
     174.61, 0, 174.61, 0, 220.00, 0, 261.63, 293.66,
@@ -980,60 +985,27 @@
     guitarDriveCurve = new Float32Array(n);
     for (let i = 0; i < n; i++) {
       const x = (i * 2) / n - 1;
-      guitarDriveCurve[i] = Math.tanh(x * 3.6);
+      guitarDriveCurve[i] = Math.tanh(x * 3.1);
     }
     return guitarDriveCurve;
-  }
-
-  function triggerGuitarNote(ctx, now, freq, dur = 0.22, gainPeak = 0.048, palmMute = false) {
-    const shaper = ctx.createWaveShaper();
-    shaper.curve = getGuitarDriveCurve();
-    shaper.oversample = "2x";
-
-    const cab = ctx.createBiquadFilter();
-    cab.type = "peaking";
-    cab.frequency.setValueAtTime(palmMute ? 680 : 1250, now);
-    cab.Q.setValueAtTime(1.4, now);
-    cab.gain.setValueAtTime(palmMute ? 5 : 8, now);
-
-    const tone = ctx.createBiquadFilter();
-    tone.type = "lowpass";
-    tone.frequency.setValueAtTime(palmMute ? 1550 : 3800, now);
-    tone.frequency.exponentialRampToValueAtTime(palmMute ? 520 : 1350, now + dur);
-
-    const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(gainPeak, now + 0.014);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
-
-    shaper.connect(cab);
-    cab.connect(tone);
-    tone.connect(gain);
-    gain.connect(ctx.destination);
-
-    [-11, 0, 11].forEach((detuneCents, idx) => {
-      const osc = ctx.createOscillator();
-      osc.type = idx === 1 ? "sawtooth" : "square";
-      osc.frequency.setValueAtTime(freq, now);
-      osc.detune.setValueAtTime(detuneCents, now);
-      const voiceGain = ctx.createGain();
-      voiceGain.gain.setValueAtTime(idx === 1 ? 0.75 : 0.45, now);
-      osc.connect(voiceGain);
-      voiceGain.connect(shaper);
-      osc.start(now);
-      osc.stop(now + dur + 0.02);
-    });
-  }
-
-  function triggerGuitarPowerChord(ctx, now, notes, dur = 0.42) {
-    notes.forEach((freq, i) => {
-      triggerGuitarNote(ctx, now, freq, dur, i === 0 ? 0.052 : 0.036, false);
-    });
   }
 
   function ensureAudio() {
     if (!audioCtx) {
       audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    }
+    if (!bgmCompressor && audioCtx) {
+      bgmCompressor = audioCtx.createDynamicsCompressor();
+      bgmCompressor.threshold.setValueAtTime(-16, audioCtx.currentTime);
+      bgmCompressor.knee.setValueAtTime(18, audioCtx.currentTime);
+      bgmCompressor.ratio.setValueAtTime(4, audioCtx.currentTime);
+      bgmCompressor.attack.setValueAtTime(0.01, audioCtx.currentTime);
+      bgmCompressor.release.setValueAtTime(0.18, audioCtx.currentTime);
+
+      bgmBus = audioCtx.createGain();
+      bgmBus.gain.setValueAtTime(bgmEnabled ? 0.92 : 0.0001, audioCtx.currentTime);
+      bgmBus.connect(bgmCompressor);
+      bgmCompressor.connect(audioCtx.destination);
     }
     if (!noiseBuffer && audioCtx) {
       const len = Math.floor(audioCtx.sampleRate * 0.2);
@@ -1047,18 +1019,154 @@
     return audioCtx;
   }
 
+  function initLegatoVoices(ctx, now) {
+    if (!bassVoice) {
+      const osc = ctx.createOscillator();
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(110, now);
+      const filter = ctx.createBiquadFilter();
+      filter.type = "lowpass";
+      filter.frequency.setValueAtTime(680, now);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.0001, now);
+      osc.connect(filter);
+      filter.connect(gain);
+      gain.connect(bgmBus);
+      osc.start(now);
+      bassVoice = { osc, filter, gain };
+    }
+    if (!leadVoice) {
+      const osc = ctx.createOscillator();
+      osc.type = "square";
+      osc.frequency.setValueAtTime(659.25, now);
+      const filter = ctx.createBiquadFilter();
+      filter.type = "lowpass";
+      filter.frequency.setValueAtTime(2800, now);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.0001, now);
+      osc.connect(filter);
+      filter.connect(gain);
+      gain.connect(bgmBus);
+      osc.start(now);
+      leadVoice = { osc, filter, gain };
+    }
+    if (!guitarLeadVoice) {
+      const shaper = ctx.createWaveShaper();
+      shaper.curve = getGuitarDriveCurve();
+      shaper.oversample = "2x";
+      const cab = ctx.createBiquadFilter();
+      cab.type = "peaking";
+      cab.frequency.setValueAtTime(1180, now);
+      cab.Q.setValueAtTime(1.2, now);
+      cab.gain.setValueAtTime(6, now);
+      const tone = ctx.createBiquadFilter();
+      tone.type = "lowpass";
+      tone.frequency.setValueAtTime(2900, now);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.0001, now);
+      const oscA = ctx.createOscillator();
+      const oscB = ctx.createOscillator();
+      oscA.type = "sawtooth";
+      oscB.type = "square";
+      oscA.frequency.setValueAtTime(220, now);
+      oscB.frequency.setValueAtTime(220, now);
+      oscB.detune.setValueAtTime(8, now);
+      const mixB = ctx.createGain();
+      mixB.gain.setValueAtTime(0.45, now);
+      oscA.connect(shaper);
+      oscB.connect(mixB);
+      mixB.connect(shaper);
+      shaper.connect(cab);
+      cab.connect(tone);
+      tone.connect(gain);
+      gain.connect(bgmBus);
+      oscA.start(now);
+      oscB.start(now);
+      guitarLeadVoice = { oscA, oscB, tone, gain };
+    }
+  }
+
+  function glideBassStep(now, freq) {
+    if (!bassVoice) return;
+    const { osc, filter, gain } = bassVoice;
+    osc.frequency.setTargetAtTime(freq, now, 0.018);
+    filter.frequency.cancelScheduledValues(now);
+    filter.frequency.setValueAtTime(920, now);
+    filter.frequency.exponentialRampToValueAtTime(420, now + STEP_SEC * 1.35);
+    gain.gain.cancelScheduledValues(now);
+    gain.gain.setTargetAtTime(0.032, now, 0.008);
+    gain.gain.setTargetAtTime(0.014, now + STEP_SEC * 0.65, 0.035);
+  }
+
+  function glideLeadStep(now, freq, isContinuation) {
+    if (!leadVoice) return;
+    const { osc, filter, gain } = leadVoice;
+    if (freq > 0) {
+      osc.frequency.setTargetAtTime(freq, now, isContinuation ? 0.022 : 0.012);
+      filter.frequency.setTargetAtTime(2900, now, 0.015);
+      gain.gain.cancelScheduledValues(now);
+      gain.gain.setTargetAtTime(isContinuation ? 0.012 : 0.015, now, 0.012);
+      gain.gain.setTargetAtTime(0.006, now + STEP_SEC * 0.85, 0.045);
+    } else {
+      gain.gain.setTargetAtTime(0.0008, now, 0.045);
+    }
+  }
+
+  function glideGuitarRiffStep(now, freq, isContinuation) {
+    if (!guitarLeadVoice) return;
+    const { oscA, oscB, tone, gain } = guitarLeadVoice;
+    if (freq > 0) {
+      oscA.frequency.setTargetAtTime(freq, now, isContinuation ? 0.024 : 0.014);
+      oscB.frequency.setTargetAtTime(freq, now, isContinuation ? 0.024 : 0.014);
+      tone.frequency.setTargetAtTime(isContinuation ? 2200 : 3200, now, 0.02);
+      gain.gain.cancelScheduledValues(now);
+      gain.gain.setTargetAtTime(isContinuation ? 0.034 : 0.048, now, 0.015);
+      gain.gain.setTargetAtTime(0.018, now + STEP_SEC * 1.15, 0.06);
+    } else {
+      gain.gain.setTargetAtTime(0.003, now, 0.065);
+    }
+  }
+
+  function triggerGuitarPowerChord(ctx, now, notes, dur = 0.72) {
+    notes.forEach((freq, i) => {
+      const shaper = ctx.createWaveShaper();
+      shaper.curve = getGuitarDriveCurve();
+      const lp = ctx.createBiquadFilter();
+      lp.type = "lowpass";
+      lp.frequency.setValueAtTime(2400, now);
+      lp.frequency.exponentialRampToValueAtTime(750, now + dur);
+      const gain = ctx.createGain();
+      const peak = i === 0 ? 0.038 : 0.025;
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(peak, now + 0.035);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
+
+      const osc = ctx.createOscillator();
+      osc.type = "sawtooth";
+      osc.frequency.setValueAtTime(freq, now);
+      osc.detune.setValueAtTime((i - 1) * 7, now);
+      osc.connect(shaper);
+      shaper.connect(lp);
+      lp.connect(gain);
+      gain.connect(bgmBus);
+      osc.start(now);
+      osc.stop(now + dur + 0.04);
+    });
+  }
+
   function triggerKick(ctx, now) {
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = "sine";
-    osc.frequency.setValueAtTime(132, now);
-    osc.frequency.exponentialRampToValueAtTime(46, now + 0.095);
-    gain.gain.setValueAtTime(0.068, now);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.135);
+    osc.frequency.setValueAtTime(126, now);
+    osc.frequency.exponentialRampToValueAtTime(48, now + 0.11);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(0.065, now + 0.006);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.16);
     osc.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(bgmBus);
     osc.start(now);
-    osc.stop(now + 0.145);
+    osc.stop(now + 0.18);
   }
 
   function triggerSnare(ctx, now) {
@@ -1067,16 +1175,17 @@
     src.buffer = noiseBuffer;
     const bp = ctx.createBiquadFilter();
     bp.type = "bandpass";
-    bp.frequency.setValueAtTime(2050, now);
-    bp.Q.setValueAtTime(1.2, now);
+    bp.frequency.setValueAtTime(1850, now);
+    bp.Q.setValueAtTime(1.0, now);
     const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0.016, now);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.09);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(0.015, now + 0.008);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.12);
     src.connect(bp);
     bp.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(bgmBus);
     src.start(now);
-    src.stop(now + 0.1);
+    src.stop(now + 0.14);
   }
 
   function triggerHat(ctx, now, open = false) {
@@ -1085,16 +1194,17 @@
     src.buffer = noiseBuffer;
     const hp = ctx.createBiquadFilter();
     hp.type = "highpass";
-    hp.frequency.setValueAtTime(open ? 6800 : 8800, now);
+    hp.frequency.setValueAtTime(open ? 6400 : 8400, now);
     const gain = ctx.createGain();
-    const decay = open ? 0.065 : 0.022;
-    gain.gain.setValueAtTime(open ? 0.009 : 0.006, now);
+    const decay = open ? 0.085 : 0.032;
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(open ? 0.008 : 0.005, now + 0.004);
     gain.gain.exponentialRampToValueAtTime(0.0001, now + decay);
     src.connect(hp);
     hp.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(bgmBus);
     src.start(now);
-    src.stop(now + decay + 0.01);
+    src.stop(now + decay + 0.02);
   }
 
   function triggerChordStab(ctx, now, notes) {
@@ -1105,83 +1215,63 @@
       osc.type = "triangle";
       osc.frequency.setValueAtTime(freq * 2, now);
       filter.type = "lowpass";
-      filter.frequency.setValueAtTime(2200, now);
-      gain.gain.setValueAtTime(0.0045, now);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.12);
+      filter.frequency.setValueAtTime(2000, now);
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(0.005, now + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.22);
       osc.connect(filter);
       filter.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(bgmBus);
       osc.start(now);
-      osc.stop(now + 0.13);
+      osc.stop(now + 0.24);
     });
+  }
+
+  function scheduleGrooveStep(ctx, stepIndex, time) {
+    const step = stepIndex % 32;
+    const prevStep = (step + 31) % 32;
+
+    if (step % 4 === 0) triggerKick(ctx, time);
+    if (step % 8 === 4) triggerSnare(ctx, time);
+    if (step % 4 === 2) triggerHat(ctx, time, true);
+    else if (step % 2 === 1) triggerHat(ctx, time, false);
+
+    if (step % 4 === 2) {
+      triggerChordStab(ctx, time, GROOVE_CHORDS[Math.floor(step / 8)]);
+    }
+
+    const barIdx = Math.floor(step / 8);
+    if (step % 8 === 0) {
+      triggerGuitarPowerChord(ctx, time, GROOVE_GUITAR_CHORDS[barIdx], 0.85);
+    }
+
+    glideBassStep(time, GROOVE_BASS_HZ[step]);
+    glideLeadStep(time, GROOVE_LEAD_HZ[step], GROOVE_LEAD_HZ[prevStep] > 0);
+    glideGuitarRiffStep(time, GROOVE_GUITAR_RIFF_HZ[step], GROOVE_GUITAR_RIFF_HZ[prevStep] > 0);
   }
 
   function startBGM() {
     if (!bgmEnabled) return;
     const ctx = ensureAudio();
+    if (bgmBus) {
+      bgmBus.gain.cancelScheduledValues(ctx.currentTime);
+      bgmBus.gain.setTargetAtTime(0.92, ctx.currentTime, 0.05);
+    }
+    initLegatoVoices(ctx, ctx.currentTime);
     if (bgmTimer) return;
+
+    nextStepTime = ctx.currentTime + 0.04;
     bgmTimer = setInterval(() => {
       if (!bgmEnabled || !ctx || ctx.state !== "running") return;
-      const now = ctx.currentTime;
-      const step = bgmStep % 32;
-      bgmStep++;
-
-      if (step % 4 === 0) triggerKick(ctx, now);
-      if (step % 8 === 4) triggerSnare(ctx, now);
-      if (step % 4 === 2) triggerHat(ctx, now, true);
-      else if (step % 2 === 1) triggerHat(ctx, now, false);
-
-      if (step % 4 === 2) {
-        triggerChordStab(ctx, now, GROOVE_CHORDS[Math.floor(step / 8)]);
+      if (nextStepTime < ctx.currentTime - 0.25) {
+        nextStepTime = ctx.currentTime + 0.04;
       }
-
-      // Electric guitar power chords & syncopated riff accents
-      const barIdx = Math.floor(step / 8);
-      if (step % 8 === 0) {
-        triggerGuitarPowerChord(ctx, now, GROOVE_GUITAR_CHORDS[barIdx], 0.48);
-      } else if (step % 16 === 6) {
-        triggerGuitarPowerChord(ctx, now, GROOVE_GUITAR_CHORDS[barIdx], 0.22);
+      while (nextStepTime < ctx.currentTime + LOOKAHEAD_SEC) {
+        scheduleGrooveStep(ctx, bgmStep, nextStepTime);
+        nextStepTime += STEP_SEC;
+        bgmStep = (bgmStep + 1) % 32;
       }
-      const gNote = GROOVE_GUITAR_RIFF_HZ[step];
-      if (gNote > 0) {
-        triggerGuitarNote(ctx, now, gNote, 0.2, 0.045, step % 4 === 2);
-      }
-
-      // Tight octave synth-bass
-      const bassOsc = ctx.createOscillator();
-      const bassFilter = ctx.createBiquadFilter();
-      const bassGain = ctx.createGain();
-      bassOsc.type = "triangle";
-      bassOsc.frequency.setValueAtTime(GROOVE_BASS_HZ[step], now);
-      bassFilter.type = "lowpass";
-      bassFilter.frequency.setValueAtTime(720, now);
-      bassGain.gain.setValueAtTime(0.015, now);
-      bassGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.12);
-      bassOsc.connect(bassFilter);
-      bassFilter.connect(bassGain);
-      bassGain.connect(ctx.destination);
-      bassOsc.start(now);
-      bassOsc.stop(now + 0.13);
-
-      // Bright pulse/square arcade lead hook (tucked slightly under guitar)
-      const leadFreq = GROOVE_LEAD_HZ[step];
-      if (leadFreq > 0) {
-        const leadOsc = ctx.createOscillator();
-        const leadFilter = ctx.createBiquadFilter();
-        const leadGain = ctx.createGain();
-        leadOsc.type = "square";
-        leadOsc.frequency.setValueAtTime(leadFreq, now);
-        leadFilter.type = "lowpass";
-        leadFilter.frequency.setValueAtTime(3200, now);
-        leadGain.gain.setValueAtTime(0.0075, now);
-        leadGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.12);
-        leadOsc.connect(leadFilter);
-        leadFilter.connect(leadGain);
-        leadGain.connect(ctx.destination);
-        leadOsc.start(now);
-        leadOsc.stop(now + 0.13);
-      }
-    }, GROOVE_STEP_MS);
+    }, SCHEDULER_POLL_MS);
   }
 
   function stopBGM() {
@@ -1189,6 +1279,14 @@
       clearInterval(bgmTimer);
       bgmTimer = null;
     }
+    if (audioCtx && bgmBus) {
+      const now = audioCtx.currentTime;
+      bgmBus.gain.cancelScheduledValues(now);
+      bgmBus.gain.setTargetAtTime(0.0001, now, 0.04);
+    }
+    if (audioCtx && bassVoice) bassVoice.gain.gain.setTargetAtTime(0.0001, audioCtx.currentTime, 0.03);
+    if (audioCtx && leadVoice) leadVoice.gain.gain.setTargetAtTime(0.0001, audioCtx.currentTime, 0.03);
+    if (audioCtx && guitarLeadVoice) guitarLeadVoice.gain.gain.setTargetAtTime(0.0001, audioCtx.currentTime, 0.03);
   }
 
   function installAutoplayUnlock() {
@@ -1218,12 +1316,13 @@
       const gain = ctx.createGain();
       osc.type = type;
       osc.frequency.setValueAtTime(freq, start);
-      gain.gain.setValueAtTime(vol, start);
-      gain.gain.exponentialRampToValueAtTime(0.001, start + dur);
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.linearRampToValueAtTime(vol, start + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + dur);
       osc.connect(gain);
       gain.connect(ctx.destination);
       osc.start(start);
-      osc.stop(start + dur + 0.01);
+      osc.stop(start + dur + 0.02);
     } catch {}
   }
 
@@ -1854,7 +1953,6 @@
   }
 
   function drawLaneBarriers(trayTop, trayBottom) {
-    // Plumb vertical lane dividers aligned with the 5 tray lanes
     for (let i = 1; i <= 4; i++) {
       const x = getLaneX(i);
       const postTopY = trayTop - 22;
