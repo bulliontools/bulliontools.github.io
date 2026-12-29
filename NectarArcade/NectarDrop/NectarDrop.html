@@ -1371,7 +1371,7 @@
   let sentNectarMemos = loadSentNectarMemos();
   const sentNectarMemoSet = new Set(sentNectarMemos.map(entry => entry.memo));
 
-  function hasNectarMemoBeenSent(memo) { return sentNectarMemoSet.has(memo); }
+  function hasNectarMemoBeenSent(memo) { return Boolean(memo) && sentNectarMemoSet.has(memo); }
   function recordSentNectarMemo(memo, amountHive, orderCount) {
     if (!memo || sentNectarMemoSet.has(memo)) return;
     sentNectarMemoSet.add(memo);
@@ -1562,10 +1562,14 @@
   function captureIncomingRef() {
     const params = new URLSearchParams(window.location.search);
     const code = (params.get("ref") || "").trim().toUpperCase();
-    if (/^ND-[A-Z0-9]{1,4}-[A-F0-9]{4}$/.test(code)) {
-      localStorage.setItem("nectardrop_ref_code", code);
+    try {
+      if (/^ND-[A-Z0-9]{1,4}-[A-F0-9]{4}$/.test(code)) {
+        localStorage.setItem("nectardrop_ref_code", code);
+      }
+      activeRefCode = localStorage.getItem("nectardrop_ref_code") || "";
+    } catch {
+      activeRefCode = /^ND-[A-Z0-9]{1,4}-[A-F0-9]{4}$/.test(code) ? code : "";
     }
-    activeRefCode = localStorage.getItem("nectardrop_ref_code") || "";
   }
 
   function genElixirOrderCode() {
@@ -2253,7 +2257,7 @@
     });
     if (!html) html = `<div class="queue-card">${sandboxActive ? "Sandbox mode: payouts are suppressed." : "No pending items."}</div>`;
     adminQueue.innerHTML = html;
-    const chainOpsCount = pendingPayouts.filter(p => p.prize !== "REF_PLAY").length;
+    const chainOpsCount = pendingPayouts.filter(p => p.prize !== "REF_PLAY" && (p.prize !== "TRANCHE_BUY" || !hasNectarMemoBeenSent(p.memo))).length;
     sendPayoutsBtn.disabled = chainOpsCount === 0 || sandboxActive;
     sendPayoutsBtn.textContent = sandboxActive ? "Payouts Disabled in Sandbox" : `Sign & Send ${chainOpsCount} Payout Op${chainOpsCount === 1 ? "" : "s"}`;
     adminQueue.querySelectorAll("[data-vote-idx]").forEach(btn => btn.addEventListener("click", () => castCuratorVote(parseInt(btn.dataset.voteIdx, 10))));
@@ -2276,8 +2280,12 @@
     const recheck = await checkPostAgeAtSubmit(claim.url, claim.submittedAtMs);
     if (!recheck.ok) { claim.valid = false; claim.reason = recheck.reason; updateHUD(); return; }
     const doFinish = () => { usedVoucherIds.add(claim.voucherId); pendingVoteClaims.splice(idx, 1); log(`🗳️ Cast <strong>100% @${CURATOR_ACCOUNT} vote</strong> on @${claim.author}/${claim.permlink}.`); updateHUD(); };
-    if (window.hive_keychain) window.hive_keychain.requestVote(CURATOR_ACCOUNT, claim.permlink, claim.author, 10000, res => { if (res.success) doFinish(); else log("❌ Upvote broadcast cancelled."); });
-    else doFinish();
+    if (window.hive_keychain) {
+      window.hive_keychain.requestVote(CURATOR_ACCOUNT, claim.permlink, claim.author, 10000, res => {
+        if (res && res.success) doFinish();
+        else log("❌ Upvote broadcast cancelled.");
+      });
+    } else doFinish();
   }
 
   // === ARCADE CABINET RENDERER ===
@@ -2531,6 +2539,7 @@
     if (!sandboxActive && playsAvailable <= 0) return;
     const dropId = ++activeDropId;
     startBGM(); isAnimating = true;
+    cupDropAnim = null;
     cupPrize = null;
     particles = [];
     if (!sandboxActive) playsAvailable--;
@@ -2695,7 +2704,13 @@
           showPrizePopup(finalItem, user, sandboxActive);
         }
       }
-    } finally { drawBoard(); isAnimating = false; updateHUD(); }
+    } finally {
+      if (dropId === activeDropId) {
+        isAnimating = false;
+        drawBoard();
+        updateHUD();
+      }
+    }
   }
 
   // === VOTE REDEEM (ANY < 24H POST, UNUSED VOUCHERS EXPIRE AT 24H) ===
@@ -2715,14 +2730,16 @@
     const voucher = voteVouchers[0], submitter = currentUser === "guest" ? "demo_player" : currentUser;
     const payload = { voucher_id: voucher.id, author: check.author, permlink: check.permlink, submitted_at_ms: submittedAtMs };
     const acceptClaim = () => {
-      voteVouchers.shift(); saveVoteVouchers(); voteUrlInput.value = "";
+      const idx = voteVouchers.findIndex(v => v.id === voucher.id);
+      if (idx !== -1) voteVouchers.splice(idx, 1);
+      saveVoteVouchers(); voteUrlInput.value = "";
       pendingVoteClaims.push({ voucherId: voucher.id, submitter, author: check.author, permlink: check.permlink, url: rawUrl, submittedAtMs, ageHours: check.ageHours, valid: true, reason: `Valid (${check.ageHours.toFixed(1)}h old)`, alreadyVoted: check.alreadyVoted });
       setRedeemMsg(`Submitted @${check.author}/${check.permlink} (${check.ageHours.toFixed(1)}h old) for operator approval.`, "ok");
       log(`📨 VOTE claim submitted for <strong>@${check.author}/${check.permlink}</strong>.`); updateHUD();
     };
     if (window.hive_keychain && currentUser !== "guest") {
       window.hive_keychain.requestCustomJson(currentUser, "nectardrop_vote", "Posting", JSON.stringify(payload), "Redeem Nectar Drop VOTE Voucher", res => {
-        if (res.success) acceptClaim(); else { setRedeemMsg("Keychain signature cancelled.", "err"); redeemVoteBtn.disabled = false; }
+        if (res && res.success) acceptClaim(); else { setRedeemMsg("Keychain signature cancelled.", "err"); redeemVoteBtn.disabled = voteVouchers.length === 0; }
       });
     } else acceptClaim();
   });
@@ -2753,7 +2770,8 @@
           creditedReferrees.add(currentUser);
           pendingPayouts.push({ user: referrer, prize: "REF_PLAY", plays: 2, note: `+2 Plays for referring @${currentUser} (${code})` });
           log(`🤝 Queued <strong>+2 Plays</strong> referral reward for <strong>${referrer}</strong>.`);
-          activeRefCode = ""; localStorage.removeItem("nectardrop_ref_code");
+          activeRefCode = "";
+          try { localStorage.removeItem("nectardrop_ref_code"); } catch {}
         }
       }
       generateMemoId(); updateHUD();
@@ -2806,7 +2824,10 @@
         if (res && res.success) {
           currentUser = clean; keychainVerified = true; setLoginStatus(""); loginModal.classList.remove("open");
           myReferralCode = await buildReferralCode(currentUser);
-          if (activeRefCode && activeRefCode === myReferralCode) { activeRefCode = ""; localStorage.removeItem("nectardrop_ref_code"); }
+          if (activeRefCode && activeRefCode === myReferralCode) {
+            activeRefCode = "";
+            try { localStorage.removeItem("nectardrop_ref_code"); } catch {}
+          }
           loginBtn.textContent = `@${currentUser}`; loginBtn.title = `@${currentUser}`; loginBtn.classList.toggle("admin", ADMIN_ACCOUNTS.includes(currentUser));
           applyDeviceProfile();
           generateMemoId(); updateHUD(); fetchStakedElixir(currentUser);
@@ -2833,7 +2854,7 @@
     const clearTrancheBuys = () => { unsentItems.forEach(p => recordSentNectarMemo(p.memo, p.amount, 1)); pendingPayouts = pendingPayouts.filter(p => p.prize !== "TRANCHE_BUY" || !hasNectarMemoBeenSent(p.memo)); updateHUD(); };
     if (window.hive_keychain) {
       window.hive_keychain.requestBroadcast(currentUser, ops, "Active", res => {
-        if (res.success) { clearTrancheBuys(); log(`✅ Sent <strong>${totalHive.toFixed(3)} HIVE</strong> to <strong>@${ELIXIR_SELLER_ACCOUNT}</strong>.`); }
+        if (res && res.success) { clearTrancheBuys(); log(`✅ Sent <strong>${totalHive.toFixed(3)} HIVE</strong> to <strong>@${ELIXIR_SELLER_ACCOUNT}</strong>.`); }
         else log("❌ @nectarbytes HIVE transfer cancelled or failed.");
       });
     } else { clearTrancheBuys(); log(`✅ [Demo] Cleared <strong>${totalHive.toFixed(3)} HIVE</strong> to <strong>@${ELIXIR_SELLER_ACCOUNT}</strong>.`); }
@@ -2844,14 +2865,22 @@
     const chainItems = pendingPayouts.filter(p => p.prize !== "REF_PLAY" && (p.prize !== "TRANCHE_BUY" || !hasNectarMemoBeenSent(p.memo)));
     if (chainItems.length === 0) return;
     const ops = chainItems.map(p => {
-      if (p.prize === "TRANCHE_BUY") return ["transfer", { from: currentUser, to: ELIXIR_SELLER_ACCOUNT, amount: `${p.amount} HIVE`, memo: p.memo }];
+      if (p.prize === "TRANCHE_BUY") return ["transfer", { from: currentUser, to: ELIXIR_SELLER_ACCOUNT, amount: `${parseFloat(p.amount).toFixed(3)} HIVE`, memo: p.memo }];
       if (p.prize === "HSBI") return ["transfer", { from: currentUser, to: "steembasicincome", amount: "1.000 HIVE", memo: p.user }];
       if (p.prize === "HIVE") return ["transfer", { from: currentUser, to: p.user, amount: "0.250 HIVE", memo: "Nectar Drop HIVE prize" }];
       return ["custom_json", { required_auths: [currentUser], required_posting_auths: [], id: "ssc-mainnet-hive", json: JSON.stringify({ contractName: "tokens", contractAction: "transfer", contractPayload: { symbol: "ELIXIR", to: p.user, quantity: "1", memo: `Nectar Drop jackpot (${p.orderCode || "prize"})` } }) }];
     });
-    const clearSent = () => { chainItems.forEach(p => { if (p.prize === "TRANCHE_BUY") recordSentNectarMemo(p.memo, p.amount, 1); }); pendingPayouts = pendingPayouts.filter(p => p.prize === "REF_PLAY"); updateHUD(); };
+    const sentKeys = new Set(chainItems.map(p => `${p.prize}|${p.memo || ""}|${p.orderCode || ""}|${p.user}`));
+    const clearSent = () => {
+      chainItems.forEach(p => { if (p.prize === "TRANCHE_BUY") recordSentNectarMemo(p.memo, p.amount, 1); });
+      pendingPayouts = pendingPayouts.filter(p => p.prize === "REF_PLAY" || !sentKeys.has(`${p.prize}|${p.memo || ""}|${p.orderCode || ""}|${p.user}`));
+      updateHUD();
+    };
     if (window.hive_keychain) {
-      window.hive_keychain.requestBroadcast(currentUser, ops, "Active", res => { if (res.success) { clearSent(); log("✅ Broadcasted payout & tranche ops."); } else log("❌ Payout broadcast cancelled or failed."); });
+      window.hive_keychain.requestBroadcast(currentUser, ops, "Active", res => {
+        if (res && res.success) { clearSent(); log("✅ Broadcasted payout & tranche ops."); }
+        else log("❌ Payout broadcast cancelled or failed.");
+      });
     } else { clearSent(); log(`✅ [Demo] Cleared on-chain payout & tranche ops as @${currentUser}.`); }
   });
 
