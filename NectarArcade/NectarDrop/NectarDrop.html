@@ -1491,9 +1491,9 @@
       </div>
       <div id="nectarDueTotal" class="nectar-due-total">0.000 HIVE</div>
       <div class="nectar-due-breakdown">
-        <div class="nectar-due-cell"><span>Earned (15%)</span><strong id="nectarEarnedTotal">0.000</strong></div>
-        <div class="nectar-due-cell"><span>Queued Buys</span><strong id="nectarQueuedTotal">0.000</strong></div>
-        <div class="nectar-due-cell"><span>Paid Out</span><strong id="nectarPaidTotal">0.000</strong></div>
+        <div class="nectar-due-cell"><span>In → @bulliontools</span><strong id="nectarEarnedTotal">0.000</strong></div>
+        <div class="nectar-due-cell"><span>Payouts Out</span><strong id="nectarQueuedTotal">0.000</strong></div>
+        <div class="nectar-due-cell"><span>Sent → @nectarbytes</span><strong id="nectarPaidTotal">0.000</strong></div>
       </div>
       <div id="nectarDueMeta" class="nectar-due-meta">No pending tranche buys queued.</div>
       <div id="nectarMemoLine" class="nectar-memo-line">Next Batch Memo: <code id="nectarMemoCode">none</code></div>
@@ -1594,6 +1594,7 @@
   const SPLIT = { hsbi: 0.35, hive: 0.20, house: 0.20, elixir: 0.15, referral: 0.10 };
 
   const MIN_SOLVENCY_BUFFER_HIVE = 1.00;
+  const BUFFER_FLOOR_HIVE = 10.00;
   const BUFFER_CONTRIBUTION_PER_PACK = 0.20;
   const HIVE_REBATE_COST = 0.25;
   const HSBI_UNIT_COST = 1.00;
@@ -1765,6 +1766,9 @@
   }
   function saveNectarEarnedLedger() { try { localStorage.setItem(NECTAR_EARNED_STORAGE_KEY, JSON.stringify(nectarLedger)); } catch {} }
   let nectarLedger = loadNectarEarnedLedger();
+  let chainGrossDepositsToBullion = 0;
+  let chainDirectPayoutsFromBullion = 0;
+  let chainNetToNectarAfterBuffer = 0;
 
   function hasNectarMemoBeenSent(memo) { return Boolean(memo) && sentNectarMemoSet.has(memo); }
   function recordSentNectarMemo(memo, amountHive, orderCount) {
@@ -2141,8 +2145,12 @@
       const escrowHist = await fetchAccountHistory(ESCROW_ACCOUNT, 500);
 
       let chainPaidHive = 0;
+      let chainAllIncomingHive = 0;
+      let chainOutgoingPayoutsHive = 0;
       let chainSentToNectar = 0;
       const chainDeposits = new Map();
+      const chainAllIncoming = new Map();
+      const chainOutgoing = new Map();
       const playerAccounts = new Set();
       const paidWinIds = new Set();
       const paidHiveByPlayer = new Map();
@@ -2205,31 +2213,49 @@
           const from = String(opVal.from || "").toLowerCase();
           const to = String(opVal.to || "").toLowerCase();
 
-          if (to === ESCROW_ACCOUNT && memo.startsWith("nectardrop:")) {
-            const key = trxId || `${from}:${memo}:${asset.amount}`;
-            if (!chainDeposits.has(key)) {
-              chainDeposits.set(key, { from, amount: asset.amount, memo, tsMs });
-              chainPaidHive += asset.amount;
-              verifiedMemoIds.add(memo);
-              if (from && from !== ESCROW_ACCOUNT) playerAccounts.add(from);
+          if (to === ESCROW_ACCOUNT && from !== ESCROW_ACCOUNT) {
+            const inKey = trxId || `in:${from}:${memo}:${asset.amount}:${tsMs}`;
+            if (!chainAllIncoming.has(inKey)) {
+              chainAllIncoming.set(inKey, { from, amount: asset.amount, memo, tsMs });
+              chainAllIncomingHive += asset.amount;
+              if (from) playerAccounts.add(from);
+            }
+            if (memo.startsWith("nectardrop:")) {
+              const key = trxId || `nd:${from}:${memo}:${asset.amount}`;
+              if (!chainDeposits.has(key)) {
+                chainDeposits.set(key, { from, amount: asset.amount, memo, tsMs });
+                chainPaidHive += asset.amount;
+                verifiedMemoIds.add(memo);
+              }
             }
           } else if (from === ESCROW_ACCOUNT && to === ELIXIR_SELLER_ACCOUNT) {
-            chainSentToNectar += asset.amount;
+            const outKey = trxId || `nb:${to}:${memo}:${asset.amount}:${tsMs}`;
+            if (!chainOutgoing.has(outKey)) {
+              chainOutgoing.set(outKey, { to, amount: asset.amount, memo, tsMs });
+              chainSentToNectar += asset.amount;
+            }
             if (memo) {
               sentNectarMemoSet.add(memo);
               if (!sentNectarMemos.some(e => e.memo === memo)) {
                 sentNectarMemos.unshift({ memo, amount: asset.amount.toFixed(3), orders: 1, ts: tsMs });
               }
             }
-          } else if (from === ESCROW_ACCOUNT && to === "steembasicincome") {
-            const winMatch = memo.match(/win_[a-z0-9_]+/i);
-            if (winMatch) paidWinIds.add(winMatch[0]);
-            const targetPlayer = memo.trim().split(/\s+/)[0].replace(/^@/, "").toLowerCase();
-            if (targetPlayer) paidHsbiByPlayer.set(targetPlayer, (paidHsbiByPlayer.get(targetPlayer) || 0) + 1);
-          } else if (from === ESCROW_ACCOUNT && memo.toLowerCase().includes("nectar drop hive prize")) {
-            const winMatch = memo.match(/win_[a-z0-9_]+/i);
-            if (winMatch) paidWinIds.add(winMatch[0]);
-            paidHiveByPlayer.set(to, (paidHiveByPlayer.get(to) || 0) + 1);
+          } else if (from === ESCROW_ACCOUNT && to !== ESCROW_ACCOUNT) {
+            const outKey = trxId || `out:${to}:${memo}:${asset.amount}:${tsMs}`;
+            if (!chainOutgoing.has(outKey)) {
+              chainOutgoing.set(outKey, { to, amount: asset.amount, memo, tsMs });
+              chainOutgoingPayoutsHive += asset.amount;
+            }
+            if (to === "steembasicincome") {
+              const winMatch = memo.match(/win_[a-z0-9_]+/i);
+              if (winMatch) paidWinIds.add(winMatch[0]);
+              const targetPlayer = memo.trim().split(/\s+/)[0].replace(/^@/, "").toLowerCase();
+              if (targetPlayer) paidHsbiByPlayer.set(targetPlayer, (paidHsbiByPlayer.get(targetPlayer) || 0) + 1);
+            } else if (memo.toLowerCase().includes("nectar drop hive prize")) {
+              const winMatch = memo.match(/win_[a-z0-9_]+/i);
+              if (winMatch) paidWinIds.add(winMatch[0]);
+              paidHiveByPlayer.set(to, (paidHiveByPlayer.get(to) || 0) + 1);
+            }
           }
         } else if (opType === "custom_json" && opVal) {
           if (opVal.id === WIN_LOG_JSON_ID) ingestWinOp(opVal, trxId, tsMs, ESCROW_ACCOUNT);
@@ -2310,14 +2336,21 @@
         }
       }
 
-      if (!sandboxActive && chainDeposits.size > 0) {
-        paidHiveTotal = Number(chainPaidHive.toFixed(6));
+      if (!sandboxActive && (chainAllIncoming.size > 0 || chainDeposits.size > 0)) {
+        const effectiveIncoming = chainPaidHive > 0 ? chainPaidHive : chainAllIncomingHive;
+        paidHiveTotal = Number(effectiveIncoming.toFixed(6));
+        chainGrossDepositsToBullion = Number(chainAllIncomingHive.toFixed(6));
+        chainDirectPayoutsFromBullion = Number(chainOutgoingPayoutsHive.toFixed(6));
+        const netAfterPayouts = Math.max(0, chainAllIncomingHive - chainOutgoingPayoutsHive);
+        const reserveAfterBuffer = Math.max(0, netAfterPayouts - BUFFER_FLOOR_HIVE);
+        chainNetToNectarAfterBuffer = Number(Math.max(0, reserveAfterBuffer - chainSentToNectar).toFixed(6));
+
         hivePool = Math.max(0, paidHiveTotal * SPLIT.hive - winHiveDeductions);
         hsbiPool = Math.max(0, paidHiveTotal * SPLIT.hsbi - winHsbiDeductions);
         elixirPool = Math.max(0, paidHiveTotal * SPLIT.elixir - winElixirDeductions);
-        housePool = Math.max(0, paidHiveTotal * SPLIT.house);
-        nectarLedger.earnedHive = Number((paidHiveTotal * SPLIT.elixir).toFixed(6));
-        nectarLedger.paidHive = Number(Math.max(nectarLedger.paidHive, chainSentToNectar).toFixed(6));
+        housePool = Math.max(BUFFER_FLOOR_HIVE, Math.max(paidHiveTotal * SPLIT.house, netAfterPayouts * 0.25));
+        nectarLedger.earnedHive = Number(reserveAfterBuffer.toFixed(6));
+        nectarLedger.paidHive = Number(chainSentToNectar.toFixed(6));
         saveNectarEarnedLedger();
         saveSentNectarMemos(sentNectarMemos);
       }
@@ -3140,14 +3173,15 @@
       nectarDueBox.style.display = "block";
       const trancheItems = pendingPayouts.filter(p => p.prize === "TRANCHE_BUY" && !hasNectarMemoBeenSent(p.memo));
       const trancheHiveDue = trancheItems.reduce((sum, p) => sum + (parseFloat(p.amount) || 0), 0);
-      const earnedHive = nectarLedger.earnedHive || 0;
+      const netBeforeBuffer = Math.max(0, chainGrossDepositsToBullion - chainDirectPayoutsFromBullion);
+      const earnedHive = Math.max(0, netBeforeBuffer - BUFFER_FLOOR_HIVE);
       const paidHive = nectarLedger.paidHive || 0;
       const unpaidEarnedHive = Math.max(0, earnedHive - paidHive);
-      const totalToSendToNectar = Math.max(trancheHiveDue, unpaidEarnedHive);
-      nectarDueCount.textContent = sandboxActive ? "SANDBOX" : (trancheItems.length === 1 ? "1 order" : `${trancheItems.length} orders`);
+      const totalToSendToNectar = chainGrossDepositsToBullion > 0 ? unpaidEarnedHive : Math.max(trancheHiveDue, unpaidEarnedHive);
+      nectarDueCount.textContent = sandboxActive ? "SANDBOX" : `In ${chainGrossDepositsToBullion.toFixed(2)} - Out ${chainDirectPayoutsFromBullion.toFixed(2)} - Buf ${BUFFER_FLOOR_HIVE.toFixed(0)}`;
       nectarDueTotal.textContent = `${totalToSendToNectar.toFixed(3)} HIVE`;
-      if (nectarEarnedTotal) nectarEarnedTotal.textContent = earnedHive.toFixed(3);
-      if (nectarQueuedTotal) nectarQueuedTotal.textContent = trancheHiveDue.toFixed(3);
+      if (nectarEarnedTotal) nectarEarnedTotal.textContent = chainGrossDepositsToBullion.toFixed(3);
+      if (nectarQueuedTotal) nectarQueuedTotal.textContent = chainDirectPayoutsFromBullion.toFixed(3);
       if (nectarPaidTotal) nectarPaidTotal.textContent = paidHive.toFixed(3);
       if (sandboxActive) {
         nectarDueMeta.textContent = "Sandbox active — real @nectarbytes transfers are suppressed.";
@@ -3861,8 +3895,10 @@
     if (sandboxActive || !isVerifiedAdmin() || currentUser !== ESCROW_ACCOUNT) return;
     const trancheItems = pendingPayouts.filter(p => p.prize === "TRANCHE_BUY" && !hasNectarMemoBeenSent(p.memo));
     const trancheHiveDue = trancheItems.reduce((sum, p) => sum + (parseFloat(p.amount) || 0), 0);
-    const unpaidEarnedHive = Math.max(0, (nectarLedger.earnedHive || 0) - (nectarLedger.paidHive || 0));
-    const totalHive = Math.max(trancheHiveDue, unpaidEarnedHive);
+    const netBeforeBuffer = Math.max(0, chainGrossDepositsToBullion - chainDirectPayoutsFromBullion);
+    const earnedHive = Math.max(0, netBeforeBuffer - BUFFER_FLOOR_HIVE);
+    const unpaidEarnedHive = Math.max(0, earnedHive - (nectarLedger.paidHive || 0));
+    const totalHive = chainGrossDepositsToBullion > 0 ? unpaidEarnedHive : Math.max(trancheHiveDue, unpaidEarnedHive);
     if (totalHive <= 0) return;
     const batchMemo = trancheItems.length === 1 ? trancheItems[0].memo : `nectardrop:nectarbytes:${Date.now()}:${trancheItems.length}`;
     if (hasNectarMemoBeenSent(batchMemo)) { log(`⛔ Duplicate memo blocked: <code>${batchMemo}</code> already sent.`); updateHUD(); return; }
