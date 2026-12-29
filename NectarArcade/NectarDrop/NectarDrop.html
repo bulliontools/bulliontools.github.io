@@ -1809,6 +1809,17 @@
     const nonce = Math.random().toString(36).slice(2, 6).padEnd(4, "0");
     return `${ts}-${nonce}`;
   }
+  function normalizeElixirOrderCode(candidate) {
+    const match = String(candidate || "").match(/\b([0-9]{9,13}-[a-z0-9]{4,8})\b/i);
+    return match ? match[1].toLowerCase() : genElixirOrderCode();
+  }
+  function buildElixirBuyMemo(qty, hiveAmount, orderCode) {
+    const safeQty = Math.max(0.000001, Number(qty) || 1);
+    const safeHive = Math.max(0.001, Number(hiveAmount) || 0.001);
+    const impliedPrice = (safeHive / safeQty).toFixed(6);
+    const code = normalizeElixirOrderCode(orderCode);
+    return `ELIXIR:BUY:${safeQty.toFixed(6)}@${impliedPrice}:${code}`;
+  }
 
   // === ON-CHAIN LEDGER SYNC (DEPOSITS + ALL PLAYERS' WINS & VOTE CLAIMS + PAID CHECK) ===
   async function fetchAccountHistory(account, limit = 500) {
@@ -1890,7 +1901,6 @@
     syncChainBtn.disabled = true;
     syncChainBtn.textContent = "Scanning...";
     try {
-      // 1. Fetch @bulliontools history for deposits + sent payouts
       const escrowHist = await fetchAccountHistory(ESCROW_ACCOUNT, 500);
 
       let chainPaidHive = 0;
@@ -1952,7 +1962,6 @@
           const from = String(opVal.from || "").toLowerCase();
           const to = String(opVal.to || "").toLowerCase();
 
-          // Incoming deposit from a player
           if (to === ESCROW_ACCOUNT && memo.startsWith("nectardrop:")) {
             const key = trxId || `${from}:${memo}:${asset.amount}`;
             if (!chainDeposits.has(key)) {
@@ -1962,7 +1971,6 @@
               if (from && from !== ESCROW_ACCOUNT) playerAccounts.add(from);
             }
           }
-          // Outgoing transfer to @nectarbytes
           else if (from === ESCROW_ACCOUNT && to === ELIXIR_SELLER_ACCOUNT) {
             chainSentToNectar += asset.amount;
             if (memo) {
@@ -1972,14 +1980,12 @@
               }
             }
           }
-          // Outgoing HSBI registration to @steembasicincome
           else if (from === ESCROW_ACCOUNT && to === "steembasicincome") {
             const winMatch = memo.match(/win_[a-z0-9_]+/i);
             if (winMatch) paidWinIds.add(winMatch[0]);
             const targetPlayer = memo.trim().split(/\s+/)[0].replace(/^@/, "").toLowerCase();
             if (targetPlayer) paidHsbiByPlayer.set(targetPlayer, (paidHsbiByPlayer.get(targetPlayer) || 0) + 1);
           }
-          // Outgoing HIVE prize rebate to player
           else if (from === ESCROW_ACCOUNT && memo.toLowerCase().includes("nectar drop hive prize")) {
             const winMatch = memo.match(/win_[a-z0-9_]+/i);
             if (winMatch) paidWinIds.add(winMatch[0]);
@@ -2007,7 +2013,6 @@
         }
       }
 
-      // 2. Scan each unique depositor's own Hive account history for nectardrop_win and nectardrop_vote
       const playersList = Array.from(playerAccounts).slice(0, 40);
       lastScannedPlayerCount = playersList.length;
       lastScannedDepositCount = chainDeposits.size;
@@ -2029,7 +2034,6 @@
         }
       }));
 
-      // 3. Reconcile paid vs unpaid wins
       const sortedWins = Array.from(chainWinEvents.values()).sort((a, b) => a.tsMs - b.tsMs);
       const consumedHive = new Map();
       const consumedHsbi = new Map();
@@ -2064,15 +2068,16 @@
         } else if (w.prize === "ELIXIR") {
           const ask = parseFloat(w.amount) || TRANCHE_UNIT_PRICE;
           winElixirDeductions += ask;
-          const buyMemo = w.memo || `ELIXIR:BUY:1.000000@${ask.toFixed(3)}:${w.orderCode || w.id}`;
+          const orderCode = normalizeElixirOrderCode(w.orderCode || w.id);
+          const buyMemo = w.memo || buildElixirBuyMemo(1, ask, orderCode);
           if (!hasNectarMemoBeenSent(buyMemo)) {
-            rebuiltPayouts.push({ winId: w.id, user: ELIXIR_SELLER_ACCOUNT, prize: "TRANCHE_BUY", amount: ask.toFixed(3), memo: buyMemo, orderCode: w.orderCode || w.id, tsMs: w.tsMs, note: `${ask.toFixed(3)} HIVE → @${ELIXIR_SELLER_ACCOUNT} (${w.orderCode || w.id})` });
+            rebuiltPayouts.push({ winId: w.id, user: ELIXIR_SELLER_ACCOUNT, prize: "TRANCHE_BUY", amount: ask.toFixed(3), memo: buyMemo, orderCode, tsMs: w.tsMs, note: `${ask.toFixed(3)} HIVE → @${ELIXIR_SELLER_ACCOUNT} (${orderCode})` });
           }
           const exactPaid = paidWinIds.has(w.id);
           const countPaid = paidElixirByPlayer.get(w.player) || 0;
           const countUsed = consumedElixir.get(w.player) || 0;
           if (!exactPaid && countUsed >= countPaid) {
-            rebuiltPayouts.push({ winId: w.id, user: w.player, prize: "ELIXIR", orderCode: w.orderCode || w.id, tsMs: w.tsMs, note: `1 ELIXIR to @${w.player} (${formatShortTime(w.tsMs)})` });
+            rebuiltPayouts.push({ winId: w.id, user: w.player, prize: "ELIXIR", orderCode, tsMs: w.tsMs, note: `1 ELIXIR to @${w.player} (${formatShortTime(w.tsMs)})` });
           } else if (!exactPaid) {
             consumedElixir.set(w.player, countUsed + 1);
           }
@@ -2102,7 +2107,6 @@
         pendingPayouts = [...rebuiltPayouts, ...localRefItems];
       }
 
-      // 4. Verify VOTE claims against Hive L1 (skip ones already upvoted by @nectarbytes)
       const voteClaimsToAdd = [];
       for (const vc of chainVoteEvents.values()) {
         if (usedVoucherIds.has(vc.voucherId) || seenVoteClaimIds.has(vc.voucherId)) continue;
@@ -3324,8 +3328,8 @@
             await syncTranchePrice();
             if (canFundElixirBuy()) {
               elixirPool -= TRANCHE_UNIT_PRICE; trancheRemaining--;
-              const qtyStr = (1).toFixed(6), askStr = TRANCHE_UNIT_PRICE.toFixed(3), orderCode = genElixirOrderCode();
-              const buyMemo = `ELIXIR:BUY:${qtyStr}@${askStr}:${orderCode}`;
+              const askStr = TRANCHE_UNIT_PRICE.toFixed(3), orderCode = genElixirOrderCode();
+              const buyMemo = buildElixirBuyMemo(1, TRANCHE_UNIT_PRICE, orderCode);
               extraWinMeta = { orderCode, amount: askStr, memo: buyMemo };
               pendingPayouts.push({ user: ELIXIR_SELLER_ACCOUNT, prize: "TRANCHE_BUY", amount: askStr, memo: buyMemo, orderCode, note: `${askStr} HIVE → @${ELIXIR_SELLER_ACCOUNT} (${orderCode})` });
               pendingPayouts.push({ user, prize: "ELIXIR", orderCode, note: `1 ELIXIR to @${user} (ref ${orderCode})` });
@@ -3504,7 +3508,7 @@
     const totalHive = Math.max(trancheHiveDue, unpaidEarnedHive);
     if (totalHive <= 0) return;
 
-    const batchMemo = trancheItems.length === 1 ? trancheItems[0].memo : `nectardrop:nectarbytes:${Date.now()}:${totalHive.toFixed(3)}`;
+    const batchMemo = trancheItems.length === 1 ? trancheItems[0].memo : buildElixirBuyMemo(1, totalHive, genElixirOrderCode());
     if (hasNectarMemoBeenSent(batchMemo)) { log("⚠️ Blocked duplicate @nectarbytes payment."); return; }
 
     const ops = [["transfer", { from: currentUser, to: ELIXIR_SELLER_ACCOUNT, amount: `${totalHive.toFixed(3)} HIVE`, memo: batchMemo }]];
@@ -3537,7 +3541,7 @@
     const chainItems = pendingPayouts.filter(p => p.prize !== "REF_PLAY" && (p.prize !== "TRANCHE_BUY" || !hasNectarMemoBeenSent(p.memo)));
     if (chainItems.length === 0) return;
     const ops = chainItems.map(p => {
-      if (p.prize === "TRANCHE_BUY") return ["transfer", { from: currentUser, to: ELIXIR_SELLER_ACCOUNT, amount: `${parseFloat(p.amount).toFixed(3)} HIVE`, memo: p.memo }];
+      if (p.prize === "TRANCHE_BUY") return ["transfer", { from: currentUser, to: ELIXIR_SELLER_ACCOUNT, amount: `${parseFloat(p.amount).toFixed(3)} HIVE`, memo: p.memo || buildElixirBuyMemo(1, p.amount, p.orderCode) }];
       if (p.prize === "HSBI") return ["transfer", { from: currentUser, to: "steembasicincome", amount: "1.000 HIVE", memo: `${p.user}${p.winId ? ` ${p.winId}` : ""}` }];
       if (p.prize === "HIVE") return ["transfer", { from: currentUser, to: p.user, amount: "0.250 HIVE", memo: `Nectar Drop HIVE prize${p.winId ? ` (${p.winId})` : ""}` }];
       return ["custom_json", { required_auths: [currentUser], required_posting_auths: [], id: "ssc-mainnet-hive", json: JSON.stringify({ contractName: "tokens", contractAction: "transfer", contractPayload: { symbol: "ELIXIR", to: p.user, quantity: "1", memo: `Nectar Drop jackpot (${p.winId || p.orderCode || "prize"})` } }) }];
