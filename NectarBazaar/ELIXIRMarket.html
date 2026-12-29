@@ -1189,6 +1189,7 @@
           if (!window.hive_keychain) {
             return resolve({ ok: false, error: "Hive Keychain is not installed or unlocked." });
           }
+          const cleanSigner = normalizeAccount(signer);
           const jsonStr = typeof jsonObj === "string" ? jsonObj : JSON.stringify(jsonObj);
           state.busy = true;
           let settled = false;
@@ -1196,24 +1197,31 @@
             if (settled) return;
             settled = true;
             state.busy = false;
-            if (!res || res.success === false) {
+            if (!res || res.success !== true) {
               return resolve({
                 ok: false,
-                error: res?.message || res?.error || "Action cancelled."
+                error: res?.message || res?.error || "Broadcast was not confirmed by Keychain."
               });
             }
-            resolve({ ok: true, txId: res?.result?.id || res?.id || "" });
+            resolve({ ok: true, txId: String(res?.result?.id || res?.id || "").trim() });
           };
+          const timer = setTimeout(() => {
+            finish({ success: false, message: "Keychain timed out waiting for confirmation." });
+          }, 60000);
           try {
             window.hive_keychain.requestCustomJson(
-              signer,
+              cleanSigner,
               id,
               auth,
               jsonStr,
               displayMsg,
-              finish
+              (res) => {
+                clearTimeout(timer);
+                finish(res);
+              }
             );
           } catch (err) {
+            clearTimeout(timer);
             finish({ success: false, message: err?.message || String(err) });
           }
         });
@@ -1223,24 +1231,59 @@
         return kcCustomJson(signer, customId, auth, payload, title);
       }
 
+      async function verifyHeTransaction(txId, timeoutMs = 12000) {
+        const cleanTx = normalizeTx(txId);
+        if (!cleanTx || L1_ONLY) return false;
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          try {
+            const base = state.activeHe || HE_NODES[0];
+            const res = await postJson(`${base}/blockchain`, {
+              jsonrpc: "2.0",
+              id: 1,
+              method: "getTransactionInfo",
+              params: { txid: cleanTx }
+            }, 4000);
+            if (res?.result && !res.result.error) return true;
+          } catch (_) {}
+          await new Promise((r) => setTimeout(r, 2000));
+        }
+        return false;
+      }
+
       async function sendHiveEngineToken(signer, { buyer, qtyStr, code, tx }) {
+        const cleanBuyer = normalizeAccount(buyer);
+        const cleanTx = normalizeTx(tx);
         const hePayload = {
           contractName: "tokens",
           contractAction: "transfer",
           contractPayload: {
-            to: buyer,
+            to: cleanBuyer,
             symbol: TOKEN_SYMBOL,
             quantity: qtyStr,
-            memo: `ELIXIR:FILLED:${code}:${tx}`
+            memo: `ELIXIR:FILLED:${code}:${cleanTx}`
           }
         };
-        return kcCustomJson(
+        const res = await kcCustomJson(
           signer,
           "ssc-mainnet-hive",
           "Active",
           hePayload,
-          `[1/2] Send ${qtyStr} ${TOKEN_SYMBOL} to @${buyer}`
+          `[1/2] Send ${qtyStr} ${TOKEN_SYMBOL} to @${cleanBuyer}`
         );
+        if (!res.ok) return res;
+        if (!res.txId) {
+          return { ok: false, error: "Keychain did not return a Hive-Engine transaction ID." };
+        }
+        const verified = await verifyHeTransaction(res.txId);
+        if (!verified) {
+          return {
+            ok: false,
+            txId: res.txId,
+            error: `Broadcast returned tx ${res.txId}, but Hive-Engine has not indexed it yet. Retry or verify before logging ledger.`
+          };
+        }
+        return res;
       }
 
       async function appendLedgerEvent(eventData, reason, opts = {}) {
@@ -2700,7 +2743,7 @@
 
       function buildQueueActionHtml(row) {
         if (state.pendingLedgerFills.has(row.txLower)) {
-          return `<button class="btn-amber btn-sm" type="button" data-log-ledger="${esc(row.txLower)}">Log Ledger (2/2)</button>`;
+          return `<div class="row" style="gap:4px;"><button class="btn-amber btn-sm" type="button" data-log-ledger="${esc(row.txLower)}">Log Ledger (2/2)</button><button class="btn-red btn-sm" type="button" data-retry-he="${esc(row.txLower)}">Retry HE</button></div>`;
         }
         if (row.settled) return '<span class="badge-settled">Sent</span>';
         if (row.code && !row.unique) return '<span class="badge-warn">Duplicate</span>';
@@ -3136,6 +3179,30 @@
       });
 
       $("queueBody").addEventListener("click", async (e) => {
+        // RETRY STEP 1: Clear pending record and re-send Hive-Engine transfer
+        const retryBtn = e.target.closest("button[data-retry-he]");
+        if (retryBtn) {
+          if (state.busy) return;
+          if (!CO_ADMINS.includes(normalizeAccount(state.user))) {
+            return toast("Admin sign-in required.", true);
+          }
+          const txKey = normalizeTx(retryBtn.dataset.retryHe);
+          const pending = state.pendingLedgerFills.get(txKey);
+          if (!pending) return toast("Pending ledger record not found.", true);
+          state.pendingLedgerFills.delete(txKey);
+          state.settledTxIds.delete(txKey);
+          state.localFulfilledTxIds.delete(txKey);
+          if (pending.code) {
+            state.fulfilledCodes.delete(String(pending.code).toLowerCase());
+            state.localFulfilledCodes.delete(String(pending.code).toLowerCase());
+          }
+          savePendingLedgerFills();
+          persistFulfilledOrders();
+          renderQueue();
+          toast(`Cleared pending record for ${pending.code || txKey.slice(0, 8)}. Click Send to retry Hive-Engine.`);
+          return;
+        }
+
         // STEP 2: Log In-House Ledger on Hive L1
         const logBtn = e.target.closest("button[data-log-ledger]");
         if (logBtn) {
@@ -3249,7 +3316,29 @@
           return;
         }
 
-        const heRes = await sendHiveEngineToken(state.user, {
+        const actor = normalizeAccount(state.user);
+        if (actor !== treasury) {
+          return toast(`Sign in as @${treasury} to send Hive-Engine ${TOKEN_SYMBOL} (currently @${actor}).`, true);
+        }
+
+        try {
+          const heBal = await heCall("findOne", {
+            contract: "tokens",
+            table: "balances",
+            query: { account: treasury, symbol: TOKEN_SYMBOL }
+          });
+          const liquidHe = num(heBal?.balance);
+          if (liquidHe + 1e-9 < sendQty) {
+            return toast(
+              `@${treasury} only has ${liquidHe.toFixed(state.precision)} liquid ${TOKEN_SYMBOL} on Hive-Engine (need ${qtyStr}).`,
+              true
+            );
+          }
+        } catch (err) {
+          return toast(`Could not verify Hive-Engine balance: ${err.message}`, true);
+        }
+
+        const heRes = await sendHiveEngineToken(treasury, {
           buyer,
           qtyStr,
           code,
@@ -3268,9 +3357,8 @@
           treasury
         });
         savePendingLedgerFills();
-        markOrderFulfilled(cleanTx, code, false);
         renderQueue();
-        toast(`Step 1 complete! Now tap "Log Ledger (2/2)" to sign the ledger update.`);
+        toast(`Step 1 verified (${heRes.txId.slice(0, 10)}…). Now tap "Log Ledger (2/2)" to finish.`);
       });
 
       $("reconcileAllBtn").addEventListener("click", () => reconcileUnstakes(null));
