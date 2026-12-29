@@ -1402,7 +1402,7 @@
 
   <div class="status-row">
     <span>HSBI Pool: <strong id="hsbiCount">0.00 HIVE</strong></span>
-    <span>VOTE (24h): <strong id="voteCount">0/5</strong></span>
+    <span>VOTE (Max 5/day): <strong id="voteCount">0/5</strong></span>
     <span>Referrals: <strong id="refCount">0</strong></span>
   </div>
 
@@ -1574,6 +1574,7 @@
   const VOTE_WINDOW_MS = 24 * 60 * 60 * 1000;
   const VOTE_DAILY_CAP = 5;
   const VOTE_STORAGE_KEY = "nectardrop_vote_awards_24h";
+  const VOTE_CAST_DAY_STORAGE_KEY = "nectardrop_votes_cast_utc_v1";
   const VOUCHERS_STORAGE_KEY = "nectardrop_vote_vouchers_v1";
   const SHARE_PLAY_WINDOW_MS = 24 * 60 * 60 * 1000;
   const SHARE_CLAIM_STORAGE_KEY = "nectardrop_share_claims_v1";
@@ -1852,8 +1853,41 @@
     saveVoteAwardTimestamps();
     return voteAwardTimestamps.length;
   }
+  function getUtcDayKey(now = Date.now()) {
+    return new Date(now).toISOString().slice(0, 10);
+  }
+  function loadVotesCastToday(now = Date.now()) {
+    const dayKey = getUtcDayKey(now);
+    try {
+      const parsed = JSON.parse(localStorage.getItem(VOTE_CAST_DAY_STORAGE_KEY) || "{}");
+      if (parsed && parsed.day === dayKey && Array.isArray(parsed.ids)) {
+        return { day: dayKey, ids: parsed.ids.slice(0, VOTE_DAILY_CAP) };
+      }
+    } catch {}
+    return { day: dayKey, ids: [] };
+  }
+  function saveVotesCastToday(state) {
+    try { localStorage.setItem(VOTE_CAST_DAY_STORAGE_KEY, JSON.stringify(state)); } catch {}
+  }
+  function getVotesCastTodayCount(now = Date.now()) {
+    return loadVotesCastToday(now).ids.length;
+  }
+  function canCastVoteToday(now = Date.now()) {
+    return getVotesCastTodayCount(now) < VOTE_DAILY_CAP;
+  }
+  function recordVoteCastToday(voucherId, now = Date.now()) {
+    const state = loadVotesCastToday(now);
+    if (state.ids.length >= VOTE_DAILY_CAP) return false;
+    if (!voucherId || !state.ids.includes(voucherId)) {
+      state.ids.push(voucherId || `vote_${now}`);
+      saveVotesCastToday(state);
+    }
+    return true;
+  }
   function getVotesAwardedIn24h(now = Date.now()) { return pruneVoteAwards(now); }
-  function canAwardVoteCoin(now = Date.now()) { return getVotesAwardedIn24h(now) < VOTE_DAILY_CAP; }
+  function canAwardVoteCoin(now = Date.now()) {
+    return getVotesAwardedIn24h(now) < VOTE_DAILY_CAP && canCastVoteToday(now);
+  }
   function recordVoteCoinAward(now = Date.now()) { pruneVoteAwards(now); voteAwardTimestamps.push(now); saveVoteAwardTimestamps(); }
   function getVoteResetText(now = Date.now()) {
     pruneVoteAwards(now);
@@ -2923,7 +2957,8 @@
     }
 
     const votes24h = getVotesAwardedIn24h();
-    hsbiCount.textContent = `${hsbiPool.toFixed(2)} HIVE`; voteCountEl.textContent = `${votes24h}/${VOTE_DAILY_CAP}`;
+    const votesToday = getVotesCastTodayCount();
+    hsbiCount.textContent = `${hsbiPool.toFixed(2)} HIVE`; voteCountEl.textContent = `${votesToday}/${VOTE_DAILY_CAP} (${votes24h} 24h)`;
     const nextExp = getNextVoucherExpiryText();
     voucherBadge.textContent = voteVouchers.length > 0 ? `${voteVouchers.length} avail • exp in ${nextExp}` : "0 available";
     if (voteWarningBanner) {
@@ -2983,8 +3018,9 @@
     let html = "";
     pendingVoteClaims.forEach((c, idx) => {
       const statusBadge = c.valid ? `<span class="badge ok">OK • ${c.ageHours.toFixed(1)}h</span>` : `<span class="badge bad">${c.reason}</span>`;
-      const canCast = c.valid && currentUser === CURATOR_ACCOUNT && !sandboxActive;
-      html += `<div class="queue-card"><div><strong>VOTE</strong> from @${c.submitter} → @${c.author}/${c.permlink} ${statusBadge}</div><div class="card-actions"><button class="vote-btn" data-vote-idx="${idx}" ${canCast ? "" : "disabled"}>100% Vote (@${CURATOR_ACCOUNT})</button><button class="reject-btn" data-reject-idx="${idx}" ${sandboxActive ? "disabled" : ""}>Reject</button></div></div>`;
+      const votesToday = getVotesCastTodayCount();
+      const canCast = c.valid && currentUser === CURATOR_ACCOUNT && !sandboxActive && votesToday < VOTE_DAILY_CAP;
+      html += `<div class="queue-card"><div><strong>VOTE</strong> from @${c.submitter} → @${c.author}/${c.permlink} ${statusBadge}</div><div class="card-actions"><button class="vote-btn" data-vote-idx="${idx}" ${canCast ? "" : "disabled"}>100% Vote (${getVotesCastTodayCount()}/${VOTE_DAILY_CAP} today)</button><button class="reject-btn" data-reject-idx="${idx}" ${sandboxActive ? "disabled" : ""}>Reject</button></div></div>`;
     });
     pendingPayouts.forEach((p, idx) => {
       if (p.prize === "REF_PLAY") {
@@ -3015,9 +3051,24 @@
     if (sandboxActive) return;
     const claim = pendingVoteClaims[idx];
     if (!claim || !claim.valid || currentUser !== CURATOR_ACCOUNT) return;
+    if (!canCastVoteToday()) {
+      log(`⛔ Daily max of <strong>${VOTE_DAILY_CAP} votes/day (UTC)</strong> already reached.`);
+      updateHUD();
+      return;
+    }
     const recheck = await checkPostAgeAtSubmit(claim.url, claim.submittedAtMs);
     if (!recheck.ok) { claim.valid = false; claim.reason = recheck.reason; updateHUD(); return; }
-    const doFinish = () => { usedVoucherIds.add(claim.voucherId); pendingVoteClaims.splice(idx, 1); log(`🗳️ Cast <strong>100% @${CURATOR_ACCOUNT} vote</strong> on @${claim.author}/${claim.permlink}.`); updateHUD(); };
+    const doFinish = () => {
+      if (!recordVoteCastToday(claim.voucherId)) {
+        log(`⛔ Daily max of <strong>${VOTE_DAILY_CAP} votes/day (UTC)</strong> reached.`);
+        updateHUD();
+        return;
+      }
+      usedVoucherIds.add(claim.voucherId);
+      pendingVoteClaims.splice(idx, 1);
+      log(`🗳️ Cast <strong>100% @${CURATOR_ACCOUNT} vote</strong> on @${claim.author}/${claim.permlink} (${getVotesCastTodayCount()}/${VOTE_DAILY_CAP} today).`);
+      updateHUD();
+    };
     if (window.hive_keychain) {
       window.hive_keychain.requestVote(CURATOR_ACCOUNT, claim.permlink, claim.author, 10000, res => {
         if (res && res.success) doFinish(); else log("❌ Upvote broadcast cancelled.");
