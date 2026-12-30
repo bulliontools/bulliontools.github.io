@@ -1631,6 +1631,7 @@
   const NECTAR_SENT_STORAGE_KEY = "nectardrop_nectarbytes_sent_memos_v1";
   const NECTAR_EARNED_STORAGE_KEY = "nectardrop_nectarbytes_earned_v1";
   const CHAIN_CLAIMS_STORAGE_KEY = "nectardrop_chain_claims_v1";
+  const WIN_RETRY_STORAGE_KEY = "nectardrop_win_retry_v1";
   const REAL_WIN_PRIZES = new Set(["HIVE", "HSBI", "ELIXIR", "CURATION"]);
   const THEME_STORAGE_KEY = "nectardrop_theme";
 
@@ -1752,6 +1753,64 @@
       list.unshift(record);
       localStorage.setItem(CHAIN_CLAIMS_STORAGE_KEY, JSON.stringify(list.slice(0, 100)));
     } catch {}
+  }
+
+  function loadWinRetryQueue() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(WIN_RETRY_STORAGE_KEY) || "[]");
+      return Array.isArray(raw) ? raw : [];
+    } catch { return []; }
+  }
+  function saveWinRetryQueue(list) {
+    try { localStorage.setItem(WIN_RETRY_STORAGE_KEY, JSON.stringify(list.slice(0, 100))); } catch {}
+  }
+  function enqueueWinRetry(payload) {
+    if (!payload || !payload.win_id) return;
+    const list = loadWinRetryQueue();
+    if (!list.some(x => x.win_id === payload.win_id)) {
+      list.unshift({ ...payload, attempts: 0, lastAttemptAt: 0 });
+      saveWinRetryQueue(list);
+    }
+  }
+  function removeWinRetry(winId) {
+    saveWinRetryQueue(loadWinRetryQueue().filter(x => x.win_id !== winId));
+  }
+  let flushingRetries = false;
+  function flushWinRetryQueue() {
+    if (flushingRetries || sandboxActive || !keychainVerified || currentUser === "guest") return;
+    if (!window.hive_keychain || typeof window.hive_keychain.requestCustomJson !== "function") return;
+    const queue = loadWinRetryQueue();
+    if (!queue.length) return;
+    const next = queue[0];
+    flushingRetries = true;
+    window.hive_keychain.requestCustomJson(
+      currentUser,
+      WIN_LOG_JSON_ID,
+      "Posting",
+      JSON.stringify({
+        win_id: next.win_id,
+        escrow: next.escrow || ESCROW_ACCOUNT,
+        player: next.player || currentUser,
+        prize: next.prize,
+        ts: next.ts || Date.now(),
+        rowIndex: next.rowIndex,
+        orderCode: next.orderCode,
+        proofId: next.proofId,
+        voucherId: next.voucherId,
+        amount: next.amount,
+        memo: next.memo
+      }),
+      `Retry Nectar Drop ${next.prize} win (${next.win_id})`,
+      res => {
+        flushingRetries = false;
+        if (res && res.success) {
+          removeWinRetry(next.win_id);
+          saveChainClaim({ type: "win", winId: next.win_id, txId: res.result?.id || res.result?.trx_id || next.win_id, player: next.player || currentUser, prize: next.prize, ts: Date.now() });
+          log(`⛓️ Flushed queued <strong>${next.prize}</strong> win (<code>${next.win_id}</code>).`);
+          setTimeout(flushWinRetryQueue, 400);
+        }
+      }
+    );
   }
 
   function loadLeaderboard() {
@@ -2201,17 +2260,20 @@
         res => {
           if (res && res.success) {
             const txId = res.result?.id || res.result?.trx_id || winId;
+            removeWinRetry(winId);
             saveChainClaim({ type: "win", winId, txId, player: user, prize, ts: Date.now() });
             setTrackerNote(`Win broadcast on-chain (tx: ${txId})`, winId);
             log(`⛓️ Broadcast <strong>${prize}</strong> win on-chain (<code>${winId}</code>) for @${user}.`);
           } else {
-            setTrackerNote(`Keychain prompt dismissed — win ID saved locally`, winId);
+            enqueueWinRetry(payload);
+            setTrackerNote(`Keychain prompt dismissed — queued for retry`, winId);
           }
         }
       );
     } else {
+      enqueueWinRetry(payload);
       saveChainClaim({ type: "win_local", winId, txId: "", player: user, prize, ts: Date.now() });
-      setTrackerNote(`Connect Hive Keychain to sign win tx`, winId);
+      setTrackerNote(`Queued for retry (sign in with Keychain)`, winId);
     }
     return winId;
   }
@@ -2263,6 +2325,7 @@
   async function syncChainLedger(force = false) {
     if (chainSyncInFlight) return;
     if (!force && Date.now() - lastChainSyncAt < 12000) return;
+    flushWinRetryQueue();
     chainSyncInFlight = true;
     syncChainBtn.disabled = true;
     syncChainBtn.textContent = "Scanning...";
@@ -4051,6 +4114,7 @@
       if (canFundHiveRebate()) {
         hivePool = Math.max(0, hivePool - HIVE_REBATE_COST);
         pendingPayouts.push({ winId, user, prize: "HIVE", tsMs: Date.now(), note: "0.250 HIVE rebate" });
+        broadcastWinOnChain(user, "HIVE", { rowIndex }, winId);
         spawnBurst(210, TRAY_BOTTOM + 12, "#e31337", 18); playWinSound("HIVE");
         log(`🎉 <strong>@${user}</strong> won <strong>0.25 HIVE</strong> (<code>${winId}</code>)!`);
         animateLanePush(laneIdx, "HIVE", () => { isAnimating = false; updateHUD(); showPrizePopup("HIVE", user, false, "", { winId, rowIndex }); });
@@ -4062,6 +4126,7 @@
       if (canFundHsbiPayout()) {
         hsbiPool = Math.max(0, hsbiPool - HSBI_UNIT_COST);
         pendingPayouts.push({ winId, user, prize: "HSBI", tsMs: Date.now(), note: "1.000 HIVE → @steembasicincome" });
+        broadcastWinOnChain(user, "HSBI", { rowIndex }, winId);
         spawnBurst(210, TRAY_BOTTOM + 12, "#2dd4bf", 18); playWinSound("HSBI");
         log(`🎉 <strong>@${user}</strong> won <strong>1 HSBI</strong> (<code>${winId}</code>)!`);
         animateLanePush(laneIdx, "HSBI", () => { isAnimating = false; updateHUD(); showPrizePopup("HSBI", user, false, "", { winId, rowIndex }); });
@@ -4076,6 +4141,7 @@
         const buyMemo = `ELIXIR:BUY:1.000000@${ask.toFixed(3)}:${orderCode}`;
         pendingPayouts.push({ winId, user: ELIXIR_SELLER_ACCOUNT, prize: "TRANCHE_BUY", amount: ask.toFixed(3), memo: buyMemo, orderCode, proofId, tsMs: Date.now(), note: `${ask.toFixed(3)} HIVE → @${ELIXIR_SELLER_ACCOUNT} (${orderCode})` });
         pendingPayouts.push({ winId, user, prize: "ELIXIR", orderCode, proofId, tsMs: Date.now(), note: `1 ELIXIR to @${user} (${orderCode})` });
+        broadcastWinOnChain(user, "ELIXIR", { rowIndex, orderCode, proofId, amount: ask.toFixed(3), memo: buyMemo }, winId);
         spawnBurst(210, TRAY_BOTTOM + 12, "#c084fc", 28); playWinSound("ELIXIR");
         log(`🍾 <strong>ELIXIR JACKPOT!</strong> @${user} won 1 ELIXIR (<code>${winId}</code>, proof <code>${proofId}</code>).`);
         animateLanePush(laneIdx, "ELIXIR", () => { isAnimating = false; updateHUD(); showPrizePopup("ELIXIR", user, false, "", { winId, orderCode, proofId, rowIndex }); });
@@ -4092,6 +4158,7 @@
         voteVouchers.push({ id: voucherId, owner: user, weightPct: tierWeight, seal, createdAt, noSave: true });
         saveVoteVouchers();
         recordVoteAward(tierWeight, createdAt);
+        broadcastWinOnChain(user, "CURATION", { rowIndex, voucherId }, winId);
         spawnBurst(210, TRAY_BOTTOM + 12, "#38bdf8", 18); playWinSound("CURATION");
         log(`🗳️ <strong>@${user}</strong> won a <strong>${tierWeight}% VOTE voucher</strong> (<code>${voucherId}</code> • NO SAVE • seal <code>${seal}</code>).`);
         animateLanePush(laneIdx, "CURATION", () => { isAnimating = false; updateHUD(); showPrizePopup("CURATION", user, false, "", { winId, voucherId, rowIndex }); });
@@ -4317,6 +4384,7 @@
       myReferralCode = await buildReferralCode(username);
       if (username !== SANDBOX_ACCOUNT && sandboxActive) { restoreSnapshot(liveSnapshot); resetSandboxPrizes(); liveSnapshot = null; sandboxActive = false; }
       generateMemoId(); closeLoginModal(); await fetchStakedElixir(username);
+      if (verified) flushWinRetryQueue();
       if (ADMIN_ACCOUNTS.includes(username)) syncChainLedger(true);
       updateHUD();
     };
