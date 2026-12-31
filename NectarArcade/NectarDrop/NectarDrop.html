@@ -1796,6 +1796,129 @@ gameMode) {
 
   let tray = sanitizeTrayVoteRows(PAID_INITIAL_TRAY.map(col => [...col]), "paid");
 
+  // === ENHANCED LEDGERS, 10 HIVE PAYOUT BUFFER, SINGLE-REFRESH TRAY & HSBI FLOOR ===
+  const DEPOSITS_LEDGER_KEY = "nectardrop_deposit_ledger_v1";
+  const WINNERS_LEDGER_KEY = "nectardrop_winners_ledger_v1";
+  const PAYOUTS_LEDGER_KEY = "nectardrop_payouts_ledger_v1";
+  const ALWAYS_MIN_HSBI_TOKENS = 1;
+  let trayRefreshedDropId = -1;
+  let prizePayoutsHiveTotal = 0.0;
+  let hsbiTokensLoaded = ALWAYS_MIN_HSBI_TOKENS;
+
+  function loadJsonStorage(key, fallback) {
+    try {
+      const raw = JSON.parse(localStorage.getItem(key) || "null");
+      return raw ?? fallback;
+    } catch { return fallback; }
+  }
+  function saveJsonStorage(key, value) {
+    try { localStorage.setItem(key, JSON.stringify(value)); } catch {}
+  }
+
+  let depositLedger = loadJsonStorage(DEPOSITS_LEDGER_KEY, {
+    totalHive: 0,
+    count: 0,
+    byPlayer: {},
+    entries: [],
+    updatedAt: 0
+  });
+  let winnersLedger = loadJsonStorage(WINNERS_LEDGER_KEY, []);
+  let payoutsLedger = loadJsonStorage(PAYOUTS_LEDGER_KEY, {
+    totalHivePaid: 0,
+    entries: []
+  });
+
+  function recordDepositLedgerEntry(from, amount, memo, trxId = "", tsMs = Date.now()) {
+    const amt = Number(amount) || 0;
+    if (amt <= 0) return;
+    const player = String(from || "unknown").toLowerCase();
+    const id = trxId || `dep_${player}_${Math.round(tsMs)}_${amt.toFixed(3)}`;
+    if (!depositLedger.entries.some(e => e.id === id)) {
+      depositLedger.entries.unshift({ id, from: player, amount: amt, memo: String(memo || ""), tsMs });
+      if (depositLedger.entries.length > 200) depositLedger.entries = depositLedger.entries.slice(0, 200);
+      depositLedger.byPlayer[player] = Number(((depositLedger.byPlayer[player] || 0) + amt).toFixed(6));
+      depositLedger.count += 1;
+      depositLedger.totalHive = Number((depositLedger.totalHive + amt).toFixed(6));
+      depositLedger.updatedAt = Date.now();
+      saveJsonStorage(DEPOSITS_LEDGER_KEY, depositLedger);
+    }
+  }
+
+  function recordWinnerLedger(entry) {
+    if (!entry) return;
+    const rec = {
+      winId: entry.winId || `win_${Date.now().toString(36)}`,
+      player: String(entry.player || "guest").toLowerCase(),
+      prize: String(entry.prize || "COIN").toUpperCase(),
+      amount: entry.amount || "",
+      orderCode: entry.orderCode || "",
+      proofId: entry.proofId || "",
+      txId: entry.txId || "",
+      mode: gameMode,
+      sandbox: Boolean(entry.sandbox),
+      ts: entry.ts || Date.now()
+    };
+    const idx = winnersLedger.findIndex(w => w.winId === rec.winId);
+    if (idx >= 0) winnersLedger[idx] = { ...winnersLedger[idx], ...rec };
+    else winnersLedger.unshift(rec);
+    if (winnersLedger.length > 250) winnersLedger = winnersLedger.slice(0, 250);
+    saveJsonStorage(WINNERS_LEDGER_KEY, winnersLedger);
+  }
+
+  function recordPayoutLedger(recipient, prize, amountHive, memo = "", txId = "") {
+    const amt = Math.max(0, Number(amountHive) || 0);
+    const rec = {
+      id: txId || `pay_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      recipient: String(recipient || "").toLowerCase(),
+      prize: String(prize || "HIVE").toUpperCase(),
+      amountHive: amt,
+      memo: String(memo || ""),
+      ts: Date.now()
+    };
+    payoutsLedger.entries.unshift(rec);
+    if (payoutsLedger.entries.length > 250) payoutsLedger.entries = payoutsLedger.entries.slice(0, 250);
+    payoutsLedger.totalHivePaid = Number((payoutsLedger.totalHivePaid + amt).toFixed(6));
+    prizePayoutsHiveTotal = payoutsLedger.totalHivePaid;
+    saveJsonStorage(PAYOUTS_LEDGER_KEY, payoutsLedger);
+  }
+
+  function getPrizeBufferStatus() {
+    const paidOut = Math.max(prizePayoutsHiveTotal, Number(payoutsLedger.totalHivePaid) || 0);
+    const bufferActive = paidOut < BUFFER_FLOOR_HIVE;
+    const bufferRemaining = Math.max(0, Number((BUFFER_FLOOR_HIVE - paidOut).toFixed(3)));
+    const reserveFloor = bufferActive ? BUFFER_FLOOR_HIVE : 0;
+    const distributableHive = Math.max(0, Number((paidHiveTotal - paidOut - reserveFloor).toFixed(3)));
+    return { paidOut, bufferActive, bufferRemaining, reserveFloor, distributableHive };
+  }
+
+  function ensureAlwaysOneHsbiOnRefresh() {
+    hsbiTokensLoaded = Math.max(ALWAYS_MIN_HSBI_TOKENS, hsbiTokensLoaded);
+    if (hsbiPool < HSBI_UNIT_COST) hsbiPool = HSBI_UNIT_COST;
+  }
+
+  function rebalanceTrayPrizesByPayouts() {
+    if (gameMode === "free" || sandboxActive) return;
+    const buf = getPrizeBufferStatus();
+    const canHive = buf.distributableHive >= HIVE_REBATE_COST && hivePool >= HIVE_REBATE_COST;
+    const canHsbi = buf.distributableHive >= HSBI_UNIT_COST && (hsbiPool >= HSBI_UNIT_COST || hsbiTokensLoaded >= 1);
+    const canElixir = canFundElixirBuy() && buf.distributableHive >= TRANCHE_UNIT_PRICE;
+
+    for (let l = 0; l < tray.length; l++) {
+      for (let r = 0; r < tray[l].length; r++) {
+        const cell = tray[l][r];
+        if (cell === "HIVE" && !canHive) {
+          tray[l][r] = canHsbi ? "HSBI" : "BONUS2";
+        } else if (cell === "HSBI" && !canHsbi) {
+          tray[l][r] = canHive ? "HIVE" : "COIN";
+        } else if (cell === "ELIXIR" && !canElixir) {
+          tray[l][r] = canHive ? "HIVE" : "BONUS2";
+        }
+      }
+    }
+    sanitizeTrayVoteRows(tray, "paid");
+  }
+
+
   function isVerifiedAdmin() {
     return keychainVerified && ADMIN_ACCOUNTS.includes(currentUser);
   }
@@ -1906,8 +2029,7 @@ JSON.stringify(nectarLedger)); } catch {} }
   let chainExcludedToNectar = 0;
   let chainNectarShareDue = 0;
 
-  function computeNectarShareS
-napshot(depositsBeforeLastPay, depositsSinceLastPay) {
+  function computeNectarShareSnapshot(depositsBeforeLastPay, depositsSinceLastPay) {
     const before = Math.max(0, Number(depositsBeforeLastPay) || 0);
     const since = Math.max(0, Number(depositsSinceLastPay) || 0);
     const gross = Number((before + since).toFixed(6));
@@ -2133,8 +2255,8 @@ VOTE_WINDOW_MS - now);
   let cupPrize = null;
 
   // === RESERVE & SOLVENCY HELPERS ===
-  function canFundHiveRebate() { return hivePool >= HIVE_REBATE_COST && housePool >= MIN_SOLVENCY_BUFFER_HIVE * 0.5; }
-  function canFundHsbiPayout() { return hsbiPool >= HSBI_UNIT_COST && housePool >= MIN_SOLVENCY_BUFFER_HIVE; }
+  function canFundHiveRebate() { const b = getPrizeBufferStatus(); return hivePool >= HIVE_REBATE_COST && b.distributableHive >= HIVE_REBATE_COST; }
+  function canFundHsbiPayout() { const b = getPrizeBufferStatus(); return (hsbiPool >= HSBI_UNIT_COST || hsbiTokensLoaded >= 1) && b.distributableHive >= HSBI_UNIT_COST; }
   function canFundElixirBuy() { return trancheRemaining > 0 && elixirPool >= TRANCHE_UNIT_PRICE; }
   function creditPaidPack(packHiveAmount, packPlays) {
     const amt = Math.max(0, Number(packHiveAmount) || PACK_PRICE_HIVE);
@@ -2285,6 +2407,7 @@ themeBtn.addEventListener("click", () => applyTheme(document.body.classList.cont
         res => {
           if (res && res.success) {
             const txId = res.result?.id || res.result?.trx_id || winId;
+            recordWinnerLedger({ winId, player: user, prize, txId, ts: Date.now() });
             saveChainClaim({ type: "win", winId, txId, player: user, prize, ts: Date.now() });
             setTrackerNote(`Win broadcast on-chain (tx: ${txId})`, winId);
             log(`⛓️ Broadcast <strong>${prize}</strong> win on-chain (<code>${winId}</code>) for @${user}.`);
@@ -2438,6 +2561,7 @@ tsMs,
               const key = trxId || `nd:${from}:${memo}:${asset.amount}`;
               if (!chainDeposits.has(key)) {
                 chainDeposits.set(key, { seq, from, amount: asset.amount, memo, tsMs });
+                recordDepositLedgerEntry(from, asset.amount, memo, trxId, tsMs);
                 chainPaidHive += asset.amount;
                 
 verifiedMemoIds.add(memo);
@@ -3616,6 +3740,9 @@ voteVouchers.length > 0 ? `${voteVouchers.length} avail • exp in ${nextExp}` :
 }
     redeemVoteBtn.disabled = voteVouchers.length === 0 || sandboxActive || isFree;
     refCountEl.textContent = `${creditedReferrees.size}`;
+    ensureAlwaysOneHsbiOnRefresh();
+    rebalanceTrayPrizesByPayouts();
+    if (hsbiCount) hsbiCount.textContent = `${Math.max(1, hsbiTokensLoaded)} HSBI (${hsbiPool.toFixed(2)} HIVE)`;
     updateReserveReadout(); updatePrizeTracker(); renderLeaderboard(); renderAdminQueue(); drawBoard();
   }
 
@@ -3720,6 +3847,14 @@ ev.tampered && c.valid && currentUser === CURATOR_ACCOUNT && !sandboxActive && c
     
 });
     if (!html) html = `<div class="queue-card">${sandboxActive ? "Sandbox mode: payouts are suppressed." : "No pending items."}</div>`;
+
+    const bufStatus = getPrizeBufferStatus();
+    const ledgerHtml = `<div class="queue-card" style="border-color:var(--gold);margin-bottom:8px;">
+      <div><strong>📒 Deposit Ledger Total:</strong> ${Math.max(paidHiveTotal, depositLedger.totalHive || 0).toFixed(3)} HIVE (${Math.max(lastScannedDepositCount, depositLedger.count || 0)} tx) • <strong>Paid Out:</strong> ${bufStatus.paidOut.toFixed(3)} HIVE • <strong>10 HIVE Buffer:</strong> ${bufStatus.bufferActive ? `ACTIVE (${bufStatus.bufferRemaining.toFixed(3)} left)` : "UNLOCKED ✓"}</div>
+      <div style="margin-top:4px;color:var(--muted);"><strong>Winners Ledger (${winnersLedger.length}):</strong> ${winnersLedger.slice(0, 5).map(w => `@${w.player}:${w.prize}${w.txId ? `(${w.txId.slice(0,8)})` : "(local)"}`).join(" • ") || "none yet"}</div>
+    </div>`;
+    html = ledgerHtml + html;
+
     adminQueue.innerHTML = html;
 
     const chainOpsCount = pendingPayouts.filter(p => p.prize !== "REF_PLAY" && (p.prize !== "TRANCHE_BUY" || !hasNectarMemoBeenSent(p.memo))).length;
@@ -4296,6 +4431,8 @@ style="color:var(--danger);">Scan failed: ${e?.message || e}</span>`;
   scanMissedBtn?.addEventListener("click", () => { if (isVerifiedAdmin()) scanMissedPrizesAndMentions(); });
 
   function resolvePush(laneIdx, user, activeDropIdAtStart, rowIndex = 4) {
+    if (trayRefreshedDropId === activeDropIdAtStart) { isAnimating = false; updateHUD(); return; }
+    trayRefreshedDropId = activeDropIdAtStart;
     const shiftedOut = tray[laneIdx].pop();
     const spawnRowIndex = 0;
     const spawnedIn = spawnCoinForLane(spawnRowIndex);
@@ -4344,6 +4481,7 @@ playWinSound(shiftedOut);
       if (canFundHiveRebate()) {
         hivePool = Math.max(0, hivePool - HIVE_REBATE_COST);
         pendingPayouts.push({ winId, user, prize: "HIVE", tsMs: Date.now(), note: "0.250 HIVE rebate" });
+        recordWinnerLedger({ winId, player: user, prize: "HIVE", amount: "0.250 HIVE" });
         spawnBurst(210, TRAY_BOTTOM + 12, "#e31337", 18); playWinSound("HIVE");
         log(`🎉 <strong>@${user}</strong> won <strong>0.25 HIVE</strong> (<code>${winId}</code>)!
 `);
@@ -4371,6 +4509,7 @@ user, prize: "HSBI", tsMs: Date.now(), note: "1.000 HIVE → @steembasicincome" 
         const buyMemo = `ELIXIR:BUY:1.000000@${ask.toFixed(3)}:${orderCode}`;
         pendingPayouts.push({ winId, user: ELIXIR_SELLER_ACCOUNT, prize: "TRANCHE_BUY", amount: ask.toFixed(3), memo: buyMemo, orderCode, proofId, tsMs: Date.now(), note: `${ask.toFixed(3)} HIVE → @${ELIXIR_SELLER_ACCOUNT} (${orderCode})` });
         pendingPayouts.push({ winId, user, prize: "ELIXIR", orderCode, proofId, tsMs: Date.now(), note: `1 ELIXIR to @${user} (${orderCode})` });
+        recordWinnerLedger({ winId, player: user, prize: "ELIXIR", amount: "1 ELIXIR", orderCode, proofId });
         spawnBurst(210, TRAY_BOTTOM + 12, "#c084fc", 28); playWinSound("ELIXIR");
         log(`🍾 <strong>ELIXIR JACKPOT!</strong> @${user} won 
 1 ELIXIR (<code>${winId}</code>, proof <code>${proofId}</code>).`);
@@ -4558,7 +4697,7 @@ coin.vx = Math.abs(coin.vx) * 0.65; }
     if (hasNectarMemoBeenSent(memo)) { log(`⛔ Duplicate memo blocked: <code>${memo}</code>`); return; }
     const amountStr = amountHive.toFixed(3);
     const finalize = () => {
-      recordSentNectarMemo(memo, amountHive, 1);
+      recordSentNectarMemo(memo, amountHive, 1); recordPayoutLedger(ELIXIR_SELLER_ACCOUNT, "NECTAR_SHARE", amountHive, memo);
       chainDepositsBeforeLastPay = chainGrossDepositsToBullion;
       chainDepositsSinceLastPay = 0;
       chainNetDepositsAfterBuffer = 0;
@@ -4587,17 +4726,17 @@ coin.vx = Math.abs(coin.vx) * 0.65; }
     if (first.prize === "TRANCHE_BUY") {
       const memo = first.memo || `ELIXIR:BUY:1.000000@${first.amount}:${first.orderCode}`;
       if (hasNectarMemoBeenSent(memo)) { removeFirstMatching(); updateHUD(); return; }
-      const onSent = () => { recordSentNectarMemo(memo, first.amount, 1); removeFirstMatching(); log(`
+      const onSent = () => { recordSentNectarMemo(memo, first.amount, 1); recordPayoutLedger(ELIXIR_SELLER_ACCOUNT, "TRANCHE_BUY", first.amount, memo); removeFirstMatching(); log(`
 🍾 Sent ${first.amount} HIVE → @${ELIXIR_SELLER_ACCOUNT} (<code>${memo}</code>).`); updateHUD(); };
       if (window.hive_keychain) window.hive_keychain.requestTransfer(ESCROW_ACCOUNT, ELIXIR_SELLER_ACCOUNT, first.amount, memo, "HIVE", r => { if (r?.success) onSent(); });
       else onSent();
     } else if (first.prize === "HIVE") {
-      const onSent = () => { removeFirstMatching(); log(`💸 Sent 0.250 HIVE → @${first.user}.`); updateHUD(); };
+      const onSent = () => { recordPayoutLedger(first.user, "HIVE", 0.250, `Nectar Drop HIVE prize ${first.winId || ""}`); removeFirstMatching(); log(`💸 Sent 0.250 HIVE → @${first.user}.`); updateHUD(); };
       if (window.hive_keychain) window.hive_keychain.requestTran
 sfer(ESCROW_ACCOUNT, first.user, "0.250", `Nectar Drop HIVE prize ${first.winId || ""}`.trim(), "HIVE", r => { if (r?.success) onSent(); });
       else onSent();
     } else if (first.prize === "HSBI") {
-      const onSent = () => { removeFirstMatching(); log(`📚 Sent 1.000 HIVE → @steembasicincome for @${first.user}.`); updateHUD(); };
+      const onSent = () => { recordPayoutLedger("steembasicincome", "HSBI", 1.000, `${first.user} ${first.winId || ""}`); removeFirstMatching(); log(`📚 Sent 1.000 HIVE → @steembasicincome for @${first.user}.`); updateHUD(); };
       if (window.hive_keychain) window.hive_keychain.requestTransfer(ESCROW_ACCOUNT, "steembasicincome", "1.000", `${first.user} ${first.winId || ""}`.trim(), "HIVE", r => { if (r?.success) onSent(); });
       else onSent();
     } else if (first.prize === "ELIXIR") {
@@ -4666,6 +4805,7 @@ ADMIN_ACCOUNTS.includes(user));
   });
 
   // === INIT ===
+  ensureAlwaysOneHsbiOnRefresh();
   applyTheme(loadTheme());
   captureIncomingRef();
   generateMemoId();
