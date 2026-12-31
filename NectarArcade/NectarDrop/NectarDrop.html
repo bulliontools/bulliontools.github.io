@@ -1765,13 +1765,14 @@
     const base = gameMode === "free" ? FREE_INITIAL_TRAY : PAID_INITIAL_TRAY;
     tray = sanitizeTrayVoteRows(base.map(col => [...col]), gameMode);
     if (gameMode === "paid" && !sandboxActive) {
+      const s = lastPoolMetrics.scarcityMultiplier;
       for (let l = 0; l < 5; l++) {
         for (let r = 0; r < 5; r++) {
           const cell = tray[l][r];
-          if (cell === "ELIXIR" && !canFundElixirBuy()) tray[l][r] = "COIN";
-          else if (cell === "HSBI" && !canFundHsbiPayout()) tray[l][r] = "COIN";
-          else if (cell === "HIVE" && !canFundHiveRebate()) tray[l][r] = "COIN";
-          else if (cell === "CURATION" && pickNextVoteWeightTier() === null) tray[l][r] = "BONUS2";
+          if (cell === "ELIXIR" && (!canFundElixirBuy() || s < 0.2)) tray[l][r] = "COIN";
+          else if (cell === "HSBI" && (!canFundHsbiPayout() || Math.random() > s)) tray[l][r] = "COIN";
+          else if (cell === "HIVE" && (!canFundHiveRebate() || Math.random() > s)) tray[l][r] = "COIN";
+          else if (cell === "CURATION" && (pickNextVoteWeightTier() === null || Math.random() > (0.5 + 0.5 * s))) tray[l][r] = "BONUS2";
         }
       }
     }
@@ -1955,6 +1956,44 @@
     const shareDue = Number((netSinceLastPay * 0.10).toFixed(6));
     const totalBufferHeld = Math.min(BUFFER_FLOOR_HIVE, Number((INITIAL_SEED_HIVE + gross).toFixed(6)));
     return { gross, before, since, bufferApplied, totalBufferHeld, netSinceLastPay, shareDue };
+  }
+
+  const SEED_BUFFER_TARGET_HIVE = 10.00;
+  let chainTotalPaidToNectarbytes = 0;
+  let chainPrizeOutflowsHive = 0;
+  let lastPoolMetrics = {
+    gross: 0,
+    paidNectar: 0,
+    seedBufferRemaining: SEED_BUFFER_TARGET_HIVE,
+    seedBufferRetired: false,
+    netPoolAfterNectar: 0,
+    effectivePool: 0,
+    scarcityMultiplier: 0.15
+  };
+
+  function computePoolAndScarcity({
+    grossDepositsHive,
+    paidToNectarbytesHive,
+    prizeOutflowsHive = 0
+  }) {
+    const gross = Math.max(0, Number(grossDepositsHive) || 0);
+    const paidNectar = Math.max(0, Number(paidToNectarbytesHive) || 0);
+    const seedBufferRemaining = Math.max(0, Number((SEED_BUFFER_TARGET_HIVE - paidNectar).toFixed(6)));
+    const seedBufferRetired = seedBufferRemaining <= 0;
+    const netPoolAfterNectar = Math.max(0, Number((gross - paidNectar).toFixed(6)));
+    const effectivePool = Math.max(0, Number((netPoolAfterNectar - (Number(prizeOutflowsHive) || 0)).toFixed(6)));
+    const seedFactor = seedBufferRetired ? 1.0 : 0.5;
+    const poolRatio = Math.min(1, effectivePool / 25);
+    const scarcityMultiplier = Math.max(0.15, Math.min(1.0, poolRatio * (0.5 + 0.5 * seedFactor)));
+    return {
+      gross,
+      paidNectar,
+      seedBufferRemaining,
+      seedBufferRetired,
+      netPoolAfterNectar,
+      effectivePool,
+      scarcityMultiplier
+    };
   }
 
   function hasNectarMemoBeenSent(memo) { return Boolean(memo) && sentNectarMemoSet.has(memo); }
@@ -2586,15 +2625,23 @@
         chainLastNectarPay = lastNectarSharePay;
         chainValidSentToNectar = Number(chainSentToNectarValid.toFixed(6));
         chainExcludedToNectar = Number(chainSentToNectarExcluded.toFixed(6));
+        chainTotalPaidToNectarbytes = Number(chainSentToNectarValid.toFixed(6));
+        chainPrizeOutflowsHive = Number((winHiveDeductions + winHsbiDeductions + winElixirDeductions).toFixed(6));
 
         const snap = computeNectarShareSnapshot(chainDepositsBeforeLastPay, chainDepositsSinceLastPay);
         chainNetDepositsAfterBuffer = snap.netSinceLastPay;
         chainNectarShareDue = snap.shareDue;
 
-        hivePool = Math.max(0, paidHiveTotal * SPLIT.hive - winHiveDeductions);
-        hsbiPool = Math.max(0, paidHiveTotal * SPLIT.hsbi - winHsbiDeductions);
-        elixirPool = Math.max(0, paidHiveTotal * SPLIT.elixir - winElixirDeductions);
-        housePool = Number(snap.totalBufferHeld.toFixed(6));
+        lastPoolMetrics = computePoolAndScarcity({
+          grossDepositsHive: paidHiveTotal,
+          paidToNectarbytesHive: chainTotalPaidToNectarbytes,
+          prizeOutflowsHive: chainPrizeOutflowsHive
+        });
+
+        hivePool = Math.max(0, lastPoolMetrics.netPoolAfterNectar * SPLIT.hive - winHiveDeductions);
+        hsbiPool = Math.max(0, lastPoolMetrics.netPoolAfterNectar * SPLIT.hsbi - winHsbiDeductions);
+        elixirPool = Math.max(0, lastPoolMetrics.netPoolAfterNectar * SPLIT.elixir - winElixirDeductions);
+        housePool = Number(lastPoolMetrics.seedBufferRemaining.toFixed(6));
         nectarLedger.earnedHive = Number((chainNectarShareAlreadyPaid + snap.shareDue).toFixed(6));
         nectarLedger.paidHive = Number(chainNectarShareAlreadyPaid.toFixed(6));
         saveNectarEarnedLedger();
@@ -3386,10 +3433,11 @@
     resHive.textContent = hivePool.toFixed(3);
     resHsbi.textContent = hsbiPool.toFixed(3);
     resElixir.textContent = elixirPool.toFixed(3);
-    resBuffer.textContent = housePool.toFixed(3);
+    resBuffer.textContent = lastPoolMetrics.seedBufferRemaining.toFixed(3);
+    const pct = Math.round((lastPoolMetrics.scarcityMultiplier || 0.15) * 100);
     if (paidHiveTotal <= 0) { reserveHealth.textContent = "Awaiting HIVE"; reserveHealth.style.color = "var(--muted)"; }
-    else if (housePool >= BUFFER_FLOOR_HIVE) { reserveHealth.textContent = `Buffer ${BUFFER_FLOOR_HIVE.toFixed(0)} HIVE (Seed ${INITIAL_SEED_HIVE.toFixed(0)}) ✓`; reserveHealth.style.color = "var(--green)"; }
-    else { reserveHealth.textContent = `Seed ${INITIAL_SEED_HIVE.toFixed(0)} + ${paidHiveTotal.toFixed(2)} HIVE`; reserveHealth.style.color = "var(--gold)"; }
+    else if (lastPoolMetrics.seedBufferRetired) { reserveHealth.textContent = `Seed Retired ✓ • Odds ${pct}% • Net ${lastPoolMetrics.effectivePool.toFixed(2)}`; reserveHealth.style.color = "var(--green)"; }
+    else { reserveHealth.textContent = `Seed Left ${lastPoolMetrics.seedBufferRemaining.toFixed(2)} • Odds ${pct}%`; reserveHealth.style.color = "var(--gold)"; }
   }
 
   function renderUnpaidSummary() {
@@ -3913,11 +3961,16 @@
     if (!sandboxActive && canFundElixirBuy() && !tray.flat().includes("ELIXIR")) return "ELIXIR";
     const voteAllowedHere = VOTE_ALLOWED_ROWS.has(targetRowIndex);
     const voteAvailable = voteAllowedHere && (sandboxActive || pickNextVoteWeightTier() !== null);
+    const s = sandboxActive ? 1.0 : (lastPoolMetrics.scarcityMultiplier || 0.15);
+    const pHive = 0.08 * s;
+    const pHsbi = pHive + 0.04 * s;
+    const pVote = pHsbi + 0.06 * (0.5 + 0.5 * s);
+    const pBonus = pVote + 0.07 * (0.75 + 0.25 * s);
     const r = Math.random();
-    if (r < 0.08 && (sandboxActive || canFundHiveRebate())) return "HIVE";
-    if (r < 0.12 && (sandboxActive || canFundHsbiPayout())) return "HSBI";
-    if (r < 0.18 && voteAvailable) return "CURATION";
-    if (r < 0.25) return "BONUS2";
+    if (r < pHive && (sandboxActive || canFundHiveRebate())) return "HIVE";
+    if (r < pHsbi && (sandboxActive || canFundHsbiPayout())) return "HSBI";
+    if (r < pVote && voteAvailable) return "CURATION";
+    if (r < pBonus) return "BONUS2";
     return "COIN";
   }
 
@@ -4380,7 +4433,13 @@
       chainDepositsSinceLastPay = 0;
       chainNetDepositsAfterBuffer = 0;
       chainNectarShareDue = 0;
-      housePool = Math.min(chainGrossDepositsToBullion, BUFFER_FLOOR_HIVE);
+      chainTotalPaidToNectarbytes = Number((chainTotalPaidToNectarbytes + amountHive).toFixed(6));
+      lastPoolMetrics = computePoolAndScarcity({
+        grossDepositsHive: chainGrossDepositsToBullion,
+        paidToNectarbytesHive: chainTotalPaidToNectarbytes,
+        prizeOutflowsHive: chainPrizeOutflowsHive
+      });
+      housePool = Number(lastPoolMetrics.seedBufferRemaining.toFixed(6));
       log(`💸 Sent <strong>${amountStr} HIVE</strong> (10% share) to @${ELIXIR_SELLER_ACCOUNT} (<code>${memo}</code>).`);
       updateHUD();
     };
@@ -4406,7 +4465,7 @@
     };
     if (first.prize === "TRANCHE_BUY") {
       const memo = first.memo || `ELIXIR:BUY:1.000000@${first.amount}:${first.orderCode}`;
-      if (hasNectarMemoBeenSent(memo)) { removeFirstMatching(); updateHUD(); return; }
+      if (hasNectarMemoBeenSent(memo)) { removeFirstMatching(); payoutLockInFlight = false; updateHUD(); return; }
       const onSent = () => { recordSentNectarMemo(memo, first.amount, 1); removeFirstMatching(); log(`🍾 Sent ${first.amount} HIVE → @${ELIXIR_SELLER_ACCOUNT} (<code>${memo}</code>).`); updateHUD(); };
       if (window.hive_keychain) window.hive_keychain.requestTransfer(ESCROW_ACCOUNT, ELIXIR_SELLER_ACCOUNT, first.amount, memo, "HIVE", r => { payoutLockInFlight = false; if (r?.success) onSent(); else updateHUD(); });
       else onSent();
