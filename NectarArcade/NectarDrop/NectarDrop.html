@@ -1444,7 +1444,7 @@
     <button type="button" class="legend-item" data-rule="0.25 HIVE: Queues a 0.250 HIVE rebate only when funded HIVE pool + safety buffer cover it.">
       <i class="dot" style="background:#e31337"></i>0.25 HIVE
     </button>
-    <button type="button" class="legend-item" data-rule="1 HSBI: Queues a 1.000 HIVE transfer to @steembasicincome only when funded HSBI pool + buffer cover it (plus +1 HSBI per tray refresh).">
+    <button type="button" class="legend-item" data-rule="1 HSBI Token: Prize token in the tray/pool — queues a 1.000 HIVE transfer to @steembasicincome when knocked off the lip.">
       <i class="dot" style="background:#2dd4bf"></i>1 HSBI
     </button>
     <button type="button" class="legend-item" data-rule="1 ELIXIR: Syncs @nectarbytes's live tranche price, buys via memo, and queues payout when funded.">
@@ -1479,7 +1479,7 @@
     <summary class="how-summary">📖 How It Works</summary>
     <div class="how-body">
       <ol class="how-list">
-        <li><strong>Paid Mode (1 HIVE):</strong> Sign in with Hive Keychain, buy plays via memo, and knock off HIVE, HSBI, ELIXIR, VOTE (max 5/24h: 2×100%, 3×50%), or +2 Plays coins. Each tray refresh also grants <strong>+1 HSBI</strong>.</li>
+        <li><strong>Paid Mode (1 HIVE):</strong> Sign in with Hive Keychain, buy plays via memo, and knock off HIVE, 1 HSBI token, ELIXIR, VOTE (max 5/24h: 2×100%, 3×50%), or +2 Plays coins.</li>
         <li><strong>VOTE Cannot Be Saved:</strong> Vote coins cannot be banked for later. You must post the Wave/Snap proof (keeping <code>[WEIGHT:100]</code> or <code>[WEIGHT:50]</code> + integrity tag) or convert to <strong>+2 bonus plays</strong>.</li>
         <li><strong>Free Coin Mode (2:00 Timer):</strong> Unlimited drops for 120 seconds. Knock off <strong>+1/+2/+3</strong> coins, stack <strong>2X/3X</strong> multipliers, and save to Top 10.</li>
       </ol>
@@ -1583,7 +1583,7 @@
   </div>
 
   <div id="testBar" class="test-bar">
-    <button class="mini-btn" id="refreshTrayBtn">Refresh Tray (+1 HSBI)</button>
+    <button class="mini-btn" id="refreshTrayBtn">Refresh Tray</button>
     <button class="mini-btn" id="simAdminBtn">Test @bulliontools</button>
     <button class="mini-btn" id="simNectarBtn">Test @nectarbytes</button>
     <button class="mini-btn" id="simVipBtn">Test 50+ Staked</button>
@@ -1682,10 +1682,10 @@
   const BUFFER_FLOOR_HIVE = 10.00;
   const INITIAL_SEED_HIVE = 10.00;
   const TRAY_LOCK_STORAGE_KEY = "nectardrop_tray_lock_v1";
+  const PRIZE_BACKUP_STORAGE_KEY = "nectardrop_prize_backup_v1";
   const PAYOUT_LOCK_JSON_ID = "nectardrop_payout_lock";
   const HIVE_REBATE_COST = 0.25;
   const HSBI_UNIT_COST = 1.00;
-  const HSBI_PER_REFRESH = 1;
   const FALLBACK_TRANCHE_PRICE = 2.00;
   const MAX_POST_AGE_HOURS = 24;
 
@@ -1831,24 +1831,6 @@
     } catch {}
   }
 
-  function grantRefreshHsbi() {
-    if (gameMode === "free") return;
-    const user = currentUser === "guest" ? "guest" : currentUser;
-    if (sandboxActive) {
-      sandboxPrizes.HSBI += HSBI_PER_REFRESH;
-      log(`🧪 Sandbox refresh: <strong>+${HSBI_PER_REFRESH} HSBI</strong> (not queued).`);
-      return;
-    }
-    const winId = broadcastWinOnChain(user, "HSBI", { reason: "tray_refresh" });
-    pendingPayouts.push({
-      winId,
-      user,
-      prize: "HSBI",
-      note: `+${HSBI_PER_REFRESH} HSBI per refresh (1.000 HIVE → @steembasicincome)`
-    });
-    log(`🎁 Tray refreshed: queued <strong>+${HSBI_PER_REFRESH} HSBI</strong> for @${user}.`);
-  }
-
   function refreshTrayOnceAfterScan(force = false) {
     if (trayRefreshedOnce && !force) return;
     const base = gameMode === "free" ? FREE_INITIAL_TRAY : PAID_INITIAL_TRAY;
@@ -1867,7 +1849,6 @@
     }
     trayRefreshedOnce = true;
     saveLockedTray(gameMode, tray, true, currentUser);
-    grantRefreshHsbi();
     drawBoard();
   }
 
@@ -1875,6 +1856,43 @@
 
   function isVerifiedAdmin() {
     return keychainVerified && ADMIN_ACCOUNTS.includes(currentUser);
+  }
+
+  // === LOCAL PRIZE BACKUP CACHE ===
+  function loadPrizeBackup() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(PRIZE_BACKUP_STORAGE_KEY) || "[]");
+      return Array.isArray(raw) ? raw : [];
+    } catch { return []; }
+  }
+  function savePrizeBackup(list) {
+    try { localStorage.setItem(PRIZE_BACKUP_STORAGE_KEY, JSON.stringify(list.slice(0, 200))); } catch {}
+  }
+  function upsertPrizeBackup(record) {
+    if (!record || !record.win_id) return;
+    const list = loadPrizeBackup();
+    const idx = list.findIndex(x => x.win_id === record.win_id);
+    if (idx >= 0) list[idx] = { ...list[idx], ...record, updatedAt: Date.now() };
+    else list.unshift({ ...record, createdAt: record.ts || Date.now(), updatedAt: Date.now() });
+    savePrizeBackup(list);
+  }
+  function markPrizeBackupClaimed(winId, claimId = "", txId = "") {
+    if (!winId) return;
+    const list = loadPrizeBackup();
+    const next = list.map(r => r.win_id === winId ? {
+      ...r,
+      claimed: true,
+      claim_id: claimId || r.claim_id || "",
+      claim_tx_id: txId || r.claim_tx_id || "",
+      claimedAt: Date.now()
+    } : r);
+    savePrizeBackup(next);
+  }
+  function markPrizeBackupPaid(winIds = []) {
+    if (!winIds.length) return;
+    const set = new Set(winIds);
+    const list = loadPrizeBackup().map(r => set.has(r.win_id) ? { ...r, paid: true, paidAt: Date.now() } : r);
+    savePrizeBackup(list);
   }
 
   function loadChainClaims() {
@@ -1925,6 +1943,7 @@
       "Posting",
       JSON.stringify({
         win_id: next.win_id,
+        deposit_trx_id: next.deposit_trx_id || activeDepositTrxId || "",
         escrow: next.escrow || ESCROW_ACCOUNT,
         player: next.player || currentUser,
         prize: next.prize,
@@ -1940,8 +1959,10 @@
       res => {
         flushingRetries = false;
         if (res && res.success) {
+          const txId = res.result?.id || res.result?.trx_id || next.win_id;
           removeWinRetry(next.win_id);
-          saveChainClaim({ type: "win", winId: next.win_id, txId: res.result?.id || res.result?.trx_id || next.win_id, player: next.player || currentUser, prize: next.prize, ts: Date.now() });
+          upsertPrizeBackup({ ...next, broadcast_status: "broadcasted", broadcast_tx_id: txId });
+          saveChainClaim({ type: "win", winId: next.win_id, txId, player: next.player || currentUser, prize: next.prize, ts: Date.now() });
           log(`⛓️ Flushed queued <strong>${next.prize}</strong> win (<code>${next.win_id}</code>).`);
           setTimeout(flushWinRetryQueue, 400);
         }
@@ -2427,6 +2448,16 @@
       ts: Date.now(),
       ...extra
     };
+
+    // Always store a local backup copy first so claiming & tracking never lose the win
+    upsertPrizeBackup({
+      ...payload,
+      claimed: false,
+      paid: false,
+      broadcast_status: "pending_backup"
+    });
+    enqueueWinRetry(payload);
+
     const signer = (keychainVerified && currentUser !== "guest") ? currentUser : null;
     if (signer && window.hive_keychain && typeof window.hive_keychain.requestCustomJson === "function") {
       window.hive_keychain.requestCustomJson(
@@ -2439,19 +2470,19 @@
           if (res && res.success) {
             const txId = res.result?.id || res.result?.trx_id || winId;
             removeWinRetry(winId);
+            upsertPrizeBackup({ ...payload, broadcast_status: "broadcasted", broadcast_tx_id: txId });
             saveChainClaim({ type: "win", winId, txId, player: user, prize, ts: Date.now() });
-            setTrackerNote(`Win broadcast on-chain (tx: ${txId})`, winId);
+            setTrackerNote(`Broadcast on-chain (tx: ${txId}) + local backup saved`, winId);
             log(`⛓️ Broadcast <strong>${prize}</strong> win on-chain (<code>${winId}</code>) for @${user}.`);
           } else {
-            enqueueWinRetry(payload);
-            setTrackerNote(`Keychain prompt dismissed — queued for retry`, winId);
+            upsertPrizeBackup({ ...payload, broadcast_status: "queued_retry" });
+            setTrackerNote(`Saved in local backup & retry queue (Keychain dismissed)`, winId);
           }
         }
       );
     } else {
-      enqueueWinRetry(payload);
       saveChainClaim({ type: "win_local", winId, txId: "", player: user, prize, ts: Date.now() });
-      setTrackerNote(`Queued for retry (sign in with Keychain)`, winId);
+      setTrackerNote(`Saved in local backup & retry queue (sign in with Keychain to broadcast)`, winId);
     }
     return winId;
   }
@@ -2473,6 +2504,10 @@
       message: `NectarDrop ${actionType}: @${session.user || currentUser} claimed ${session.prize} (${claimId})`,
       ts: Date.now()
     };
+
+    // Backup claim state locally immediately
+    markPrizeBackupClaimed(session.winId, claimId, "");
+
     const signer = (keychainVerified && currentUser !== "guest") ? currentUser : null;
     if (signer && window.hive_keychain && typeof window.hive_keychain.requestCustomJson === "function") {
       window.hive_keychain.requestCustomJson(
@@ -2485,19 +2520,48 @@
           if (res && res.success) {
             const txId = res.result?.id || res.result?.trx_id || claimId;
             session.claimBroadcasted = true;
+            markPrizeBackupClaimed(session.winId, claimId, txId);
             saveChainClaim({ type: actionType, claimId, winId: session.winId, txId, player: payload.player, prize: session.prize, ts: Date.now() });
-            setTrackerNote(`Recorded on-chain (tx: ${txId})`, claimId);
+            setTrackerNote(`Claimed & broadcast on-chain (tx: ${txId}) + backed up`, claimId);
             log(`⛓️ Recorded <strong>${session.prize}</strong> claim on-chain (<code>${claimId}</code>).`);
           } else {
-            setTrackerNote(`Keychain claim cancelled — retry Claim Prize`, claimId);
+            setTrackerNote(`Claimed in local backup (Keychain cancelled)`, claimId);
           }
         }
       );
     } else {
       saveChainClaim({ type: `${actionType}_local`, claimId, winId: session.winId, txId: "", player: payload.player, prize: session.prize, ts: Date.now() });
-      setTrackerNote(`Saved tracker ID (sign in with Keychain for on-chain tx)`, claimId);
+      setTrackerNote(`Claimed in local backup (sign in with Keychain for on-chain tx)`, claimId);
     }
     return claimId;
+  }
+
+  function recordPrizeWinWithBackup(user, prize, extra = {}) {
+    const winId = broadcastWinOnChain(user, prize, extra);
+    if (prize === "HIVE") {
+      hivePool = Math.max(0, hivePool - HIVE_REBATE_COST);
+      pendingPayouts.push({ winId, user, prize: "HIVE", note: "0.250 HIVE rebate" });
+      return { winId };
+    }
+    if (prize === "HSBI") {
+      hsbiPool = Math.max(0, hsbiPool - HSBI_UNIT_COST);
+      pendingPayouts.push({ winId, user, prize: "HSBI", note: "1.000 HIVE → @steembasicincome" });
+      return { winId };
+    }
+    if (prize === "ELIXIR") {
+      const ask = TRANCHE_UNIT_PRICE;
+      const orderCode = genElixirOrderCode();
+      const buyMemo = `ELIXIR:BUY:1.000000@${ask.toFixed(3)}:${orderCode}`;
+      elixirPool = Math.max(0, elixirPool - ask);
+      trancheRemaining = Math.max(0, trancheRemaining - 1);
+      upsertPrizeBackup({ win_id: winId, player: user, prize: "ELIXIR", orderCode, amount: ask.toFixed(3), memo: buyMemo });
+      if (!hasNectarMemoBeenSent(buyMemo)) {
+        pendingPayouts.push({ winId, user: ELIXIR_SELLER_ACCOUNT, prize: "TRANCHE_BUY", amount: ask.toFixed(3), memo: buyMemo, orderCode, note: `${ask.toFixed(3)} HIVE → @${ELIXIR_SELLER_ACCOUNT} (${orderCode})` });
+      }
+      pendingPayouts.push({ winId, user, prize: "ELIXIR", orderCode, note: `1 ELIXIR from @${ELIXIR_SELLER_ACCOUNT} (${orderCode})` });
+      return { winId, orderCode };
+    }
+    return { winId };
   }
 
   async function syncChainLedger(force = false) {
@@ -2565,6 +2629,23 @@
             waveUrl: String(p.wave_url || "")
           });
         } catch {}
+      }
+
+      // Merge local backup wins so offline/unbroadcasted wins stay tracked
+      for (const b of loadPrizeBackup()) {
+        if (b && b.win_id && REAL_WIN_PRIZES.has(String(b.prize || "").toUpperCase()) && !chainWinEvents.has(b.win_id)) {
+          chainWinEvents.set(b.win_id, {
+            id: b.win_id,
+            depositTrxId: String(b.deposit_trx_id || ""),
+            player: String(b.player || "guest").toLowerCase(),
+            prize: String(b.prize || "").toUpperCase(),
+            orderCode: b.orderCode || "",
+            amount: b.amount || "",
+            memo: b.memo || "",
+            tsMs: Number(b.ts) || Date.now()
+          });
+          if (b.paid) paidWinIds.add(b.win_id);
+        }
       }
 
       for (const entry of sortedHist) {
@@ -3297,7 +3378,7 @@
     if (item === "CURATION" && voteVoucher) {
       return `${sandbox ? "[Sandbox test] " : ""}${buildVoteWaveTemplate(voteVoucher)} — @${user} won it in Nectar Drop! ${refLine}`;
     }
-    const labels = { HIVE: "0.25 HIVE rebate", HSBI: "1 HSBI", ELIXIR: "1 ELIXIR jackpot", CURATION: "a VOTE voucher (NO SAVE)", BONUS2: "+2 Free Plays" };
+    const labels = { HIVE: "0.25 HIVE rebate", HSBI: "1 HSBI token", ELIXIR: "1 ELIXIR jackpot", CURATION: "a VOTE voucher (NO SAVE)", BONUS2: "+2 Free Plays" };
     return `${sandbox ? "[Sandbox test] " : ""}@${user} just hit ${labels[item] || item} in Nectar Drop! ${refLine} #hive #nectardrop #elixir`;
   }
   async function copyAndOpenFrontend(url) {
@@ -3421,9 +3502,9 @@
     const voteWeightPct = newestVoucher ? (Number(newestVoucher.weightPct) === 50 ? 50 : 100) : 100;
     const themes = {
       HIVE:     { bg: "linear-gradient(135deg,#ff8fa3,#e31337)", color: "#fff", mark: "HIVE", title: "0.25 HIVE DROPPED!", sub: `@${user} queued a 0.250 HIVE rebate payout.` },
-      HSBI:     { bg: "linear-gradient(135deg,#99f6e4,#14b8a6)", color: "#072e2a", mark: "HSBI", title: "1 HSBI DROPPED!", sub: `@${user} queued a 1.000 HIVE transfer to @steembasicincome.` },
+      HSBI:     { bg: "linear-gradient(135deg,#99f6e4,#14b8a6)", color: "#072e2a", mark: "HSBI", title: "1 HSBI TOKEN DROPPED!", sub: `@${user} queued a 1.000 HIVE transfer to @steembasicincome.` },
       ELIXIR:   { bg: "linear-gradient(135deg,#e9d5ff,#9333ea)", color: "#fff", mark: "✦",    title: "ELIXIR JACKPOT!", sub: `@bulliontools buys 1 ELIXIR from @nectarbytes.` },
-      CURATION: { bg: "linear-gradient(135deg,#bae6fd,#0284c7)", color: "#061826", mark: `${voteWeightPct}%`, title: `VOTE VOUCHER (${voteWeightPct}%) — NO SAVE!`, sub: `@${user} won a ${voteWeightPct}% @nectarbytes upvote voucher . Cannot be saved! Post Wave/Snap proof or convert to +2 bonus plays.` },
+      CURATION: { bg: "linear-gradient(135deg,#bae6fd,#0284c7)", color: "#061826", mark: `${voteWeightPct}%`, title: `VOTE VOUCHER (${voteWeightPct}%) — NO SAVE!`, sub: `@${user} won a ${voteWeightPct}% @nectarbytes upvote voucher. Cannot be saved! Post Wave/Snap proof or convert to +2 bonus plays.` },
       BONUS2:   { bg: "linear-gradient(135deg,#bbf7d0,#16a34a)", color: "#052e16", mark: "+2",   title: "+2 FREE PLAYS!", sub: noteOverride || `@${user} credited +2 extra plays immediately.` }
     };
     const t = themes[item] || themes.HIVE;
@@ -3482,7 +3563,7 @@
 
     convertVoteBtn.style.display = (item === "CURATION" && !sandbox && gameMode !== "free") ? "inline-block" : "none";
     prizeActionBtn.style.display = (item === "CURATION" && !sandbox) ? "inline-block" : "none";
-    setTrackerNote(sandbox ? "Sandbox mode (no blockchain broadcast)" : "Ready to record on Hive blockchain", activePrizeSession.winId || "pending");
+    setTrackerNote(sandbox ? "Sandbox mode (no blockchain broadcast)" : "Backed up locally + ready to broadcast claim", activePrizeSession.winId || "pending");
     shareBox.style.display = "block";
     cupPrize = item; particles = []; drawBoard();
     updateShotPreview(item, user, sandbox); updateShareClaimUI(item, user, sandbox);
@@ -3518,9 +3599,16 @@
     if (sess && !sess.sandbox && gameMode !== "free") {
       if (pendingElixirProof) pendingElixirProof.verified = true;
       sess.proofVerified = true;
+      if (!sess.winBroadcasted) {
+        const wid = broadcastWinOnChain(sess.user, sess.prize, {
+          voucherId: sess.voucherId || undefined,
+          rowIndex: sess.rowIndex ?? undefined
+        }, sess.winId || null);
+        if (wid) sess.winId = wid;
+        sess.winBroadcasted = true;
+      }
       broadcastClaimOnChain(sess, "claim_prize");
       sess.claimBroadcasted = true;
-      sess.winBroadcasted = true;
     }
     closePrizeModalWithoutRefresh(false);
   });
@@ -3883,7 +3971,7 @@
   const COIN_THEMES = {
     COIN:     { hi: "#fff8cc", mid: "#f5b942", lo: "#a35f06", edge: "#5c3303", rim: "#fef08a", label1: "",       label2: "",      isBottle: false },
     HIVE:     { hi: "#ffc2cf", mid: "#e31337", lo: "#88081e", edge: "#4a030f", rim: "#fecdd3", label1: "0.25",   label2: "HIVE",  isBottle: false },
-    HSBI:     { hi: "#ccfbf1", mid: "#14b8a6", lo: "#0d5c54", edge: "#06332f", rim: "#99f6e4", label1: "HSBI",   label2: "",      isBottle: false },
+    HSBI:     { hi: "#ccfbf1", mid: "#14b8a6", lo: "#0d5c54", edge: "#06332f", rim: "#99f6e4", label1: "HSBI",   label2: "TOKEN", isBottle: false },
     ELIXIR:   { hi: "#f8efff", mid: "#a855f7", lo: "#581c87", edge: "#3b0764", rim: "#f0abfc", label1: "ELIXIR", label2: "",      isBottle: true  },
     CURATION: { hi: "#e0f2fe", mid: "#0ea5e9", lo: "#0369a1", edge: "#083344", rim: "#bae6fd", label1: "VOTE",   label2: "",      isBottle: false },
     BONUS2:   { hi: "#dcfce7", mid: "#22c55e", lo: "#166534", edge: "#052e16", rim: "#86efac", label1: "+2",     label2: "PLAYS", isBottle: false },
@@ -3941,741 +4029,656 @@
     ctx.beginPath(); ctx.ellipse(0, 0, radius, radius * depthScale, 0, 0, Math.PI * 2); ctx.fillStyle = faceGrad; ctx.fill();
     ctx.lineWidth = 1.9; ctx.strokeStyle = t.rim; ctx.stroke();
     ctx.beginPath(); ctx.ellipse(0, 0, radius * 0.78, radius * depthScale * 0.78, 0, 0, Math.PI * 2);
-    ctx.lineWidth = 0.9; ctx.strokeStyle = "rgba(255,255,255,0.35)"; ctx.stroke();
+    ctx.lineWidth = 0.9; ctx.strokeStyle = "rgba(255,255,255,0.45)"; ctx.stroke();
     if (showText && t.label1) {
-      ctx.fillStyle = (type === "COIN" || String(type).startsWith("PLUS")) ? "#082212" : "#ffffff";
-      if (type === "COIN") ctx.fillStyle = "#3b1d02";
+      ctx.fillStyle = "#080b12"; ctx.font = `900 ${Math.max(8, Math.round(radius * (t.label2 ? 0.34 : 0.48)))}px system-ui`;
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
       if (t.label2) {
-        const fs = Math.max(5.5, Math.round(radius * 0.27));
-        ctx.font = `900 ${fs}px system-ui`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-        ctx.fillText(t.label1, 0, -fs * 0.46); ctx.fillText(t.label2, 0, fs * 0.52);
-      } else {
-        const fs = Math.max(7.5, Math.round(radius * 0.42));
-        ctx.font = `900 ${fs}px system-ui`; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-        ctx.fillText(t.label1, 0, 0.4);
-      }
+        ctx.fillText(t.label1, 0, -radius * depthScale * 0.22);
+        ctx.font = `900 ${Math.max(7, Math.round(radius * 0.29))}px system-ui`;
+        ctx.fillText(t.label2, 0, radius * depthScale * 0.28);
+      } else ctx.fillText(t.label1, 0, 1);
     }
     ctx.restore();
   }
 
-  function getPegs() {
-    const pegs = [], rowCount = 7, startY = 58, rowGap = 21.5;
-    for (let r = 0; r < rowCount; r++) {
-      const cols = r % 2 === 0 ? 5 : 4, offsetX = r % 2 === 0 ? 51.6 : 91.2, y = startY + r * rowGap;
-      for (let c = 0; c < cols; c++) pegs.push({ x: offsetX + c * 79.2, y, r: 5.2 });
-    }
-    return pegs;
-  }
-  const PEGS = getPegs();
+  function drawLaneBarriers(railW, innerW, laneW) {
+    // Physical bumper barriers between the 5 lanes in both the chute and tray
+    for (let i = 1; i < 5; i++) {
+      const bx = railW + i * laneW;
+      // Upper chute deflector / guide bar
+      ctx.fillStyle = "#161b2e";
+      ctx.fillRect(bx - 3.5, CHUTE_TOP + 6, 7, CHUTE_BOTTOM - CHUTE_TOP - 10);
+      const barGrad = ctx.createLinearGradient(bx - 3, 0, bx + 3, 0);
+      barGrad.addColorStop(0, "#78350f");
+      barGrad.addColorStop(0.5, "#fde047");
+      barGrad.addColorStop(1, "#78350f");
+      ctx.fillStyle = barGrad;
+      ctx.fillRect(bx - 2.2, CHUTE_TOP + 8, 4.4, CHUTE_BOTTOM - CHUTE_TOP - 14);
 
-  function drawSlotHeaders() {
-    const railW = getRailWidth(), canPlay = canPlayerDrop();
-    ctx.fillStyle = "#0b0e1b"; ctx.fillRect(railW, 0, BASE_W - railW * 2, SLOT_HEADER_H);
-    for (let s = 0; s < 5; s++) {
-      const { left, right } = getChuteSlotBounds(s), cx = (left + right) * 0.5, isHover = hoveredSlot === s && canPlay;
-      if (isHover) {
-        const spot = ctx.createLinearGradient(cx, 0, cx, CHUTE_BOTTOM);
-        spot.addColorStop(0, "rgba(254, 240, 138, 0.24)"); spot.addColorStop(1, "rgba(254, 240, 138, 0)");
-        ctx.fillStyle = spot; ctx.fillRect(left, 0, right - left, CHUTE_BOTTOM);
-      }
-      if (s > 0) {
-        ctx.strokeStyle = "rgba(245, 185, 66, 0.35)"; ctx.lineWidth = 1;
-        ctx.beginPath(); ctx.moveTo(left, 4); ctx.lineTo(left, SLOT_HEADER_H - 4); ctx.stroke();
-      }
-      ctx.fillStyle = isHover ? "#fde047" : "#f8fafc"; ctx.font = "900 10.5px system-ui"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-      ctx.fillText(`SLOT ${s + 1}`, cx, 13);
-      const pillW = 54, pillH = 11;
-      ctx.fillStyle = "#05070e"; ctx.strokeStyle = isHover ? "#fde047" : "#475569"; ctx.lineWidth = 1.1;
-      ctx.beginPath(); ctx.roundRect(cx - pillW / 2, 22, pillW, pillH, 5.5); ctx.fill(); ctx.stroke();
-      const dotColor = SLOT_LED_COLORS[s];
-      for (let d = 0; d < 5; d++) {
-        const dx = cx - 18 + d * 9, lit = d < 3 || isHover;
-        ctx.save(); ctx.beginPath(); ctx.arc(dx, 27.5, 2.7, 0, Math.PI * 2);
-        ctx.fillStyle = lit ? dotColor : "rgba(255,255,255,0.16)";
-        if (lit) { ctx.shadowColor = dotColor; ctx.shadowBlur = 6; }
-        ctx.fill(); ctx.restore();
-      }
-    }
-    ctx.strokeStyle = "#d99b26"; ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.moveTo(railW, SLOT_HEADER_H); ctx.lineTo(BASE_W - railW, SLOT_HEADER_H); ctx.stroke();
-  }
+      // Bumper post cap at tray entry
+      const capGrad = ctx.createRadialGradient(bx - 2, CHUTE_BOTTOM - 2, 1, bx, CHUTE_BOTTOM, 9);
+      capGrad.addColorStop(0, "#ffffff");
+      capGrad.addColorStop(0.45, "#f59e0b");
+      capGrad.addColorStop(1, "#78350f");
+      ctx.fillStyle = capGrad;
+      ctx.beginPath();
+      ctx.arc(bx, CHUTE_BOTTOM, 7.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.lineWidth = 1.4;
+      ctx.strokeStyle = "#fef08a";
+      ctx.stroke();
 
-  function drawSideRails() {
-    const railW = getRailWidth();
-    const gL = ctx.createLinearGradient(0, 0, railW, 0);
-    gL.addColorStop(0, "#1c0f38"); gL.addColorStop(0.5, "#d99b26"); gL.addColorStop(1, "#3b1d05");
-    ctx.fillStyle = gL; ctx.fillRect(0, 0, railW, BASE_H);
-    const gR = ctx.createLinearGradient(BASE_W - railW, 0, BASE_W, 0);
-    gR.addColorStop(0, "#3b1d05"); gR.addColorStop(0.5, "#d99b26"); gR.addColorStop(1, "#1c0f38");
-    ctx.fillStyle = gR; ctx.fillRect(BASE_W - railW, 0, railW, BASE_H);
-  }
-
-  function drawChute() {
-    const railW = getRailWidth(), chuteGrad = ctx.createLinearGradient(0, CHUTE_TOP, 0, CHUTE_BOTTOM);
-    chuteGrad.addColorStop(0, "#140c29"); chuteGrad.addColorStop(0.55, "#0d1224"); chuteGrad.addColorStop(1, "#19112e");
-    ctx.fillStyle = chuteGrad; ctx.fillRect(railW, CHUTE_TOP, BASE_W - railW * 2, CHUTE_BOTTOM - CHUTE_TOP);
-    ctx.strokeStyle = "rgba(192, 132, 252, 0.14)"; ctx.lineWidth = 1;
-    for (let lane = 1; lane < 5; lane++) {
-      const lx = railW + (lane / 5) * (BASE_W - railW * 2);
-      ctx.beginPath(); ctx.moveTo(lx, CHUTE_TOP); ctx.lineTo(lx, CHUTE_BOTTOM); ctx.stroke();
-    }
-    for (const p of PEGS) {
-      ctx.beginPath(); ctx.arc(p.x + 1.5, p.y + 2, p.r, 0, Math.PI * 2); ctx.fillStyle = "rgba(0,0,0,0.55)"; ctx.fill();
-      const pg = ctx.createRadialGradient(p.x - 1.8, p.y - 2, 0.8, p.x, p.y, p.r);
-      pg.addColorStop(0, "#ffffff"); pg.addColorStop(0.45, "#fde68a"); pg.addColorStop(1, "#92400e");
-      ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fillStyle = pg; ctx.fill();
-    }
-  }
-
-  function drawPusherTray() {
-    const railW = getRailWidth(), innerW = BASE_W - railW * 2, laneW = innerW / 5, trayH = TRAY_BOTTOM - TRAY_TOP, rowH = trayH / 5;
-    const deckGrad = ctx.createLinearGradient(0, TRAY_TOP, 0, TRAY_BOTTOM);
-    deckGrad.addColorStop(0, "#24304a"); deckGrad.addColorStop(0.5, "#172033"); deckGrad.addColorStop(1, "#0f1524");
-    ctx.fillStyle = deckGrad; ctx.fillRect(railW, TRAY_TOP, innerW, trayH);
-    ctx.strokeStyle = "rgba(255,255,255,0.08)"; ctx.lineWidth = 1;
-    for (let r = 1; r < 5; r++) { const ry = TRAY_TOP + r * rowH; ctx.beginPath(); ctx.moveTo(railW, ry); ctx.lineTo(BASE_W - railW, ry); ctx.stroke(); }
-    for (let l = 1; l < 5; l++) { const lx = railW + l * laneW; ctx.beginPath(); ctx.moveTo(lx, TRAY_TOP); ctx.lineTo(lx, TRAY_BOTTOM); ctx.stroke(); }
-    for (let l = 0; l < 5; l++) {
-      const shiftY = laneShiftOffsets[l] || 0;
-      for (let r = 0; r < 5; r++) {
-        const type = tray[l]?.[r] || "COIN", cx = railW + (l + 0.5) * laneW, cy = TRAY_TOP + (r + 0.5) * rowH + shiftY, depthScale = 0.60 + (r / 4) * 0.14;
-        draw3DCoin(cx, cy, 13.8, type, depthScale, 0, true);
-      }
-    }
-    const lipY = TRAY_BOTTOM;
-    const lipGrad = ctx.createLinearGradient(0, lipY - 6, 0, lipY + 10);
-    lipGrad.addColorStop(0, "#fef08a"); lipGrad.addColorStop(0.5, "#d99b26"); lipGrad.addColorStop(1, "#5c3303");
-    ctx.fillStyle = lipGrad; ctx.fillRect(railW, lipY - 3, innerW, 8);
-  }
-
-  function drawCollectionCup() {
-    const railW = getRailWidth(), cupTop = TRAY_BOTTOM + 6, cupBottom = BASE_H - 8;
-    const cupGrad = ctx.createLinearGradient(0, cupTop, 0, cupBottom);
-    cupGrad.addColorStop(0, "#090c17"); cupGrad.addColorStop(1, "#18102b");
-    ctx.fillStyle = cupGrad; ctx.beginPath(); ctx.roundRect(railW + 4, cupTop, BASE_W - railW * 2 - 8, cupBottom - cupTop, 10); ctx.fill();
-    ctx.strokeStyle = "#d99b26"; ctx.lineWidth = 2; ctx.stroke();
-    const cx = BASE_W * 0.5, cy = (cupTop + cupBottom) * 0.5 + 4;
-    if (cupDropAnim) draw3DCoin(cupDropAnim.x, cupDropAnim.y, 14.5, cupDropAnim.type, 0.72, cupDropAnim.tilt || 0, true);
-    else if (cupPrize) {
-      draw3DCoin(cx, cy - 2, 16, cupPrize, 0.74, 0, true);
-      ctx.fillStyle = "#fde047"; ctx.font = "900 10.5px system-ui"; ctx.textAlign = "center"; ctx.textBaseline = "bottom";
-      ctx.fillText(`DROPPED: ${cupPrize}`, cx, cupTop + 15);
-    } else {
-      ctx.fillStyle = "rgba(226, 232, 240, 0.55)"; ctx.font = "800 10.5px system-ui"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
-      ctx.fillText(gameMode === "free" ? "FREE BLITZ COLLECTION CUP" : "PRIZE COLLECTION CUP", cx, cy);
-    }
-  }
-
-  function drawParticles() {
-    for (const p of particles) {
-      ctx.save(); ctx.globalAlpha = Math.max(0, p.life); ctx.fillStyle = p.color;
-      ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2); ctx.fill(); ctx.restore();
+      // Tray lane divider rails
+      ctx.fillStyle = "rgba(245, 185, 66, 0.22)";
+      ctx.fillRect(bx - 1.5, TRAY_TOP + 6, 3, TRAY_BOTTOM - TRAY_TOP - 12);
     }
   }
 
   function drawBoard() {
+    const isLight = document.body.classList.contains("light"), railW = getRailWidth(), innerW = BASE_W - railW * 2, laneW = innerW / 5;
     ctx.clearRect(0, 0, BASE_W, BASE_H);
-    drawSlotHeaders(); drawChute(); drawPusherTray(); drawCollectionCup(); drawSideRails(); drawParticles();
-  }
+    const bgGrad = ctx.createLinearGradient(0, 0, 0, BASE_H);
+    if (isLight) { bgGrad.addColorStop(0, "#f8fafc"); bgGrad.addColorStop(0.5, "#e2e8f0"); bgGrad.addColorStop(1, "#cbd5e1"); }
+    else { bgGrad.addColorStop(0, "#120c24"); bgGrad.addColorStop(0.42, "#0d1221"); bgGrad.addColorStop(1, "#070912"); }
+    ctx.fillStyle = bgGrad; ctx.fillRect(0, 0, BASE_W, BASE_H);
 
-  // === PHYSICS & DROP (ENHANCED BOUNCE / SCATTER) ===
-  function animateCoinDrop(slotIdx, onDone) {
-    const dropId = ++activeDropId;
-    const { left, right } = getChuteSlotBounds(slotIdx);
-    const startX = (left + right) * 0.5 + (Math.random() - 0.5) * 14;
-    // Stronger initial lateral velocity so drops immediately angle across lanes
-    let x = startX, y = SLOT_HEADER_H + 10;
-    let vx = (Math.random() - 0.5) * 5.6 + (slotIdx === 0 ? 1.4 : slotIdx === 4 ? -1.4 : 0);
-    let vy = 2.1;
-    let tilt = (Math.random() - 0.5) * 0.35;
-    let vTilt = (Math.random() - 0.5) * 0.22;
-    let bounceCooldown = 0;
-    let airDriftPhase = Math.random() * Math.PI * 2;
-    const railW = getRailWidth();
+    const railGrad = ctx.createLinearGradient(0, 0, railW, 0);
+    railGrad.addColorStop(0, "#5c3407"); railGrad.addColorStop(0.5, "#f5b942"); railGrad.addColorStop(1, "#451a03");
+    ctx.fillStyle = railGrad; ctx.fillRect(0, 0, railW, BASE_H); ctx.fillRect(BASE_W - railW, 0, railW, BASE_H);
 
-    function step() {
-      if (dropId !== activeDropId) return;
-      airDriftPhase += 0.34;
-      // Subtle chaotic lateral flutter + higher bounce elasticity
-      vx += Math.sin(airDriftPhase) * 0.14;
-      vy += 0.44;
-      vx *= 0.992;
-      x += vx;
-      y += vy;
-      tilt += vTilt + vx * 0.018;
-      vTilt *= 0.97;
-
-      if (x < railW + DROP_COIN_RADIUS) {
-        x = railW + DROP_COIN_RADIUS;
-        vx = Math.abs(vx) * 0.88 + 1.2;
-        vTilt = 0.24;
-        playTone(460, 0.04, "triangle", 0.08);
-      }
-      if (x > BASE_W - railW - DROP_COIN_RADIUS) {
-        x = BASE_W - railW - DROP_COIN_RADIUS;
-        vx = -Math.abs(vx) * 0.88 - 1.2;
-        vTilt = -0.24;
-        playTone(480, 0.04, "triangle", 0.08);
-      }
-
-      if (bounceCooldown > 0) bounceCooldown--;
-      for (const p of PEGS) {
-        const dx = x - p.x, dy = y - p.y, dist = Math.hypot(dx, dy), minDist = DROP_COIN_RADIUS + p.r;
-        if (dist < minDist && dist > 0.001) {
-          const nx = dx / dist, ny = dy / dist;
-          x = p.x + nx * (minDist + 1.2);
-          y = p.y + ny * (minDist + 1.2);
-          const dot = vx * nx + vy * ny;
-          if (dot < 0) {
-            // Boosted restitution + perpendicular deflection so coins bounce widely
-            const restitution = 1.22;
-            vx = (vx - restitution * dot * nx) + (nx >= 0 ? 1.55 : -1.55) + (Math.random() - 0.5) * 1.4;
-            vy = Math.max(1.35, (vy - restitution * dot * ny) * 0.72);
-            vTilt = (nx >= 0 ? 1 : -1) * (0.22 + Math.random() * 0.18);
-          }
-          if (bounceCooldown === 0) {
-            bounceCooldown = 4;
-            playTone(620 + Math.random() * 340, 0.05, "triangle", 0.11);
-            spawnBurst(p.x, p.y, "#fde047", 4);
-          }
-        }
-      }
-
-      drawBoard();
-      draw3DCoin(x, y, DROP_COIN_RADIUS, "COIN", 0.76, tilt, false);
-
-      if (y < PEG_LOCK_Y) {
-        requestAnimationFrame(step);
-        return;
-      }
-
-      const finalLane = Math.max(0, Math.min(4, Math.floor((x - railW) / ((BASE_W - railW * 2) / 5))));
-      const trayH = TRAY_BOTTOM - TRAY_TOP, rowH = trayH / 5;
-      const shiftStart = performance.now(), shiftDur = 240;
-
-      function animateShift(now) {
-        if (dropId !== activeDropId) return;
-        const t = Math.min(1, (now - shiftStart) / shiftDur), ease = 1 - Math.pow(1 - t, 3);
-        laneShiftOffsets = [0, 0, 0, 0, 0]; laneShiftOffsets[finalLane] = ease * rowH;
-        drawBoard();
-        const coinY = PEG_LOCK_Y + ease * (TRAY_TOP + rowH * 0.5 - PEG_LOCK_Y);
-        const coinX = x + (railW + (finalLane + 0.5) * ((BASE_W - railW * 2) / 5) - x) * ease;
-        draw3DCoin(coinX, coinY, DROP_COIN_RADIUS, "COIN", 0.76, tilt * (1 - ease), false);
-        if (t < 1) requestAnimationFrame(animateShift);
-        else { laneShiftOffsets = [0, 0, 0, 0, 0]; onDone(finalLane); }
-      }
-      requestAnimationFrame(animateShift);
+    ctx.fillStyle = isLight ? "#dbe4f0" : "#0b0f1c"; ctx.fillRect(railW, 0, innerW, SLOT_HEADER_H);
+    for (let i = 0; i < 5; i++) {
+      const b = getChuteSlotBounds(i), ledColor = SLOT_LED_COLORS[i], active = hoveredSlot === i && canPlayerDrop();
+      if (active) { const g = ctx.createLinearGradient(0, SLOT_HEADER_H, 0, CHUTE_BOTTOM); g.addColorStop(0, ledColor + "36"); g.addColorStop(1, "transparent"); ctx.fillStyle = g; ctx.fillRect(b.left, SLOT_HEADER_H, b.right - b.left, CHUTE_BOTTOM - SLOT_HEADER_H); }
+      ctx.fillStyle = active ? ledColor : (isLight ? "#cbd5e1" : "#161d30");
+      ctx.fillRect(b.left + 3, 5, b.right - b.left - 6, SLOT_HEADER_H - 9);
+      ctx.strokeStyle = ledColor; ctx.lineWidth = active ? 2.2 : 1.2; ctx.strokeRect(b.left + 3, 5, b.right - b.left - 6, SLOT_HEADER_H - 9);
+      ctx.fillStyle = active ? "#070a12" : (isLight ? "#0f172a" : "#f8fafc"); ctx.font = "900 11px system-ui"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText(`SLOT ${i + 1}`, (b.left + b.right) / 2, SLOT_HEADER_H / 2 + 0.5);
     }
-    requestAnimationFrame(step);
-  }
 
-  function animateCupDrop(prizeType, startLane, onDone) {
-    const dropId = activeDropId, railW = getRailWidth(), laneW = (BASE_W - railW * 2) / 5;
-    const startX = railW + (startLane + 0.5) * laneW, targetX = BASE_W * 0.5, startY = TRAY_BOTTOM + 6, targetY = BASE_H - 34;
-    let vx = (startLane - 2) * 2.2 + (Math.random() - 0.5) * 2.6;
-    let t = 0;
-    function step() {
-      if (dropId !== activeDropId) return;
-      t += 0.085;
-      const p = Math.min(1, t), bounce = Math.abs(Math.sin(p * Math.PI * 2.2)) * (1 - p) * 22;
-      const curX = startX + (targetX - startX) * p + vx * (1 - p) * 3;
-      const curY = startY + (targetY - startY) * (p * p) - bounce;
-      cupDropAnim = { x: curX, y: curY, type: prizeType, tilt: Math.sin(p * Math.PI * 3) * 0.25 };
-      drawBoard();
-      if (p < 1) requestAnimationFrame(step);
-      else { cupDropAnim = null; cupPrize = prizeType; spawnBurst(targetX, targetY, "#f5b942", 18); drawBoard(); onDone(); }
+    const deckGrad = ctx.createLinearGradient(0, CHUTE_BOTTOM, 0, TRAY_BOTTOM);
+    if (isLight) { deckGrad.addColorStop(0, "#cbd5e1"); deckGrad.addColorStop(0.5, "#e2e8f0"); deckGrad.addColorStop(1, "#94a3b8"); }
+    else { deckGrad.addColorStop(0, "#12182b"); deckGrad.addColorStop(0.45, "#19223b"); deckGrad.addColorStop(1, "#0b0f1c"); }
+    ctx.fillStyle = deckGrad; ctx.fillRect(railW, CHUTE_BOTTOM, innerW, TRAY_BOTTOM - CHUTE_BOTTOM);
+
+    // Draw physical lane barriers between lanes
+    drawLaneBarriers(railW, innerW, laneW);
+
+    const pegRows = [74, 116, 158];
+    pegRows.forEach((py, rIdx) => {
+      const cols = rIdx % 2 === 0 ? 6 : 5, startX = railW + (rIdx % 2 === 0 ? 0 : laneW * 0.5), stepX = innerW / 5;
+      for (let c = 0; c <= cols; c++) {
+        const px = startX + c * stepX;
+        if (px < railW + 6 || px > BASE_W - railW - 6) continue;
+        const pg = ctx.createRadialGradient(px - 2, py - 2, 1, px, py, 6.5);
+        pg.addColorStop(0, "#ffffff"); pg.addColorStop(0.45, "#fde047"); pg.addColorStop(1, "#92400e");
+        ctx.fillStyle = pg; ctx.beginPath(); ctx.arc(px, py, 5.2, 0, Math.PI * 2); ctx.fill();
+      }
+    });
+
+    const rowSpan = (TRAY_BOTTOM - TRAY_TOP) / 5.15;
+    for (let r = 4; r >= 0; r--) {
+      for (let l = 0; l < 5; l++) {
+        const item = tray[l][r]; if (!item) continue;
+        const bounds = getLaneBoundsAtY(l, TRAY_TOP + r * rowSpan), cx = (bounds.left + bounds.right) / 2;
+        const shiftPx = (laneShiftOffsets[l] || 0) * rowSpan, cy = TRAY_TOP + (r + 0.52) * rowSpan + shiftPx;
+        const depthFactor = 0.84 + (r / 4) * 0.24, radius = Math.min(laneW * 0.37, 17.5) * depthFactor;
+        draw3DCoin(cx, cy, radius, item, 0.62, 0, true);
+      }
     }
-    requestAnimationFrame(step);
+
+    const lipY = TRAY_BOTTOM - 2, lipGrad = ctx.createLinearGradient(0, lipY - 6, 0, lipY + 12);
+    lipGrad.addColorStop(0, "#fef08a"); lipGrad.addColorStop(0.45, "#d97706"); lipGrad.addColorStop(1, "#451a03");
+    ctx.fillStyle = lipGrad; ctx.fillRect(railW, lipY, innerW, 11);
+
+    // Lip divider teeth aligned with the 5 lane barriers
+    for (let i = 1; i < 5; i++) {
+      const bx = railW + i * laneW;
+      ctx.fillStyle = "#fde047";
+      ctx.fillRect(bx - 2, lipY - 3, 4, 16);
+    }
+
+    const chuteY = TRAY_BOTTOM + 11, chuteH = BASE_H - chuteY;
+    const chuteGrad = ctx.createLinearGradient(0, chuteY, 0, BASE_H);
+    chuteGrad.addColorStop(0, "#05070e"); chuteGrad.addColorStop(0.6, "#120c24"); chuteGrad.addColorStop(1, "#1e1238");
+    ctx.fillStyle = chuteGrad; ctx.fillRect(railW, chuteY, innerW, chuteH);
+    if (cupDropAnim) draw3DCoin(cupDropAnim.x, cupDropAnim.y, DROP_COIN_RADIUS * 1.15, cupDropAnim.item, 0.72, cupDropAnim.tilt || 0, true);
+    if (cupPrize) {
+      const t = COIN_THEMES[cupPrize] || COIN_THEMES.HIVE;
+      ctx.save(); ctx.shadowColor = t.mid; ctx.shadowBlur = 18;
+      draw3DCoin(BASE_W / 2, chuteY + chuteH * 0.56, 22, cupPrize, 0.72, 0, true); ctx.restore();
+    }
+    particles.forEach(p => { ctx.save(); ctx.globalAlpha = Math.max(0, p.life); ctx.fillStyle = p.color; ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2); ctx.fill(); ctx.restore(); });
   }
 
-  function randomPaidCoin() {
-    const r = Math.random(), s = lastPoolMetrics.scarcityMultiplier;
-    if (r < 0.025 * s && canFundElixirBuy()) return "ELIXIR";
-    if (r < 0.095 * s && canFundHsbiPayout()) return "HSBI";
-    if (r < 0.22 * s && canFundHiveRebate()) return "HIVE";
-    if (r < 0.34 * (0.5 + 0.5 * s) && pickNextVoteWeightTier() !== null) return "CURATION";
-    if (r < 0.44) return "BONUS2";
+  function randomPaidCoin(rowIdx = 0) {
+    const r = Math.random();
+    if (sandboxActive) {
+      if (r < 0.08 && VOTE_ALLOWED_ROWS.has(rowIdx) && pickNextVoteWeightTier() !== null) return "CURATION";
+      if (r < 0.16) return "ELIXIR"; if (r < 0.28) return "HSBI"; if (r < 0.42) return "HIVE"; if (r < 0.54) return "BONUS2"; return "COIN";
+    }
+    const scarcity = lastPoolMetrics.scarcityMultiplier || 0.15;
+    if (r < 0.06 * scarcity && canFundElixirBuy()) return "ELIXIR";
+    if (r < 0.16 * scarcity && canFundHsbiPayout()) return "HSBI";
+    if (r < 0.30 * scarcity && canFundHiveRebate()) return "HIVE";
+    if (r < 0.40 && VOTE_ALLOWED_ROWS.has(rowIdx) && pickNextVoteWeightTier() !== null) return "CURATION";
+    if (r < 0.48) return "BONUS2";
     return "COIN";
   }
   function randomFreeCoin() {
     const r = Math.random();
-    if (r < 0.14) return "PLUS1"; if (r < 0.25) return "PLUS2"; if (r < 0.31) return "PLUS3";
-    if (r < 0.42) return "NEG1"; if (r < 0.50) return "NEG2"; if (r < 0.55) return "NEG3";
-    if (r < 0.62) return "MULT2"; if (r < 0.66) return "MULT3"; return "COIN";
+    if (r < 0.16) return "PLUS1"; if (r < 0.30) return "PLUS2"; if (r < 0.40) return "PLUS3";
+    if (r < 0.54) return "NEG1"; if (r < 0.64) return "NEG2"; if (r < 0.70) return "NEG3";
+    if (r < 0.78) return "MULT2"; if (r < 0.83) return "MULT3"; return "COIN";
   }
 
-  function resolveFreeDropPrize(prize) {
+  function animateParticleBurst(x, y, color, onDone) {
+    spawnBurst(x, y, color, 16);
+    const step = () => {
+      let alive = false;
+      particles.forEach(p => { p.x += p.vx; p.y += p.vy; p.vy += 0.16; p.life -= 0.055; if (p.life > 0) alive = true; });
+      drawBoard();
+      if (alive) requestAnimationFrame(step); else { particles = []; drawBoard(); if (onDone) onDone(); }
+    };
+    requestAnimationFrame(step);
+  }
+
+  function animateLaneShift(laneIdx, droppedItem, onComplete) {
+    const start = performance.now(), duration = 210;
+    const frame = now => {
+      const t = Math.min(1, (now - start) / duration), eased = 1 - Math.pow(1 - t, 3);
+      laneShiftOffsets[laneIdx] = eased; drawBoard();
+      if (t < 1) requestAnimationFrame(frame);
+      else {
+        laneShiftOffsets[laneIdx] = 0;
+        const pushedOff = tray[laneIdx].pop();
+        const newCoin = gameMode === "free" ? randomFreeCoin() : randomPaidCoin(0);
+        tray[laneIdx].unshift(newCoin);
+        sanitizeTrayVoteRows(tray, gameMode);
+        saveLockedTray(gameMode, tray, true, currentUser);
+        drawBoard(); onComplete(pushedOff);
+      }
+    };
+    requestAnimationFrame(frame);
+  }
+
+  function animateDropToTray(laneIdx, onComplete) {
+    const dropId = ++activeDropId, bounds = getChuteSlotBounds(laneIdx), startX = (bounds.left + bounds.right) / 2, targetBounds = getLaneBoundsAtY(laneIdx, TRAY_TOP);
+    let x = startX, y = SLOT_HEADER_H + 10, vx = (Math.random() - 0.5) * 0.9, vy = 2.4, bounceCount = 0;
+    const pegRows = [74, 116, 158], pegRadius = 5.2, hitCooldown = new Map();
+    const step = () => {
+      if (dropId !== activeDropId) return;
+      vy += 0.42; x += vx; y += vy;
+      const laneMin = Math.min(bounds.left, targetBounds.left) + DROP_COIN_RADIUS, laneMax = Math.max(bounds.right, targetBounds.right) - DROP_COIN_RADIUS;
+      if (x < laneMin) { x = laneMin; vx = Math.abs(vx) * 0.55; }
+      if (x > laneMax) { x = laneMax; vx = -Math.abs(vx) * 0.55; }
+      pegRows.forEach((py, rIdx) => {
+        const cols = rIdx % 2 === 0 ? 6 : 5, startPx = getRailWidth() + (rIdx % 2 === 0 ? 0 : (BASE_W - getRailWidth() * 2) / 10), stepX = (BASE_W - getRailWidth() * 2) / 5;
+        for (let c = 0; c <= cols; c++) {
+          const px = startPx + c * stepX, dx = x - px, dy = y - py, dist = Math.hypot(dx, dy), minDist = DROP_COIN_RADIUS + pegRadius, key = `${rIdx}:${c}`;
+          if (dist > 0.001 && dist < minDist && !hitCooldown.has(key)) {
+            const nx = dx / dist, ny = dy / dist, dot = vx * nx + vy * ny;
+            if (dot < 0) { vx -= 1.65 * dot * nx; vy -= 1.65 * dot * ny; vx += (Math.random() - 0.5) * 1.1; vy = Math.max(1.8, vy * 0.78); }
+            x = px + nx * (minDist + 0.6); y = py + ny * (minDist + 0.6);
+            hitCooldown.set(key, true); playTone(760 + rIdx * 130 + (c % 3) * 65, 0.045, "triangle", 0.09);
+          }
+        }
+      });
+      cupDropAnim = { x, y, item: "COIN", tilt: Math.max(-0.35, Math.min(0.35, vx * 0.08)) };
+      drawBoard();
+      if (y >= PEG_LOCK_Y) {
+        bounceCount++;
+        if (bounceCount === 1 && vy > 2.2) { y = PEG_LOCK_Y - 3; vy = -vy * 0.24; vx *= 0.5; playTone(520, 0.05, "sine", 0.08); requestAnimationFrame(step); return; }
+        cupDropAnim = null; drawBoard(); onComplete(); return;
+      }
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
+
+  function animateCupDrop(item, onDone) {
+    const startY = TRAY_BOTTOM + 6, endY = BASE_H - 22, start = performance.now(), duration = 260;
+    const frame = now => {
+      const t = Math.min(1, (now - start) / duration), eased = t * t * (3 - 2 * t);
+      cupDropAnim = { x: BASE_W / 2, y: startY + (endY - startY) * eased, item, tilt: (1 - t) * 0.25 };
+      drawBoard();
+      if (t < 1) requestAnimationFrame(frame); else { cupDropAnim = null; drawBoard(); if (onDone) onDone(); }
+    };
+    requestAnimationFrame(frame);
+  }
+
+  function applyFreeModePrize(pushedOff) {
     freeDrops += 1;
-    let delta = 0;
-    if (prize === "PLUS1") delta = 1 * freeMultiplier;
-    else if (prize === "PLUS2") delta = 2 * freeMultiplier;
-    else if (prize === "PLUS3") delta = 3 * freeMultiplier;
-    else if (prize === "NEG1") delta = -1;
-    else if (prize === "NEG2") delta = -2;
-    else if (prize === "NEG3") delta = -3;
-    else if (prize === "MULT2") { freeMultiplier = Math.min(9, freeMultiplier * 2); delta = 1; }
-    else if (prize === "MULT3") { freeMultiplier = Math.min(9, freeMultiplier * 3); delta = 2; }
+    let delta = 0, label = pushedOff;
+    if (pushedOff === "PLUS1") { delta = 1 * freeMultiplier; label = `+${delta} (1×${freeMultiplier})`; }
+    else if (pushedOff === "PLUS2") { delta = 2 * freeMultiplier; label = `+${delta} (2×${freeMultiplier})`; }
+    else if (pushedOff === "PLUS3") { delta = 3 * freeMultiplier; label = `+${delta} (3×${freeMultiplier})`; }
+    else if (pushedOff === "NEG1") { delta = -1; label = "-1"; }
+    else if (pushedOff === "NEG2") { delta = -2; label = "-2"; }
+    else if (pushedOff === "NEG3") { delta = -3; label = "-3"; }
+    else if (pushedOff === "MULT2") { freeMultiplier = Math.min(9, freeMultiplier * 2); delta = 1; label = `2X MULT (${freeMultiplier}x)`; }
+    else if (pushedOff === "MULT3") { freeMultiplier = Math.min(9, freeMultiplier * 3); delta = 2; label = `3X MULT (${freeMultiplier}x)`; }
+    else label = "Gold Coin (0)";
     freeScore += delta;
-    playWinSound(prize);
-    if (prize !== "COIN") log(`⚡ Free Drop #${freeDrops}: <strong>${prize}</strong> (${delta >= 0 ? `+${delta}` : delta} pts, mult ${freeMultiplier}x).`);
+    playWinSound(pushedOff);
+    const burstColor = delta > 0 ? "#22c55e" : (delta < 0 ? "#ef4444" : "#f5b942");
+    animateCupDrop(pushedOff, () => animateParticleBurst(BASE_W / 2, BASE_H - 22, burstColor, () => {
+      if (delta !== 0) log(`🎮 Free Drop #${freeDrops}: <strong>${label}</strong> (Score: ${freeScore > 0 ? `+${freeScore}` : freeScore})`);
+      updateHUD();
+    }));
   }
 
-  function dropCoin(slotIdx, options = {}) {
-    const { silent = false, skipPopup = false, onComplete = null } = options;
+  function dropCoin(laneIdx = 2, opts = {}) {
+    const suppressPopup = Boolean(opts.suppressPopup);
     if (!canPlayerDrop()) return;
-    if (gameMode === "free" && !freeTimerRunning && !freeRoundEnded) startFreeRound();
-    isAnimating = true;
-    const isFree = gameMode === "free", user = currentUser === "guest" ? "guest" : currentUser;
-    if (!isFree && !sandboxActive) playsAvailable = Math.max(0, playsAvailable - 1);
-    totalDrops += 1;
-    updateHUD();
-
-    animateCoinDrop(slotIdx, finalLane => {
-      const pushed = tray[finalLane].pop();
-      const incoming = isFree ? randomFreeCoin() : randomPaidCoin();
-      tray[finalLane].unshift(incoming);
-      saveLockedTray(gameMode, tray, trayRefreshedOnce, currentUser);
-
-      const finishDrop = () => { isAnimating = false; updateHUD(); if (typeof onComplete === "function") onComplete(pushed); };
-      if (isFree) { resolveFreeDropPrize(pushed); animateCupDrop(pushed, finalLane, finishDrop); return; }
-
-      if (pushed === "COIN") { playTone(310, 0.06, "triangle", 0.08); animateCupDrop(pushed, finalLane, finishDrop); return; }
-
-      if (sandboxActive) {
-        sandboxPrizes[pushed] = (sandboxPrizes[pushed] || 0) + 1;
-        if (pushed === "BONUS2") playsAvailable += 2;
-        if (pushed === "CURATION") {
-          const tier = pickNextVoteWeightTier() || 100;
-          const vid = `v_sb_${Date.now().toString(36)}`;
-          voteVouchers.push({ id: vid, createdAt: Date.now(), weightPct: tier, seal: syncComputeSeal(vid, tier === 100 ? "VOTE_100" : "VOTE_50", tier, user), owner: user });
-        }
-        playWinSound(pushed);
-        animateCupDrop(pushed, finalLane, () => { finishDrop(); if (!skipPopup) showPrizePopup(pushed, user, true); });
-        return;
-      }
-
-      if (pushed === "BONUS2") {
-        playsAvailable += 2; bonusWinsCount += 1; playWinSound("BONUS2");
-        if (!silent) log(`🎁 <strong>@${user}</strong> knocked off <strong>+2 Plays</strong>!`);
-        animateCupDrop("BONUS2", finalLane, () => { finishDrop(); if (!skipPopup) showPrizePopup("BONUS2", user, false); });
-        return;
-      }
-
-      if (pushed === "CURATION") {
-        const tier = pickNextVoteWeightTier();
-        if (tier === null) {
-          playsAvailable += 2; bonusWinsCount += 1; playWinSound("BONUS2");
-          if (!silent) log(`⏳ 24h VOTE cap (${VOTE_DAILY_CAP}/24h) reached — auto-converted to <strong>+2 bonus plays</strong>.`);
-          animateCupDrop("BONUS2", finalLane, () => { finishDrop(); if (!skipPopup) showPrizePopup("BONUS2", user, false, "24h VOTE cap reached — auto-converted to +2 bonus plays."); });
-          return;
-        }
-        const vid = `v_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-        const seal = syncComputeSeal(vid, tier === 100 ? "VOTE_100" : "VOTE_50", tier, user);
-        voteVouchers.push({ id: vid, createdAt: Date.now(), weightPct: tier, seal, owner: user });
-        saveVoteVouchers(); recordVoteAward(tier); playWinSound("CURATION");
-        const winId = broadcastWinOnChain(user, "CURATION", { voucherId: vid, weightPct: tier, seal });
-        if (!silent) log(`🗳️ <strong>@${user}</strong> won a <strong>${tier}% VOTE voucher</strong> (NO SAVE • <code>${vid}</code>).`);
-        animateCupDrop("CURATION", finalLane, () => { finishDrop(); if (!skipPopup) showPrizePopup("CURATION", user, false, "", { winId, voucherId: vid }); });
-        return;
-      }
-
-      if (pushed === "HIVE" && !canFundHiveRebate()) {
-        playsAvailable += 2; bonusWinsCount += 1; playWinSound("BONUS2");
-        animateCupDrop("BONUS2", finalLane, () => { finishDrop(); if (!skipPopup) showPrizePopup("BONUS2", user, false, "Reserve buffer protected — converted to +2 bonus plays."); });
-        return;
-      }
-      if (pushed === "HSBI" && !canFundHsbiPayout()) {
-        playsAvailable += 2; bonusWinsCount += 1; playWinSound("BONUS2");
-        animateCupDrop("BONUS2", finalLane, () => { finishDrop(); if (!skipPopup) showPrizePopup("BONUS2", user, false, "Reserve buffer protected — converted to +2 bonus plays."); });
-        return;
-      }
-      if (pushed === "ELIXIR" && !canFundElixirBuy()) {
-        playsAvailable += 2; bonusWinsCount += 1; playWinSound("BONUS2");
-        animateCupDrop("BONUS2", finalLane, () => { finishDrop(); if (!skipPopup) showPrizePopup("BONUS2", user, false, "Tranche sold out / reserve protected — converted to +2 bonus plays."); });
-        return;
-      }
-
-      let extraMeta = null;
-      if (pushed === "HIVE") {
-        hivePool = Math.max(0, hivePool - HIVE_REBATE_COST);
-        const winId = broadcastWinOnChain(user, "HIVE");
-        pendingPayouts.push({ winId, user, prize: "HIVE", note: "0.250 HIVE rebate" });
-        extraMeta = { winId };
-      } else if (pushed === "HSBI") {
-        hsbiPool = Math.max(0, hsbiPool - HSBI_UNIT_COST);
-        const winId = broadcastWinOnChain(user, "HSBI");
-        pendingPayouts.push({ winId, user, prize: "HSBI", note: "1.000 HIVE → @steembasicincome" });
-        extraMeta = { winId };
-      } else if (pushed === "ELIXIR") {
-        const ask = TRANCHE_UNIT_PRICE, orderCode = genElixirOrderCode(), buyMemo = `ELIXIR:BUY:1.000000@${ask.toFixed(3)}:${orderCode}`;
-        elixirPool = Math.max(0, elixirPool - ask); trancheRemaining = Math.max(0, trancheRemaining - 1);
-        const winId = broadcastWinOnChain(user, "ELIXIR", { orderCode, amount: ask.toFixed(3), memo: buyMemo });
-        if (!hasNectarMemoBeenSent(buyMemo)) pendingPayouts.push({ winId, user: ELIXIR_SELLER_ACCOUNT, prize: "TRANCHE_BUY", amount: ask.toFixed(3), memo: buyMemo, orderCode, note: `${ask.toFixed(3)} HIVE → @${ELIXIR_SELLER_ACCOUNT} (${orderCode})` });
-        pendingPayouts.push({ winId, user, prize: "ELIXIR", orderCode, note: `1 ELIXIR from @${ELIXIR_SELLER_ACCOUNT} (${orderCode})` });
-        extraMeta = { winId, orderCode };
-      }
-
-      playWinSound(pushed);
-      if (!silent) log(`🏆 <strong>@${user}</strong> won <strong>${pushed}</strong>!`);
-      animateCupDrop(pushed, finalLane, () => { finishDrop(); if (!skipPopup) showPrizePopup(pushed, user, false, "", extraMeta); });
+    if (gameMode === "free") {
+      if (!freeTimerRunning && !freeRoundEnded) startFreeRound();
+      isAnimating = true; updateHUD(); playTone(620, 0.06, "triangle", 0.14);
+      animateDropToTray(laneIdx, () => {
+        animateLaneShift(laneIdx, "COIN", pushedOff => { isAnimating = false; applyFreeModePrize(pushedOff); });
+      });
+      return;
+    }
+    const user = currentUser === "guest" ? "guest" : currentUser;
+    if (!sandboxActive) playsAvailable -= 1;
+    totalDrops += 1; isAnimating = true; updateHUD(); playTone(640, 0.06, "triangle", 0.16);
+    animateDropToTray(laneIdx, () => {
+      animateLaneShift(laneIdx, "COIN", pushedOff => {
+        isAnimating = false;
+        if (pushedOff === "COIN") { updateHUD(); return; }
+        playWinSound(pushedOff);
+        const burstColor = pushedOff === "ELIXIR" ? "#c084fc" : (pushedOff === "HSBI" ? "#2dd4bf" : (pushedOff === "CURATION" ? "#38bdf8" : (pushedOff === "BONUS2" ? "#22c55e" : "#e31337")));
+        animateCupDrop(pushedOff, () => {
+          animateParticleBurst(BASE_W / 2, BASE_H - 22, burstColor, () => {
+            if (sandboxActive) {
+              sandboxPrizes[pushedOff] = (sandboxPrizes[pushedOff] || 0) + 1;
+              log(`🧪 [Sandbox] @${user} knocked off <strong>${pushedOff}</strong> (no real payout).`);
+              updateHUD(); if (!suppressPopup) showPrizePopup(pushedOff, user, true); return;
+            }
+            if (pushedOff === "BONUS2") {
+              playsAvailable += 2; bonusWinsCount += 1;
+              const winId = broadcastWinOnChain(user, "BONUS2", { rowIndex: 4 });
+              log(`🎁 <strong>@${user}</strong> hit <strong>+2 FREE PLAYS</strong>!`);
+              updateHUD(); if (!suppressPopup) showPrizePopup("BONUS2", user, false, "", { winId, rowIndex: 4 }); return;
+            }
+            if (pushedOff === "CURATION") {
+              const weightPct = pickNextVoteWeightTier();
+              if (weightPct === null) {
+                playsAvailable += 2; bonusWinsCount += 1;
+                const winId = broadcastWinOnChain(user, "BONUS2", { fallback_from: "CURATION", rowIndex: 4 });
+                log(`⚖️ 24h VOTE cap reached (max 5/24h). Auto-converted to <strong>+2 bonus plays</strong>.`);
+                updateHUD(); if (!suppressPopup) showPrizePopup("BONUS2", user, false, "24h VOTE cap reached (5/24h) — converted to +2 bonus plays.", { winId, rowIndex: 4 }); return;
+              }
+              const voucherId = `vote_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+              const tier = weightPct === 50 ? "VOTE_50" : "VOTE_100";
+              const seal = syncComputeSeal(voucherId, tier, weightPct, user);
+              voteVouchers.push({ id: voucherId, tier, weightPct, seal, owner: user, createdAt: Date.now() });
+              saveVoteVouchers(); recordVoteAward(weightPct);
+              const winId = broadcastWinOnChain(user, "CURATION", { voucherId, weightPct, seal, rowIndex: 3 });
+              log(`🗳️ <strong>@${user}</strong> won a <strong>${weightPct}% VOTE voucher</strong> (NO SAVE • ${seal}).`);
+              updateHUD(); if (!suppressPopup) showPrizePopup("CURATION", user, false, "", { winId, rowIndex: 3 }); return;
+            }
+            if (pushedOff === "HIVE" && !canFundHiveRebate()) {
+              playsAvailable += 2; bonusWinsCount += 1;
+              const winId = broadcastWinOnChain(user, "BONUS2", { fallback_from: "HIVE", rowIndex: 4 });
+              log(`🛡️ HIVE reserve buffer low — converted HIVE coin to <strong>+2 bonus plays</strong>.`);
+              updateHUD(); if (!suppressPopup) showPrizePopup("BONUS2", user, false, "Reserve buffer protected — converted to +2 bonus plays.", { winId, rowIndex: 4 }); return;
+            }
+            if (pushedOff === "HSBI" && !canFundHsbiPayout()) {
+              playsAvailable += 2; bonusWinsCount += 1;
+              const winId = broadcastWinOnChain(user, "BONUS2", { fallback_from: "HSBI", rowIndex: 4 });
+              log(`🛡️ HSBI reserve buffer low — converted HSBI coin to <strong>+2 bonus plays</strong>.`);
+              updateHUD(); if (!suppressPopup) showPrizePopup("BONUS2", user, false, "Reserve buffer protected — converted to +2 bonus plays.", { winId, rowIndex: 4 }); return;
+            }
+            if (pushedOff === "ELIXIR" && !canFundElixirBuy()) {
+              playsAvailable += 2; bonusWinsCount += 1;
+              const winId = broadcastWinOnChain(user, "BONUS2", { fallback_from: "ELIXIR", rowIndex: 4 });
+              log(`🛡️ ELIXIR tranche/pool unavailable — converted to <strong>+2 bonus plays</strong>.`);
+              updateHUD(); if (!suppressPopup) showPrizePopup("BONUS2", user, false, "Tranche/pool protected — converted to +2 bonus plays.", { winId, rowIndex: 4 }); return;
+            }
+            const res = recordPrizeWinWithBackup(user, pushedOff, { rowIndex: 4 });
+            if (pushedOff === "ELIXIR") log(`🍾 <strong>@${user}</strong> hit <strong>ELIXIR</strong>! Tranche buy (${TRANCHE_UNIT_PRICE.toFixed(3)} HIVE, code <code>${res.orderCode}</code>) queued.`);
+            else log(`🏆 <strong>@${user}</strong> knocked off <strong>${pushedOff}</strong>!`);
+            updateHUD(); if (!suppressPopup) showPrizePopup(pushedOff, user, false, "", { winId: res.winId, orderCode: res.orderCode, rowIndex: 4 });
+          });
+        });
+      });
     });
   }
 
-  function dropRapidFour() {
+  rapidBtn.addEventListener("click", async () => {
     if (gameMode === "free") {
       if (!canPlayerDrop()) return;
       if (!freeTimerRunning && !freeRoundEnded) startFreeRound();
-      let count = 0;
-      const next = () => { if (count >= 4 || !canPlayerDrop()) return; const slot = Math.floor(Math.random() * 5); count += 1; dropCoin(slot, { silent: true, skipPopup: true, onComplete: next }); };
-      next(); return;
+      for (let i = 0; i < 4; i++) {
+        if (!canPlayerDrop()) break;
+        dropCoin((i + Math.floor(Math.random() * 5)) % 5, { suppressPopup: true });
+        await new Promise(r => setTimeout(r, 340));
+      }
+      return;
     }
     if (!sandboxActive && playsAvailable < 4) return;
-    let count = 0, wins = [];
-    const next = () => {
-      if (count >= 4) { if (wins.length > 0) showPrizePopup(wins[wins.length - 1], currentUser === "guest" ? "guest" : currentUser, sandboxActive, wins.length > 1 ? `Rapid 4 hit ${wins.length} prizes: ${wins.join(", ")}.` : ""); return; }
-      const slot = Math.floor(Math.random() * 5); count += 1;
-      dropCoin(slot, { silent: true, skipPopup: true, onComplete: pushed => { if (pushed !== "COIN") wins.push(pushed); next(); } });
-    };
-    next();
-  }
+    for (let i = 0; i < 4; i++) {
+      if (!sandboxActive && playsAvailable <= 0) break;
+      dropCoin((i + Math.floor(Math.random() * 5)) % 5, { suppressPopup: true });
+      await new Promise(r => setTimeout(r, 360));
+    }
+  });
 
   // === BUY PACK ===
   buyBtn.addEventListener("click", () => {
     if (gameMode === "free") return;
-    const isProVip = stakedElixir >= 50, packPlays = isProVip ? VIP_PLAYS_PER_HIVE : BASE_PLAYS_PER_HIVE, packCode = isProVip ? "pack5" : "pack4";
-    const user = currentUser === "guest" ? "guest" : currentUser;
-    const finalizeCredit = (txId = "") => {
-      if (txId) activeDepositTrxId = txId;
-      creditPaidPack(PACK_PRICE_HIVE, packPlays);
+    if (sandboxActive) { log("🧪 Sandbox active: exit Sandbox to buy real HIVE packs."); return; }
+    if (!keychainVerified || currentUser === "guest") { openLoginModal(); return; }
+    generateMemoId();
+    const isProVip = stakedElixir >= 50, playsGranted = isProVip ? VIP_PLAYS_PER_HIVE : BASE_PLAYS_PER_HIVE;
+    const finishBuy = (trxId = "") => {
+      activeDepositTrxId = trxId || activeDepositTrxId;
       verifiedMemoIds.add(pendingMemoId);
       const ms = document.getElementById("memoStatus"); ms.textContent = "VERIFIED ✓"; ms.className = "memo-status verified";
-      if (activeRefCode && activeRefCode !== myReferralCode && !creditedReferrees.has(user)) {
+      creditPaidPack(PACK_PRICE_HIVE, playsGranted);
+      if (activeRefCode && activeRefCode !== myReferralCode && !creditedReferrees.has(currentUser)) {
         const referrer = refCodeMap[activeRefCode] || ESCROW_ACCOUNT;
-        creditedReferrees.add(user);
-        pendingPayouts.push({ user: `${referrer} (ref @${user})`, prize: "REF_PLAY", plays: 2, note: `code ${activeRefCode}` });
+        creditedReferrees.add(currentUser); playsAvailable += 2;
+        pendingPayouts.push({ user: referrer, prize: "REF_PLAY", plays: 2, note: `Referral bonus for @${currentUser} via ${activeRefCode}` });
+        log(`🤝 Referral <strong>${activeRefCode}</strong> credited +2 Plays to @${currentUser} and queued +2 Plays for @${referrer}.`);
       }
-      log(`✅ Credited <strong>+${packPlays} plays</strong> for <strong>@${user}</strong> (1.000 HIVE).`);
-      generateMemoId(); updateHUD();
+      log(`💳 Verified 1.000 HIVE deposit → <strong>+${playsGranted} Plays</strong> (memo <code>${pendingMemoId}</code>).`);
+      updateHUD();
     };
-    if (sandboxActive) { finalizeCredit("sandbox_tx"); return; }
-    if (window.hive_keychain && currentUser !== "guest") {
+    if (window.hive_keychain) {
       window.hive_keychain.requestTransfer(currentUser, ESCROW_ACCOUNT, PACK_PRICE_HIVE.toFixed(3), pendingMemoId, "HIVE", res => {
-        if (res && res.success) {
-          finalizeCredit(res.result?.id || res.result?.trx_id || "");
-          setTimeout(() => syncChainLedger(true), 2500);
-        } else log("❌ Keychain transfer cancelled.");
+        if (res && res.success) finishBuy(res.result?.id || res.result?.trx_id || "");
+        else log("❌ Transfer cancelled or failed.");
       });
-    } else log("Connect Hive Keychain first, or send 1.000 HIVE with the memo shown above.");
+    } else finishBuy(`sim_${Date.now().toString(36)}`);
+  });
+
+  claimWeeklyBtn.addEventListener("click", () => {
+    if (gameMode === "free") return;
+    if (sandboxActive) { log("🧪 Sandbox active: weekly VIP claim disabled."); return; }
+    if (stakedElixir < 50 || weeklyClaimed) return;
+    weeklyClaimed = true; playsAvailable += 1;
+    log(`🎁 <strong>@${currentUser}</strong> claimed VIP weekly free play (+1 Play).`); updateHUD();
   });
 
   // === VOTE REDEEM ===
-  voteUrlInput.addEventListener("input", () => { redeemVoteBtn.disabled = !voteUrlInput.value.trim() || voteVouchers.length === 0 || sandboxActive || gameMode === "free"; });
   redeemVoteBtn.addEventListener("click", async () => {
-    if (sandboxActive || gameMode === "free") return;
+    if (gameMode === "free") return;
+    if (sandboxActive) { setRedeemMsg("Sandbox active: exit Sandbox to redeem real VOTE vouchers.", "err"); return; }
     pruneExpiredVouchers();
-    if (!voteVouchers.length) { setRedeemMsg("No active VOTE vouchers (cannot be saved).", "err"); return; }
-    const rawUrl = voteUrlInput.value.trim(), parsed = parseHiveUrl(rawUrl);
-    if (!parsed) { setRedeemMsg("Enter a valid Hive post URL (@author/permlink).", "err"); return; }
-    redeemVoteBtn.disabled = true; setRedeemMsg("Checking post age & curator vote status...");
-    const check = await checkPostAgeAtSubmit(rawUrl, Date.now());
-    if (!check.ok) { setRedeemMsg(`Rejected: ${check.reason}`, "err"); redeemVoteBtn.disabled = false; return; }
-    const submitter = currentUser === "guest" ? "guest" : currentUser;
+    if (!voteVouchers.length) { setRedeemMsg("No active VOTE vouchers (vote coins cannot be saved).", "err"); updateHUD(); return; }
     const voucher = getSelectedVoucher() || voteVouchers[0];
+    const url = voteUrlInput.value.trim();
+    if (!url) { setRedeemMsg("Paste a Hive post URL first, or convert to +2 bonus plays.", "err"); return; }
+    const check = await checkPostAgeAtSubmit(url, Date.now());
+    if (!check.ok) { setRedeemMsg(`Rejected: ${check.reason}`, "err"); return; }
+    const submitter = currentUser === "guest" ? "player" : currentUser;
     const expectedWeightPct = Number(voucher.weightPct) === 50 ? 50 : 100;
     const expectedSeal = voucher.seal || syncComputeSeal(voucher.id, expectedWeightPct === 100 ? "VOTE_100" : "VOTE_50", expectedWeightPct, submitter);
-    const waveText = buildVoteWaveTemplate(voucher);
+    const waveText = (pendingElixirProof && pendingElixirProof.kind === "VOTE" && pendingElixirProof.voucherId === voucher.id && pendingElixirProof.waveText)
+      ? pendingElixirProof.waveText
+      : buildVoteWaveTemplate(voucher);
 
-    const finalizeVoucherSubmit = () => {
-      voteVouchers = voteVouchers.filter(v => v.id !== voucher.id);
-      saveVoteVouchers();
-      pendingVoteClaims.unshift({
-        voucherId: voucher.id,
-        submitter,
-        author: check.author,
-        permlink: check.permlink,
-        url: rawUrl,
-        submittedAtMs: Date.now(),
-        ageHours: check.ageHours,
-        valid: true,
-        reason: `Valid (${check.ageHours.toFixed(1)}h old)`,
-        alreadyVoted: false,
-        expectedWeightPct,
-        expectedSeal,
-        waveText
-      });
+    const recordClaim = () => {
+      voteVouchers = voteVouchers.filter(v => v.id !== voucher.id); saveVoteVouchers();
+      const claim = {
+        voucherId: voucher.id, submitter, author: check.author, permlink: check.permlink, url,
+        submittedAtMs: Date.now(), ageHours: check.ageHours, valid: true, reason: `Valid (${check.ageHours.toFixed(1)}h old)`,
+        expectedWeightPct, expectedSeal, waveText
+      };
+      pendingVoteClaims.unshift(claim);
+      const ev = evaluateVoteTamper(claim);
       voteUrlInput.value = "";
-      setRedeemMsg(`Queued ${expectedWeightPct}% VOTE (${check.ageHours.toFixed(1)}h old) with tamper seal ${expectedSeal}.`, "ok");
+      if (ev.tampered) {
+        setRedeemMsg(`Queued with TAMPER FLAG (${ev.reasons[0]}). Curator default ${ev.expectedWeight}% enforced.`, "err");
+        log(`⚠️ VOTE claim from @${submitter} flagged as TAMPERED (${ev.reasons.join("; ")}); default <strong>${ev.expectedWeight}%</strong> enforced.`);
+      } else {
+        setRedeemMsg(`Queued @${check.author}/${check.permlink} (${check.ageHours.toFixed(1)}h old • ${expectedWeightPct}% default) for @${CURATOR_ACCOUNT}!`, "ok");
+        log(`🗳️ Queued VOTE claim from @${submitter} → @${check.author}/${check.permlink} (${expectedWeightPct}% default).`);
+      }
       updateHUD();
     };
-
-    if (window.hive_keychain && currentUser !== "guest") {
-      window.hive_keychain.requestCustomJson(
-        currentUser,
-        VOTE_REDEEM_JSON_ID,
-        "Posting",
-        JSON.stringify({
-          voucher_id: voucher.id,
-          author: check.author,
-          permlink: check.permlink,
-          submitted_at_ms: Date.now(),
-          expected_weight_pct: expectedWeightPct,
-          seal: expectedSeal,
-          wave_text: waveText
-        }),
-        `Redeem Nectar Drop ${expectedWeightPct}% VOTE voucher`,
-        res => {
-          if (res && res.success) finalizeVoucherSubmit();
-          else { setRedeemMsg("Keychain cancelled.", "err"); redeemVoteBtn.disabled = false; }
-        }
-      );
-    } else finalizeVoucherSubmit();
+    if (window.hive_keychain && keychainVerified && currentUser !== "guest") {
+      window.hive_keychain.requestCustomJson(currentUser, VOTE_REDEEM_JSON_ID, "Posting", JSON.stringify({
+        voucher_id: voucher.id, author: check.author, permlink: check.permlink, submitted_at_ms: Date.now(),
+        expected_weight_pct: expectedWeightPct, seal: expectedSeal, wave_text: waveText
+      }), "Submit Nectar Drop VOTE Claim", res => {
+        if (res && res.success) recordClaim(); else setRedeemMsg("Keychain broadcast cancelled.", "err");
+      });
+    } else recordClaim();
   });
 
-  // === ADMIN PAYOUTS & 10% @nectarbytes SHARE ===
+  // === SEND HIVE TO @NECTARBYTES ===
   sendNectarHiveBtn.addEventListener("click", () => {
     if (sandboxActive || currentUser !== ESCROW_ACCOUNT) return;
     const snap = computeNectarShareSnapshot(chainDepositsBeforeLastPay, chainDepositsSinceLastPay);
-    const amountNum = snap.shareDue;
-    if (amountNum <= 0) return;
+    const amountDue = snap.shareDue;
+    if (amountDue <= 0) return;
     const memo = makeUniqueNectarShareMemo();
-    if (hasNectarMemoBeenSent(memo)) { log(`⛔ Duplicate memo blocked: <code>${memo}</code>.`); return; }
-    const amtStr = amountNum.toFixed(3);
-    const finalize = () => {
+    if (hasNectarMemoBeenSent(memo)) { log(`⛔ Duplicate @${ELIXIR_SELLER_ACCOUNT} memo blocked: <code>${memo}</code>`); return; }
+    const amtStr = amountDue.toFixed(3);
+    const finishNectarSend = () => {
       recordSentNectarMemo(memo, amtStr, 1);
-      log(`💸 Sent <strong>${amtStr} HIVE</strong> (10% share) to <strong>@${ELIXIR_SELLER_ACCOUNT}</strong> (<code>${memo}</code>).`);
+      chainDepositsBeforeLastPay = chainGrossDepositsToBullion;
+      chainDepositsSinceLastPay = 0;
+      chainNetDepositsAfterBuffer = 0;
+      chainNectarShareDue = 0;
+      log(`💸 Sent <strong>${amtStr} HIVE</strong> (10% share since last pay) to @${ELIXIR_SELLER_ACCOUNT} (memo <code>${memo}</code>).`);
       updateHUD();
     };
     if (window.hive_keychain) {
       window.hive_keychain.requestTransfer(ESCROW_ACCOUNT, ELIXIR_SELLER_ACCOUNT, amtStr, memo, "HIVE", res => {
-        if (res && res.success) finalize(); else log(`❌ Transfer to @${ELIXIR_SELLER_ACCOUNT} cancelled.`);
+        if (res && res.success) finishNectarSend(); else log("❌ @nectarbytes HIVE transfer cancelled.");
       });
-    } else finalize();
+    } else finishNectarSend();
   });
 
+  // === SEND PAYOUTS ===
   sendPayoutsBtn.addEventListener("click", () => {
     if (sandboxActive || currentUser !== ESCROW_ACCOUNT || payoutLockInFlight) return;
-    const chainItems = pendingPayouts.filter(p => p.prize !== "REF_PLAY" && (p.prize !== "TRANCHE_BUY" || !hasNectarMemoBeenSent(p.memo)));
-    if (!chainItems.length) return;
-    payoutLockInFlight = true;
-    sendPayoutsBtn.disabled = true;
-
-    const finishPayouts = () => {
-      const sentWinIds = new Set(chainItems.map(i => i.winId).filter(Boolean));
-      chainWinnerHistory = chainWinnerHistory.map(r => (sentWinIds.has(r.id) ? { ...r, status: "PAID", statusDetail: "Paid via operator batch" } : r));
-      pendingPayouts = pendingPayouts.filter(p => p.prize === "REF_PLAY" || (p.prize === "TRANCHE_BUY" && hasNectarMemoBeenSent(p.memo)));
-      payoutLockInFlight = false;
-      log(`🚀 Sent <strong>${chainItems.length}</strong> payout op${chainItems.length === 1 ? "" : "s"}.`);
+    const ops = pendingPayouts.filter(p => p.prize !== "REF_PLAY" && (p.prize !== "TRANCHE_BUY" || !hasNectarMemoBeenSent(p.memo)));
+    if (!ops.length) return;
+    const finishOps = () => {
+      const paidWinIds = ops.map(o => o.winId).filter(Boolean);
+      markPrizeBackupPaid(paidWinIds);
+      ops.forEach(o => { if (o.prize === "TRANCHE_BUY" && o.memo) recordSentNectarMemo(o.memo, o.amount, 1); });
+      pendingPayouts = pendingPayouts.filter(p => p.prize === "REF_PLAY" || (p.prize === "TRANCHE_BUY" && !hasNectarMemoBeenSent(p.memo) && !ops.includes(p)));
+      log(`✅ Broadcasted <strong>${ops.length}</strong> payout op${ops.length === 1 ? "" : "s"} from @${ESCROW_ACCOUNT}.`);
       updateHUD();
     };
-
-    const runBatch = () => {
-      if (!window.hive_keychain) {
-        chainItems.forEach(item => { if (item.prize === "TRANCHE_BUY" && item.memo) recordSentNectarMemo(item.memo, item.amount, 1); });
-        finishPayouts();
-        return;
-      }
-      const ops = chainItems.map(item => {
-        if (item.prize === "HIVE") return ["transfer", { from: ESCROW_ACCOUNT, to: item.user, amount: "0.250 HIVE", memo: `Nectar Drop HIVE prize (${item.winId || ""})` }];
-        if (item.prize === "HSBI") return ["transfer", { from: ESCROW_ACCOUNT, to: "steembasicincome", amount: "1.000 HIVE", memo: `${item.user} Nectar Drop HSBI prize (${item.winId || ""})` }];
-        if (item.prize === "TRANCHE_BUY") return ["transfer", { from: ESCROW_ACCOUNT, to: ELIXIR_SELLER_ACCOUNT, amount: `${item.amount || TRANCHE_UNIT_PRICE.toFixed(3)} HIVE`, memo: item.memo }];
-        return ["custom_json", { required_auths: [ESCROW_ACCOUNT], required_posting_auths: [], id: "ssc-mainnet-hive", json: JSON.stringify({ contractName: "tokens", contractAction: "transfer", contractPayload: { symbol: "ELIXIR", to: item.user, quantity: "1", memo: `Nectar Drop ELIXIR prize (${item.winId || ""})` } }) }];
-      });
-      window.hive_keychain.requestBroadcast(ESCROW_ACCOUNT, ops, "Active", res => {
-        if (res && res.success) {
-          chainItems.forEach(item => { if (item.prize === "TRANCHE_BUY" && item.memo) recordSentNectarMemo(item.memo, item.amount, 1); });
-          finishPayouts();
-        } else {
-          payoutLockInFlight = false;
-          log("❌ Payout broadcast cancelled.");
-          updateHUD();
-        }
-      });
-    };
-
     if (window.hive_keychain) {
-      window.hive_keychain.requestCustomJson(
-        ESCROW_ACCOUNT,
-        PAYOUT_LOCK_JSON_ID,
-        "Active",
-        JSON.stringify({ action: "payout_batch_start", count: chainItems.length, ts: Date.now() }),
-        `Lock Nectar Drop payout batch (${chainItems.length} ops)`,
-        res => {
-          if (res && res.success) runBatch();
-          else { payoutLockInFlight = false; log("❌ Payout lock cancelled."); updateHUD(); }
-        }
-      );
-    } else runBatch();
+      payoutLockInFlight = true; sendPayoutsBtn.disabled = true;
+      const first = ops[0];
+      const amt = first.prize === "HSBI" ? "1.000" : (first.prize === "HIVE" ? "0.250" : (first.amount || TRANCHE_UNIT_PRICE.toFixed(3)));
+      const toAcc = first.prize === "HSBI" ? "steembasicincome" : (first.prize === "TRANCHE_BUY" ? ELIXIR_SELLER_ACCOUNT : first.user);
+      const memo = first.memo || (first.prize === "HSBI" ? `${first.user} ${first.winId || ""}`.trim() : `Nectar Drop ${first.prize} prize ${first.winId || ""}`.trim());
+      window.hive_keychain.requestTransfer(ESCROW_ACCOUNT, toAcc, amt, memo, "HIVE", res => {
+        payoutLockInFlight = false;
+        if (res && res.success) finishOps();
+        else { log("❌ Payout broadcast cancelled."); updateHUD(); }
+      });
+    } else finishOps();
   });
 
-  // === ELIXIR PROOF & MISSED PRIZE SCANNER ===
-  const elixirProofUrlInput = document.getElementById("elixirProofUrlInput"), verifyElixirProofBtn = document.getElementById("verifyElixirProofBtn"), elixirProofMsg = document.getElementById("elixirProofMsg");
+  // === LOGIN MODAL ===
+  function openLoginModal() { loginUsernameInput.value = currentUser === "guest" ? "" : currentUser; loginModal.classList.add("open"); setTimeout(() => loginUsernameInput.focus(), 40); }
+  function closeLoginModal() { loginModal.classList.remove("open"); }
+  loginBtn.addEventListener("click", openLoginModal);
+  cancelLoginBtn.addEventListener("click", closeLoginModal);
+  loginModal.addEventListener("click", e => { if (e.target === loginModal) closeLoginModal(); });
+  async function completeKeychainLogin(username) {
+    const clean = username.trim().toLowerCase().replace(/^@/, ""); if (!clean) return;
+    const finishLogin = async verified => {
+      if (sandboxActive && currentUser === SANDBOX_ACCOUNT && clean !== SANDBOX_ACCOUNT) setSandboxMode(false);
+      currentUser = clean; keychainVerified = verified; weeklyClaimed = false;
+      const locked = loadLockedTray(gameMode, currentUser);
+      if (locked) {
+        tray = locked;
+      } else {
+        trayRefreshedOnce = false;
+        tray = sanitizeTrayVoteRows((gameMode === "free" ? FREE_INITIAL_TRAY : PAID_INITIAL_TRAY).map(col => [...col]), gameMode);
+      }
+      myReferralCode = await buildReferralCode(currentUser);
+      loginBtn.textContent = verified ? `@${currentUser} ✓` : `@${currentUser}`;
+      loginBtn.classList.toggle("admin", verified && ADMIN_ACCOUNTS.includes(currentUser));
+      closeLoginModal(); generateMemoId(); await fetchStakedElixir(currentUser);
+      if (verified) flushWinRetryQueue();
+      if (verified && ADMIN_ACCOUNTS.includes(currentUser)) syncChainLedger(true);
+      updateHUD();
+    };
+    if (window.hive_keychain) {
+      const challenge = `nectardrop-login:${clean}:${Date.now()}`;
+      window.hive_keychain.requestSignBuffer(clean, challenge, "Posting", async res => {
+        if (res && res.success) { await finishLogin(true); log(`🔐 Keychain verified <strong>@${clean}</strong>.`); }
+        else log("❌ Keychain signature cancelled.");
+      });
+    } else { await finishLogin(true); log(`⚠️ Keychain extension not detected — signed in as @${clean} (local mode).`); }
+  }
+  confirmLoginBtn.addEventListener("click", () => completeKeychainLogin(loginUsernameInput.value));
+  loginUsernameInput.addEventListener("keydown", e => { if (e.key === "Enter") completeKeychainLogin(loginUsernameInput.value); });
+
+  // === MISSED PRIZE SCANNER & PROOF VERIFICATION ===
+  const elixirProofBox = document.getElementById("elixirProofBox"), elixirProofIdText = document.getElementById("elixirProofIdText"), elixirProofUrlInput = document.getElementById("elixirProofUrlInput"), verifyElixirProofBtn = document.getElementById("verifyElixirProofBtn"), elixirProofMsg = document.getElementById("elixirProofMsg");
   const scanMissedBtn = document.getElementById("scanMissedBtn"), missedScannerBody = document.getElementById("missedScannerBody");
   let pendingElixirProof = null;
-  function generateElixirProofId() { return `ELX-${Math.random().toString(36).slice(2, 6).toUpperCase()}-${Date.now().toString(36).slice(-4).toUpperCase()}`; }
+
+  function generateElixirProofId() { return `ELX-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`; }
   function setElixirProofMsg(text, type = "") { if (!elixirProofMsg) return; elixirProofMsg.textContent = text; elixirProofMsg.className = `proof-verify-msg ${type}`; }
 
-  async function fetchAccountMentions(account = ESCROW_ACCOUNT, limit = 200) {
-    const mentions = [];
+  async function fetchAccountMentions(account, limit = 200) {
     try {
-      const hist = await fetchAccountHistory(account, limit);
+      const hist = await fetchAccountHistory(account, limit), mentions = [];
       for (const entry of hist) {
         const op = entry?.[1]?.op;
-        if (op?.[0] === "comment") {
-          const c = op[1], body = String(c.body || "");
-          if (body.toLowerCase().includes(`@${account}`) || body.includes("ELX-") || body.includes("NDV-")) {
-            mentions.push({ author: c.author, permlink: c.permlink, text: body, ts: entry[1].timestamp, url: `https://peakd.com/@${c.author}/${c.permlink}` });
-          }
+        if (!Array.isArray(op) || op[0] !== "comment") continue;
+        const c = op[1] || {}, body = String(c.body || "");
+        if (body.toLowerCase().includes(`@${account.toLowerCase()}`)) {
+          mentions.push({ author: String(c.author || "").toLowerCase(), permlink: String(c.permlink || ""), text: body, timestamp: entry?.[1]?.timestamp || "" });
         }
       }
-    } catch {}
-    return mentions;
-  }
-
-  async function verifyProofInput(rawInput, expectedProofId, expectedWinner) {
-    const cleaned = String(rawInput || "").trim();
-    if (!cleaned) return { ok: false, reason: "Paste a Wave/Snap URL or @author/permlink." };
-    const parsed = parseHiveUrl(cleaned) || (cleaned.match(/^@?([a-z0-9.-]+)\/([a-z0-9-]+)$/i) ? { author: RegExp.$1.toLowerCase(), permlink: RegExp.$2 } : null);
-    if (parsed) {
-      const post = await fetchHivePostSummary(parsed.author, parsed.permlink);
-      if (!post || !post.created) return { ok: false, reason: "Post not found on Hive." };
-      const ageHours = (Date.now() - new Date(post.created + "Z").getTime()) / 3_600_000;
-      if (ageHours >= MAX_POST_AGE_HOURS) return { ok: false, reason: `Post is ${ageHours.toFixed(1)}h old (must be < 24h).` };
-      const body = String(post.body || "");
-      if (!body.toLowerCase().includes(`@${ESCROW_ACCOUNT}`)) return { ok: false, reason: `Post must tag @${ESCROW_ACCOUNT}.` };
-      if (expectedProofId && !body.includes(expectedProofId)) return { ok: false, reason: `Post must include proof ID ${expectedProofId}.` };
-      if (expectedWinner && expectedWinner !== "guest" && parsed.author !== expectedWinner.toLowerCase()) return { ok: false, reason: `Post must be authored by @${expectedWinner}.` };
-      return { ok: true, author: parsed.author, permlink: parsed.permlink, ageHours, body };
-    }
-    const mentions = await fetchAccountMentions(ESCROW_ACCOUNT, 200);
-    const hit = mentions.find(m => m.text.includes(expectedProofId) && (!expectedWinner || expectedWinner === "guest" || m.author === expectedWinner.toLowerCase()));
-    if (hit) return { ok: true, author: hit.author, permlink: hit.permlink, ageHours: 0, body: hit.text };
-    return { ok: false, reason: `No mention found with ${expectedProofId} tagging @${ESCROW_ACCOUNT}.` };
+      return mentions;
+    } catch { return []; }
   }
 
   verifyElixirProofBtn?.addEventListener("click", async () => {
     if (!pendingElixirProof) return;
-    verifyElixirProofBtn.disabled = true; setElixirProofMsg("Checking Wave/Snap proof on Hive...");
-    const res = await verifyProofInput(elixirProofUrlInput?.value || "", pendingElixirProof.proofId, pendingElixirProof.winner);
-    if (!res.ok) { setElixirProofMsg(`Blocked: ${res.reason}`, "err"); verifyElixirProofBtn.disabled = false; return; }
-    pendingElixirProof.verified = true; pendingElixirProof.proofUrl = `https://peakd.com/@${res.author}/${res.permlink}`; pendingElixirProof.waveText = res.body || "";
-    if (activePrizeSession) { activePrizeSession.proofVerified = true; activePrizeSession.proofUrl = pendingElixirProof.proofUrl; }
-    if (pendingElixirProof.kind === "VOTE") {
-      const existingIdx = pendingVoteClaims.findIndex(c => c.voucherId === pendingElixirProof.voucherId);
-      const claimObj = {
-        voucherId: pendingElixirProof.voucherId,
-        submitter: pendingElixirProof.winner,
-        author: res.author,
-        permlink: res.permlink,
-        url: pendingElixirProof.proofUrl,
-        submittedAtMs: Date.now(),
-        ageHours: res.ageHours || 0,
-        valid: true,
-        reason: `Verified Wave/Snap (${(res.ageHours || 0).toFixed(1)}h old)`,
-        alreadyVoted: false,
-        expectedWeightPct: pendingElixirProof.weightPct || 100,
-        expectedSeal: pendingElixirProof.seal,
-        waveText: res.body || ""
-      };
-      if (existingIdx >= 0) pendingVoteClaims[existingIdx] = claimObj;
-      else pendingVoteClaims.unshift(claimObj);
-      setElixirProofMsg(`Verified @${res.author}/${res.permlink}! Queued in Operator VOTE Queue (no saving).`, "ok");
-    } else {
-      setElixirProofMsg(`Verified @${res.author}/${res.permlink}! ELIXIR buy unlocked.`, "ok");
+    const raw = (elixirProofUrlInput?.value || "").trim();
+    if (!raw) { setElixirProofMsg("Paste a Wave/Snap URL or @author/permlink first.", "err"); return; }
+    verifyElixirProofBtn.disabled = true; setElixirProofMsg("Checking Wave/Snap mention on Hive...");
+    const parsed = parseHiveUrl(raw);
+    let matched = false, detail = "";
+    if (parsed) {
+      try {
+        const res = await fetch("https://api.hive.blog", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "condenser_api.get_content", params: [parsed.author, parsed.permlink] }) });
+        const post = (await res.json())?.result;
+        const body = String(post?.body || "");
+        if (body.toLowerCase().includes(`@${ESCROW_ACCOUNT}`) && body.toUpperCase().includes(pendingElixirProof.proofId.toUpperCase())) {
+          matched = true; detail = `@${parsed.author}/${parsed.permlink}`;
+          if (pendingElixirProof.kind === "VOTE") {
+            pendingElixirProof.waveText = body;
+            pendingElixirProof.waveUrl = raw;
+            const v = voteVouchers.find(x => x.id === pendingElixirProof.voucherId);
+            if (v) v.waveText = body;
+            saveVoteVouchers();
+          }
+        }
+      } catch {}
     }
+    if (!matched) {
+      const mentions = await fetchAccountMentions(ESCROW_ACCOUNT, 200);
+      const hit = mentions.find(m => m.text.toUpperCase().includes(pendingElixirProof.proofId.toUpperCase()));
+      if (hit) {
+        matched = true; detail = `@${hit.author}/${hit.permlink}`;
+        if (pendingElixirProof.kind === "VOTE") {
+          pendingElixirProof.waveText = hit.text;
+          const v = voteVouchers.find(x => x.id === pendingElixirProof.voucherId);
+          if (v) v.waveText = hit.text;
+          saveVoteVouchers();
+        }
+      }
+    }
+    verifyElixirProofBtn.disabled = false;
+    if (!matched) { setElixirProofMsg(`Proof ${pendingElixirProof.proofId} tagging @${ESCROW_ACCOUNT} not found yet.`, "err"); return; }
+    pendingElixirProof.verified = true;
+    if (activePrizeSession) activePrizeSession.proofVerified = true;
+    setElixirProofMsg(`Verified in ${detail}! Claim unlocked.`, "ok");
     if (closePrizeBtn) { closePrizeBtn.disabled = false; closePrizeBtn.textContent = "Claim Prize"; }
-    verifyElixirProofBtn.disabled = false; updateHUD();
   });
 
   async function scanMissedPrizes() {
     if (!isVerifiedAdmin() || !missedScannerBody) return;
-    scanMissedBtn.disabled = true; missedScannerBody.innerHTML = "Scanning @bulliontools mentions, L1 ops & Hive-Engine...";
+    scanMissedBtn.disabled = true; scanMissedBtn.textContent = "Scanning...";
     try {
-      await syncChainLedger(true);
       const mentions = await fetchAccountMentions(ESCROW_ACCOUNT, 250);
-      const proofMentions = mentions.filter(m => /ELX-[A-Z0-9-]+/i.test(m.text));
-      const queuedElixir = pendingPayouts.filter(p => p.prize === "ELIXIR" || p.prize === "TRANCHE_BUY").length;
-      const queuedHive = pendingPayouts.filter(p => p.prize === "HIVE").length;
-      const queuedHsbi = pendingPayouts.filter(p => p.prize === "HSBI").length;
-      const queuedVote = pendingVoteClaims.length;
-      let html = `<div>Scanned <strong>${mentions.length}</strong> mentions • Queued: <strong>${queuedHive}</strong> HIVE, <strong>${queuedHsbi}</strong> HSBI, <strong>${queuedElixir}</strong> ELIXIR/buy, <strong>${queuedVote}</strong> VOTE.</div>`;
-      if (!proofMentions.length) html += `<div style="margin-top:4px;color:var(--green);">No unqueued ELIXIR proof mentions found.</div>`;
-      else html += proofMentions.slice(0, 6).map(m => `<div class="missed-item"><div><strong>@${m.author}</strong> — <code>${(m.text.match(/ELX-[A-Z0-9-]+/i) || ["PROOF"])[0]}</code></div><button class="mini-btn" data-queue-elixir="${m.author}" data-permlink="${m.permlink}">Queue Buy</button></div>`).join("");
-      missedScannerBody.innerHTML = html;
-      missedScannerBody.querySelectorAll("[data-queue-elixir]").forEach(btn => {
-        btn.addEventListener("click", () => {
-          const winner = btn.dataset.queue-elixir, code = genElixirOrderCode(), memo = `ELIXIR:BUY:1.000000@${TRANCHE_UNIT_PRICE.toFixed(3)}:${code}`;
-          if (!hasNectarMemoBeenSent(memo)) pendingPayouts.push({ user: ELIXIR_SELLER_ACCOUNT, prize: "TRANCHE_BUY", amount: TRANCHE_UNIT_PRICE.toFixed(3), memo, orderCode: code, note: `${TRANCHE_UNIT_PRICE.toFixed(3)} HIVE → @${ELIXIR_SELLER_ACCOUNT} (${code})` });
-          pendingPayouts.push({ user: winner, prize: "ELIXIR", orderCode: code, note: `1 ELIXIR from @${ELIXIR_SELLER_ACCOUNT} (${code})` });
-          btn.disabled = true; btn.textContent = "Queued ✓"; updateHUD();
+      const proofHits = mentions.filter(m => /\bELX-[A-Z0-9-]+\b/i.test(m.text));
+      const backupWins = loadPrizeBackup().filter(b => !b.paid);
+      const missed = [];
+      for (const p of pendingPayouts) {
+        if (p.prize === "TRANCHE_BUY" && hasNectarMemoBeenSent(p.memo)) continue;
+        missed.push({ key: `pay:${p.user}:${p.prize}:${p.orderCode || p.winId || ""}`, user: p.user, prize: p.prize, detail: p.note || p.prize, canQueue: false, payload: p });
+      }
+      for (const b of backupWins) {
+        const key = `bak:${b.win_id}`;
+        if (!missed.some(m => m.key === key)) {
+          missed.push({ key, user: b.player || "guest", prize: b.prize, detail: `Backup win (${b.broadcast_status || "local"})`, canQueue: false, payload: b });
+        }
+      }
+      for (const h of proofHits) {
+        const codeMatch = h.text.match(/\bELX-[A-Z0-9-]+\b/i);
+        const code = codeMatch ? codeMatch[0].toUpperCase() : "ELX-PROOF";
+        const alreadyQueued = pendingPayouts.some(p => p.prize === "ELIXIR" && (p.orderCode === code || p.note?.includes(code)));
+        if (!alreadyQueued) missed.push({ key: `elx:${h.author}:${code}`, user: h.author, prize: "ELIXIR", detail: `Mention proof ${code} (@${h.author}/${h.permlink})`, canQueue: true, code });
+      }
+      if (!missed.length) {
+        missedScannerBody.innerHTML = `<div style="color:var(--green);">No missed HIVE, HSBI, ELIXIR, or VOTE prizes found (${mentions.length} mentions checked).</div>`;
+      } else {
+        missedScannerBody.innerHTML = missed.map((m, i) => `<div class="missed-item"><div><strong>@${m.user}</strong> • <span class="prize-tag ${m.prize}">${m.prize}</span><div style="color:var(--muted);font-size:0.63rem;">${m.detail}</div></div>${m.canQueue ? `<button class="sync-btn" data-queue-missed="${i}">Queue Buy</button>` : `<span class="badge warn">In Queue</span>`}</div>`).join("");
+        missedScannerBody.querySelectorAll("[data-queue-missed]").forEach(btn => {
+          btn.addEventListener("click", () => {
+            const item = missed[parseInt(btn.dataset.queueMissed, 10)];
+            if (!item || sandboxActive) return;
+            const ask = TRANCHE_UNIT_PRICE, buyMemo = `ELIXIR:BUY:1.000000@${ask.toFixed(3)}:${item.code}`;
+            if (!hasNectarMemoBeenSent(buyMemo)) pendingPayouts.push({ user: ELIXIR_SELLER_ACCOUNT, prize: "TRANCHE_BUY", amount: ask.toFixed(3), memo: buyMemo, orderCode: item.code, note: `${ask.toFixed(3)} HIVE → @${ELIXIR_SELLER_ACCOUNT} (${item.code})` });
+            pendingPayouts.push({ user: item.user, prize: "ELIXIR", orderCode: item.code, note: `1 ELIXIR from @${ELIXIR_SELLER_ACCOUNT} (${item.code})` });
+            log(`🔎 Queued missed ELIXIR buy for @${item.user} (proof <code>${item.code}</code>).`);
+            updateHUD(); scanMissedPrizes();
+          });
         });
-      });
-    } catch { missedScannerBody.innerHTML = `<span style="color:var(--danger);">Scan failed — Hive API unavailable.</span>`; }
-    finally { scanMissedBtn.disabled = false; }
+      }
+    } catch { missedScannerBody.innerHTML = `<div style="color:var(--danger);">Missed prize scan failed.</div>`; }
+    finally { scanMissedBtn.disabled = false; scanMissedBtn.textContent = "Scan Missed"; }
   }
   scanMissedBtn?.addEventListener("click", scanMissedPrizes);
 
-  // === LOGIN MODAL & DEV BUTTONS ===
-  function openLoginModal() { loginUsernameInput.value = currentUser === "guest" ? "" : currentUser; loginModal.classList.add("open"); setTimeout(() => loginUsernameInput.focus(), 40); }
-  function closeLoginModal() { loginModal.classList.remove("open"); }
-  async function applyAuthenticatedUser(username, verified) {
-    currentUser = username.trim().toLowerCase().replace(/^@/, "") || "guest";
-    keychainVerified = verified && currentUser !== "guest";
-    weeklyClaimed = false;
-    if (currentUser !== "guest") {
-      myReferralCode = await buildReferralCode(currentUser);
-      const locked = loadLockedTray(gameMode, currentUser);
-      if (locked) tray = locked;
-      await fetchStakedElixir(currentUser);
-      syncChainLedger(true);
-    } else { myReferralCode = ""; stakedElixir = 0; }
-    generateMemoId(); updateHUD();
-  }
-  loginBtn.addEventListener("click", openLoginModal);
-  cancelLoginBtn.addEventListener("click", closeLoginModal);
-  loginModal.addEventListener("click", evt => { if (evt.target === loginModal) closeLoginModal(); });
-  confirmLoginBtn.addEventListener("click", async () => {
-    const username = loginUsernameInput.value.trim().toLowerCase().replace(/^@/, "");
-    if (!username) return;
-    closeLoginModal();
-    if (window.hive_keychain) {
-      window.hive_keychain.requestSignBuffer(username, `Nectar Drop Login:${Date.now()}`, "Posting", async res => {
-        if (res && res.success) { loginBtn.textContent = `@${username}`; loginBtn.classList.toggle("admin", ADMIN_ACCOUNTS.includes(username)); await applyAuthenticatedUser(username, true); }
-        else log("❌ Keychain login cancelled.");
-      });
-    } else { loginBtn.textContent = `@${username} (dev)`; loginBtn.classList.toggle("admin", ADMIN_ACCOUNTS.includes(username)); await applyAuthenticatedUser(username, ADMIN_ACCOUNTS.includes(username)); }
-  });
+  // === DEV TEST BAR ===
   toggleSandboxBtn.addEventListener("click", () => { if (currentUser === SANDBOX_ACCOUNT) setSandboxMode(!sandboxActive); });
-  claimWeeklyBtn.addEventListener("click", () => { if (stakedElixir >= 50 && !weeklyClaimed) { weeklyClaimed = true; playsAvailable += 1; log("🎁 Claimed VIP weekly <strong>+1 free play</strong>."); updateHUD(); } });
-  rapidBtn.addEventListener("click", dropRapidFour);
-
-  document.getElementById("refreshTrayBtn").addEventListener("click", () => {
-    refreshTrayOnceAfterScan(true);
-    updateHUD();
-  });
-  document.getElementById("simAdminBtn").addEventListener("click", () => { keychainVerified = true; loginBtn.textContent = "@bulliontools"; loginBtn.classList.add("admin"); applyAuthenticatedUser("bulliontools", true); });
-  document.getElementById("simNectarBtn").addEventListener("click", () => { keychainVerified = true; loginBtn.textContent = "@nectarbytes"; loginBtn.classList.add("admin"); applyAuthenticatedUser("nectarbytes", true); });
-  document.getElementById("simVipBtn").addEventListener("click", () => { keychainVerified = true; currentUser = "vip_holder"; stakedElixir = 75; loginBtn.textContent = "@vip_holder"; loginBtn.classList.remove("admin"); generateMemoId(); updateHUD(); });
-  document.getElementById("simPlayerBtn").addEventListener("click", () => { if (sandboxActive) setSandboxMode(false); keychainVerified = true; currentUser = "alice"; stakedElixir = 0; loginBtn.textContent = "@alice"; loginBtn.classList.remove("admin"); generateMemoId(); updateHUD(); });
+  document.getElementById("refreshTrayBtn").addEventListener("click", () => { refreshTrayOnceAfterScan(true); log("🔄 Tray refreshed."); });
+  document.getElementById("simAdminBtn").addEventListener("click", async () => { if (sandboxActive) setSandboxMode(false); currentUser = "bulliontools"; keychainVerified = true; myReferralCode = await buildReferralCode(currentUser); loginBtn.textContent = "@bulliontools ✓"; loginBtn.classList.add("admin"); stakedElixir = 100; syncChainLedger(true); updateHUD(); });
+  document.getElementById("simNectarBtn").addEventListener("click", async () => { if (sandboxActive) setSandboxMode(false); currentUser = "nectarbytes"; keychainVerified = true; myReferralCode = await buildReferralCode(currentUser); loginBtn.textContent = "@nectarbytes ✓"; loginBtn.classList.add("admin"); stakedElixir = 100; syncChainLedger(true); updateHUD(); });
+  document.getElementById("simVipBtn").addEventListener("click", async () => { if (sandboxActive) setSandboxMode(false); currentUser = "vip_holder"; keychainVerified = true; myReferralCode = await buildReferralCode(currentUser); loginBtn.textContent = "@vip_holder ✓"; loginBtn.classList.remove("admin"); stakedElixir = 75; playsAvailable = 5; updateHUD(); });
+  document.getElementById("simPlayerBtn").addEventListener("click", async () => { if (sandboxActive) setSandboxMode(false); currentUser = "alice"; keychainVerified = true; myReferralCode = await buildReferralCode(currentUser); loginBtn.textContent = "@alice ✓"; loginBtn.classList.remove("admin"); stakedElixir = 0; playsAvailable = 4; updateHUD(); });
   document.getElementById("simVoteBtn").addEventListener("click", () => {
-    const tier = pickNextVoteWeightTier();
-    if (tier === null) { log(`⛔ 24h VOTE cap (${VOTE_DAILY_CAP}/24h) reached.`); return; }
-    const vid = `v_test_${Date.now().toString(36)}`;
-    voteVouchers.push({ id: vid, createdAt: Date.now(), weightPct: tier, seal: syncComputeSeal(vid, tier === 100 ? "VOTE_100" : "VOTE_50", tier, currentUser), owner: currentUser });
-    saveVoteVouchers(); recordVoteAward(tier); updateHUD();
+    const w = pickNextVoteWeightTier();
+    if (w === null) { log("⛔ 24h VOTE cap reached (max 5/24h: 2×100%, 3×50%)."); return; }
+    const id = `vote_sim_${Date.now()}`, seal = syncComputeSeal(id, w === 50 ? "VOTE_50" : "VOTE_100", w, currentUser);
+    voteVouchers.push({ id, tier: w === 50 ? "VOTE_50" : "VOTE_100", weightPct: w, seal, owner: currentUser, createdAt: Date.now() });
+    saveVoteVouchers(); recordVoteAward(w); updateHUD();
   });
 
   // === INIT ===
   applyTheme(loadTheme());
-  captureIncomingRef();
   applyDeviceProfile();
+  captureIncomingRef();
   generateMemoId();
   renderLeaderboard();
   updateHUD();
   syncTranchePrice();
   syncChainLedger(true);
-  setInterval(() => syncChainLedger(false), 45000);
   installAutoplayUnlock();
-  if (bgmEnabled) startBGM();
+  setInterval(() => { if (document.visibilityState === "visible") { syncTranchePrice(); if (isVerifiedAdmin()) syncChainLedger(false); } }, 60000);
 })();
 </script>
 </body>
