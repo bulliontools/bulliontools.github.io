@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Hive Beneficiary Scanner & Compiler</title>
+  <title>Hive Beneficiary Scanner &amp; Compiler</title>
   <style>
     :root {
       --bg: #f6f7fb;
@@ -107,7 +107,7 @@
 
     .grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
       gap: 12px;
     }
 
@@ -348,7 +348,11 @@
         </div>
         <div>
           <label for="maxPages">Max Pages (100 posts/page)</label>
-          <input id="maxPages" type="number" min="1" max="500" value="40" />
+          <input id="maxPages" type="number" min="1" max="5000" value="40" />
+        </div>
+        <div>
+          <label for="pageDelayMs">Pace Delay (ms/page)</label>
+          <input id="pageDelayMs" type="number" min="0" max="5000" step="50" value="250" />
         </div>
         <div>
           <label for="rpcSelect">Primary RPC Node</label>
@@ -441,7 +445,7 @@
       </div>
 
       <p class="note">
-        <strong>Caveat:</strong> <code>bridge.get_ranked_posts</code> (<code>sort: "created"</code>) is a fast feed-based scan and can miss posts on very high-volume days or when RPC nodes lag. For 100% completeness, use a HAF/HiveSQL query or block-by-block <code>comment_options</code> indexer.
+        <strong>Caveat:</strong> <code>bridge.get_ranked_posts</code> (<code>sort: "created"</code>) is a feed-based scan and can miss posts on high-volume days or when RPC nodes lag/throttle. For 100% completeness, use a HAF/HiveSQL query or block-by-block <code>comment_options</code> indexer.
       </p>
     </section>
   </div>
@@ -455,11 +459,16 @@
       "https://hive-api.arcange.eu"
     ];
 
+    const REQUEST_TIMEOUT_MS = 12000;
+    const MAX_RETRIES_PER_RPC = 2;
+    const CIRCUIT_BREAKER_FAILS = 3;
+
     const els = {
       themeBtn: document.getElementById("themeBtn"),
       beneficiary: document.getElementById("beneficiary"),
       utcDate: document.getElementById("utcDate"),
       maxPages: document.getElementById("maxPages"),
+      pageDelayMs: document.getElementById("pageDelayMs"),
       rpcSelect: document.getElementById("rpcSelect"),
       scanBtn: document.getElementById("scanBtn"),
       stopBtn: document.getElementById("stopBtn"),
@@ -480,10 +489,8 @@
       csvOutput: document.getElementById("csvOutput")
     };
 
-    // Default UTC date to today
     els.utcDate.value = new Date().toISOString().slice(0, 10);
 
-    // Theme toggle
     const savedTheme = localStorage.getItem("hive_ben_theme") || "dark";
     setTheme(savedTheme);
     els.themeBtn.addEventListener("click", () => {
@@ -496,7 +503,6 @@
       els.themeBtn.textContent = theme === "dark" ? "Light Mode" : "Dark Mode";
     }
 
-    // Tabs
     document.querySelectorAll(".tab").forEach((btn) => {
       btn.addEventListener("click", () => {
         document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
@@ -520,26 +526,94 @@
       return (val || "").trim().toLowerCase().replace(/^@/, "");
     }
 
-    async function rpcCall(endpoints, method, params, signal) {
-      let lastErr = null;
-      for (const url of endpoints) {
-        try {
-          const res = await fetch(url, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-            signal
-          });
-          if (!res.ok) throw new Error(`HTTP ${res.status} from ${url}`);
-          const json = await res.json();
-          if (json.error) throw new Error(json.error.message || `RPC error from ${url}`);
-          return { result: json.result, endpoint: url };
-        } catch (err) {
-          if (signal?.aborted) throw err;
-          lastErr = err;
+    function sleep(ms, signal) {
+      if (ms <= 0) return Promise.resolve();
+      return new Promise((resolve, reject) => {
+        if (signal?.aborted) return reject(new DOMException("Aborted", "AbortError"));
+        const timer = setTimeout(resolve, ms);
+        signal?.addEventListener("abort", () => {
+          clearTimeout(timer);
+          reject(new DOMException("Aborted", "AbortError"));
+        }, { once: true });
+      });
+    }
+
+    async function fetchJsonWithTimeout(url, body, signal, timeoutMs = REQUEST_TIMEOUT_MS) {
+      const tc = new AbortController();
+      const onAbort = () => tc.abort();
+      signal?.addEventListener("abort", onAbort, { once: true });
+      const timer = setTimeout(() => tc.abort(), timeoutMs);
+
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+          signal: tc.signal
+        });
+        if (!res.ok) {
+          const err = new Error(`HTTP ${res.status}`);
+          err.status = res.status;
+          err.retryable = res.status === 429 || res.status >= 500 || res.status === 408;
+          throw err;
+        }
+        const json = await res.json();
+        if (json.error) {
+          const err = new Error(json.error.message || "RPC error");
+          err.retryable = true;
+          throw err;
+        }
+        return json.result;
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        if (err.name === "AbortError") {
+          const timeoutErr = new Error(`Timeout after ${timeoutMs}ms`);
+          timeoutErr.retryable = true;
+          throw timeoutErr;
+        }
+        // Browser TypeError("Failed to fetch") typically indicates CORS, WAF/block, DNS, or socket reset
+        if (err instanceof TypeError) {
+          const netErr = new Error(`Failed to fetch (CORS/WAF/network reset)`);
+          netErr.retryable = true;
+          throw netErr;
+        }
+        throw err;
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+      }
+    }
+
+    async function rpcCallWithHealth(rpcState, method, params, signal, page) {
+      const payload = { jsonrpc: "2.0", id: page, method, params };
+      const errors = [];
+
+      // Sort active (non-tripped) RPCs by failure count; fall back to all if all are tripped
+      const active = rpcState.filter((r) => r.fails < CIRCUIT_BREAKER_FAILS);
+      const pool = active.length ? active : rpcState;
+      pool.sort((a, b) => a.fails - b.fails);
+
+      for (const node of pool) {
+        for (let attempt = 1; attempt <= MAX_RETRIES_PER_RPC; attempt++) {
+          if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+          try {
+            const result = await fetchJsonWithTimeout(node.url, payload, signal);
+            node.fails = 0;
+            return { result, endpoint: node.url };
+          } catch (err) {
+            if (signal?.aborted) throw err;
+            node.fails++;
+            errors.push(`${node.url} [try ${attempt}/${MAX_RETRIES_PER_RPC}]: ${err.message}`);
+            if (!err.retryable) break;
+            if (attempt < MAX_RETRIES_PER_RPC) {
+              const backoff = 350 * attempt + Math.floor(Math.random() * 200);
+              await sleep(backoff, signal);
+            }
+          }
         }
       }
-      throw lastErr || new Error("All RPC endpoints failed");
+
+      throw new Error(`Page ${page} failed across RPCs — ${errors.slice(-3).join(" | ")}`);
     }
 
     function parseBeneficiaries(post) {
@@ -566,6 +640,7 @@
         `- **UTC Date:** ${report.utcDate}`,
         `- **Generated (UTC):** ${report.generatedAt}`,
         `- **RPC Used:** ${report.rpcUsed}`,
+        `- **Stop Reason:** ${report.stopReason}`,
         `- **Pages Scanned:** ${report.pagesScanned} (${report.postsInspected} posts inspected)`,
         `- **Matches:** ${report.matches.length}`,
         `- **Average Beneficiary Share:** ${report.stats.avgSharePercent.toFixed(2)}%`,
@@ -635,13 +710,9 @@
         }).join("");
       }
 
-      const md = buildMarkdown(report);
-      const csv = buildCsv(report);
-      const json = JSON.stringify(report, null, 2);
-
-      els.mdOutput.value = md;
-      els.csvOutput.value = csv;
-      els.jsonOutput.value = json;
+      els.mdOutput.value = buildMarkdown(report);
+      els.csvOutput.value = buildCsv(report);
+      els.jsonOutput.value = JSON.stringify(report, null, 2);
 
       const hasData = matches.length > 0 || report.pagesScanned > 0;
       els.copyMdBtn.disabled = !hasData;
@@ -650,12 +721,38 @@
       els.downloadMdBtn.disabled = !hasData;
     }
 
+    function buildReportObject(target, targetDate, activeRpc, stopReason, pagesScanned, postsInspected, oldestCreated, matches) {
+      const uniqueAuthors = new Set(matches.map((m) => m.author)).size;
+      const avgSharePercent = matches.length
+        ? matches.reduce((sum, m) => sum + m.targetSharePercent, 0) / matches.length
+        : 0;
+
+      return {
+        beneficiary: target,
+        utcDate: targetDate,
+        generatedAt: new Date().toISOString(),
+        rpcUsed: activeRpc,
+        stopReason,
+        pagesScanned,
+        postsInspected,
+        stats: {
+          uniqueAuthors,
+          avgSharePercent: Number(avgSharePercent.toFixed(2)),
+          oldestCreated
+        },
+        matches
+      };
+    }
+
     async function runScan() {
       const target = normalizeAccount(els.beneficiary.value);
       const targetDate = els.utcDate.value;
-      const maxPages = Math.max(1, Math.min(500, Number(els.maxPages.value) || 40));
+      const maxPages = Math.max(1, Math.min(5000, Number(els.maxPages.value) || 40));
+      const delayMs = Math.max(0, Math.min(5000, Number(els.pageDelayMs.value) || 0));
       const primaryRpc = els.rpcSelect.value;
+
       const endpoints = [primaryRpc, ...FALLBACK_RPCS.filter((u) => u !== primaryRpc)];
+      const rpcState = endpoints.map((url) => ({ url, fails: 0 }));
 
       if (!target) {
         setStatus("Please enter a beneficiary account name.", "err");
@@ -692,7 +789,13 @@
             params.start_permlink = startPermlink;
           }
 
-          const { result: posts, endpoint } = await rpcCall(endpoints, "bridge.get_ranked_posts", params, signal);
+          const { result: posts, endpoint } = await rpcCallWithHealth(
+            rpcState,
+            "bridge.get_ranked_posts",
+            params,
+            signal,
+            page
+          );
           activeRpc = endpoint;
 
           if (!Array.isArray(posts) || posts.length === 0) {
@@ -702,12 +805,14 @@
 
           pagesScanned = page;
           let hitOlderDay = false;
+          let newUniqueInPage = 0;
 
           for (const post of posts) {
             const key = `${post.author}/${post.permlink}`;
             if (seen.has(key)) continue;
             seen.add(key);
             postsInspected++;
+            newUniqueInPage++;
 
             const created = post.created || "";
             if (!oldestCreated || created < oldestCreated) oldestCreated = created;
@@ -744,44 +849,43 @@
             break;
           }
 
+          if (newUniqueInPage === 0) {
+            stopReason = "Pagination cursor stopped advancing (0 new posts)";
+            break;
+          }
+
           const last = posts[posts.length - 1];
           if (last.author === startAuthor && last.permlink === startPermlink) {
-            stopReason = "Pagination cursor stopped advancing";
+            stopReason = "Pagination cursor repeated";
             break;
           }
           startAuthor = last.author;
           startPermlink = last.permlink;
+
+          if (page < maxPages && delayMs > 0) {
+            await sleep(delayMs, signal);
+          }
         }
 
-        const uniqueAuthors = new Set(matches.map((m) => m.author)).size;
-        const avgSharePercent = matches.length
-          ? matches.reduce((sum, m) => sum + m.targetSharePercent, 0) / matches.length
-          : 0;
-
-        const report = {
-          beneficiary: target,
-          utcDate: targetDate,
-          generatedAt: new Date().toISOString(),
-          rpcUsed: activeRpc,
-          stopReason,
-          pagesScanned,
-          postsInspected,
-          stats: {
-            uniqueAuthors,
-            avgSharePercent: Number(avgSharePercent.toFixed(2)),
-            oldestCreated
-          },
-          matches
-        };
-
+        const report = buildReportObject(
+          target, targetDate, activeRpc, stopReason,
+          pagesScanned, postsInspected, oldestCreated, matches
+        );
         renderReport(report);
         els.progressBar.style.width = "100%";
         setStatus(`Done (${stopReason}). Found ${matches.length} match(es) via ${activeRpc}.`, "ok");
       } catch (err) {
+        const partialReport = buildReportObject(
+          target, targetDate, activeRpc,
+          signal.aborted ? `Stopped at page ${pagesScanned}` : `Error: ${err.message}`,
+          pagesScanned, postsInspected, oldestCreated, matches
+        );
+        renderReport(partialReport);
+
         if (signal.aborted) {
-          setStatus(`Scan stopped after ${pagesScanned} page(s) (${matches.length} match(es) so far).`, "warn");
+          setStatus(`Scan stopped after ${pagesScanned} page(s) (${matches.length} match(es) saved).`, "warn");
         } else {
-          setStatus(`Scan error: ${err.message}`, "err");
+          setStatus(`Scan error (${matches.length} partial match(es) kept): ${err.message}`, "err");
         }
       } finally {
         els.scanBtn.disabled = false;
