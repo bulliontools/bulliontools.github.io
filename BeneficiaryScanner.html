@@ -347,8 +347,8 @@
           <input id="utcDate" type="date" />
         </div>
         <div>
-          <label for="maxPages">Max Pages (100 posts/page)</label>
-          <input id="maxPages" type="number" min="1" max="5000" value="40" />
+          <label for="maxPages">Max Pages (20 posts/page)</label>
+          <input id="maxPages" type="number" min="1" max="5000" value="200" />
         </div>
         <div>
           <label for="pageDelayMs">Pace Delay (ms/page)</label>
@@ -445,7 +445,7 @@
       </div>
 
       <p class="note">
-        <strong>Caveat:</strong> <code>bridge.get_ranked_posts</code> (<code>sort: "created"</code>) is a feed-based scan and can miss posts on high-volume days or when RPC nodes lag/throttle. For 100% completeness, use a HAF/HiveSQL query or block-by-block <code>comment_options</code> indexer.
+        <strong>Caveat:</strong> <code>bridge.get_ranked_posts</code> (<code>sort: "created"</code>) uses a <code>[1:20]</code> post limit per page on current RPC nodes and can miss posts on high-volume days or when nodes lag/time out. For 100% completeness, use a HAF/HiveSQL query or block-by-block <code>comment_options</code> indexer.
       </p>
     </section>
   </div>
@@ -459,7 +459,8 @@
       "https://hive-api.arcange.eu"
     ];
 
-    const REQUEST_TIMEOUT_MS = 12000;
+    const PAGE_LIMIT = 20;
+    const REQUEST_TIMEOUT_MS = 15000;
     const MAX_RETRIES_PER_RPC = 2;
     const CIRCUIT_BREAKER_FAILS = 3;
 
@@ -559,8 +560,9 @@
         }
         const json = await res.json();
         if (json.error) {
-          const err = new Error(json.error.message || "RPC error");
-          err.retryable = true;
+          const msg = json.error.message || "RPC error";
+          const err = new Error(msg);
+          err.retryable = !/outside valid range|Assert Exception|invalid params/i.test(msg);
           throw err;
         }
         return json.result;
@@ -571,9 +573,8 @@
           timeoutErr.retryable = true;
           throw timeoutErr;
         }
-        // Browser TypeError("Failed to fetch") typically indicates CORS, WAF/block, DNS, or socket reset
         if (err instanceof TypeError) {
-          const netErr = new Error(`Failed to fetch (CORS/WAF/network reset)`);
+          const netErr = new Error("Failed to fetch (CORS/WAF/network reset)");
           netErr.retryable = true;
           throw netErr;
         }
@@ -588,7 +589,6 @@
       const payload = { jsonrpc: "2.0", id: page, method, params };
       const errors = [];
 
-      // Sort active (non-tripped) RPCs by failure count; fall back to all if all are tripped
       const active = rpcState.filter((r) => r.fails < CIRCUIT_BREAKER_FAILS);
       const pool = active.length ? active : rpcState;
       pool.sort((a, b) => a.fails - b.fails);
@@ -604,9 +604,9 @@
             if (signal?.aborted) throw err;
             node.fails++;
             errors.push(`${node.url} [try ${attempt}/${MAX_RETRIES_PER_RPC}]: ${err.message}`);
-            if (!err.retryable) break;
+            if (err.retryable === false) break;
             if (attempt < MAX_RETRIES_PER_RPC) {
-              const backoff = 350 * attempt + Math.floor(Math.random() * 200);
+              const backoff = 400 * attempt + Math.floor(Math.random() * 250);
               await sleep(backoff, signal);
             }
           }
@@ -747,7 +747,7 @@
     async function runScan() {
       const target = normalizeAccount(els.beneficiary.value);
       const targetDate = els.utcDate.value;
-      const maxPages = Math.max(1, Math.min(5000, Number(els.maxPages.value) || 40));
+      const maxPages = Math.max(1, Math.min(5000, Number(els.maxPages.value) || 200));
       const delayMs = Math.max(0, Math.min(5000, Number(els.pageDelayMs.value) || 0));
       const primaryRpc = els.rpcSelect.value;
 
@@ -783,7 +783,7 @@
 
       try {
         for (let page = 1; page <= maxPages; page++) {
-          const params = { sort: "created", limit: 100 };
+          const params = { sort: "created", limit: PAGE_LIMIT };
           if (startAuthor && startPermlink) {
             params.start_author = startAuthor;
             params.start_permlink = startPermlink;
