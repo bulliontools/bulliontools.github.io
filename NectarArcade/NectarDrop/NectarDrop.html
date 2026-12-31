@@ -1335,7 +1335,7 @@
   <div id="prizeTracker" class="prize-tracker" aria-label="Prize Tracker">
     <div class="prize-tracker-head">
       <span>🏆 Prize Tracker</span>
-      <span id="prizeTrackerSummary" class="prize-tracker-sub">0 queued • VOTE 0/5 (24h)</span>
+      <span id="prizeTrackerSummary" class="prize-tracker-sub">0 queued • VOTE 0/5</span>
     </div>
     <div class="prize-pills">
       <div id="pillHive" class="prize-pill hive"><span class="k">HIVE</span><span id="cntHive" class="v">0</span></div>
@@ -1430,7 +1430,7 @@
 
   <div class="status-row">
     <span>HSBI Pool: <strong id="hsbiCount">0.00 HIVE</strong></span>
-    <span>VOTE (Max 5/24h): <strong id="voteCount">0/5 (100% 0/2 • 50% 0/3)</strong></span>
+    <span>VOTE • Max 5/24h: <strong id="voteCount">0/5 (100% 0/2 • 50% 0/3)</strong></span>
     <span>Referrals: <strong id="refCount">0</strong></span>
   </div>
 
@@ -1609,6 +1609,8 @@
   const MIN_SOLVENCY_BUFFER_HIVE = 1.00;
   const BUFFER_FLOOR_HIVE = 10.00;
   const INITIAL_SEED_HIVE = 10.00;
+  const TRAY_LOCK_STORAGE_KEY = "nectardrop_tray_lock_v1";
+  const PAYOUT_LOCK_JSON_ID = "nectardrop_payout_lock";
   const HIVE_REBATE_COST = 0.25;
   const HSBI_UNIT_COST = 1.00;
   const FALLBACK_TRANCHE_PRICE = 2.00;
@@ -1736,7 +1738,49 @@
     return grid;
   }
 
-  let tray = sanitizeTrayVoteRows(PAID_INITIAL_TRAY.map(col => [...col]), "paid");
+  let trayRefreshedOnce = false;
+  let activeDepositTrxId = "";
+  let payoutLockInFlight = false;
+  let lastChainSyncSuccessAt = 0;
+
+  function loadLockedTray(mode, user = currentUser) {
+    try {
+      const raw = JSON.parse(localStorage.getItem(TRAY_LOCK_STORAGE_KEY) || "null");
+      if (raw && raw.mode === mode && raw.user === user && Array.isArray(raw.tray) && raw.tray.length === 5) {
+        trayRefreshedOnce = Boolean(raw.locked);
+        return sanitizeTrayVoteRows(raw.tray.map(col => [...col]), mode);
+      }
+    } catch {}
+    return null;
+  }
+
+  function saveLockedTray(mode, grid, locked = true, user = currentUser) {
+    try {
+      localStorage.setItem(TRAY_LOCK_STORAGE_KEY, JSON.stringify({ mode, user, locked, tray: grid }));
+    } catch {}
+  }
+
+  function refreshTrayOnceAfterScan(force = false) {
+    if (trayRefreshedOnce && !force) return;
+    const base = gameMode === "free" ? FREE_INITIAL_TRAY : PAID_INITIAL_TRAY;
+    tray = sanitizeTrayVoteRows(base.map(col => [...col]), gameMode);
+    if (gameMode === "paid" && !sandboxActive) {
+      for (let l = 0; l < 5; l++) {
+        for (let r = 0; r < 5; r++) {
+          const cell = tray[l][r];
+          if (cell === "ELIXIR" && !canFundElixirBuy()) tray[l][r] = "COIN";
+          else if (cell === "HSBI" && !canFundHsbiPayout()) tray[l][r] = "COIN";
+          else if (cell === "HIVE" && !canFundHiveRebate()) tray[l][r] = "COIN";
+          else if (cell === "CURATION" && pickNextVoteWeightTier() === null) tray[l][r] = "BONUS2";
+        }
+      }
+    }
+    trayRefreshedOnce = true;
+    saveLockedTray(gameMode, tray, true, currentUser);
+    drawBoard();
+  }
+
+  let tray = loadLockedTray("paid", "guest") || sanitizeTrayVoteRows(PAID_INITIAL_TRAY.map(col => [...col]), "paid");
 
   function isVerifiedAdmin() {
     return keychainVerified && ADMIN_ACCOUNTS.includes(currentUser);
@@ -1900,18 +1944,17 @@
   let chainValidSentToNectar = 0;
   let chainExcludedToNectar = 0;
   let chainNectarShareDue = 0;
-  let chainSeedPrizesPaidHive = 0;
-  let chainSeedRemainingHive = INITIAL_SEED_HIVE;
 
   function computeNectarShareSnapshot(depositsBeforeLastPay, depositsSinceLastPay) {
     const before = Math.max(0, Number(depositsBeforeLastPay) || 0);
     const since = Math.max(0, Number(depositsSinceLastPay) || 0);
     const gross = Number((before + since).toFixed(6));
-    const bufferRemainingBefore = Math.max(0, Number((BUFFER_FLOOR_HIVE - before).toFixed(6)));
-    const bufferApplied = Math.min(since, bufferRemainingBefore);
+    const seededBufferBefore = Math.max(0, Number((BUFFER_FLOOR_HIVE - INITIAL_SEED_HIVE - before).toFixed(6)));
+    const bufferApplied = Math.min(since, seededBufferBefore);
     const netSinceLastPay = Math.max(0, Number((since - bufferApplied).toFixed(6)));
     const shareDue = Number((netSinceLastPay * 0.10).toFixed(6));
-    return { gross, before, since, bufferApplied, totalBufferHeld: Math.min(gross, BUFFER_FLOOR_HIVE), netSinceLastPay, shareDue };
+    const totalBufferHeld = Math.min(BUFFER_FLOOR_HIVE, Number((INITIAL_SEED_HIVE + gross).toFixed(6)));
+    return { gross, before, since, bufferApplied, totalBufferHeld, netSinceLastPay, shareDue };
   }
 
   function hasNectarMemoBeenSent(memo) { return Boolean(memo) && sentNectarMemoSet.has(memo); }
@@ -2246,6 +2289,7 @@
     const winId = existingWinId || `win_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
     const payload = {
       win_id: winId,
+      deposit_trx_id: activeDepositTrxId || "",
       escrow: ESCROW_ACCOUNT,
       player: user,
       prize,
@@ -2358,6 +2402,7 @@
           if (!id || chainWinEvents.has(id)) return;
           chainWinEvents.set(id, {
             id,
+            depositTrxId: String(p.deposit_trx_id || ""),
             player: String(p.player || fallbackPlayer || "unknown").toLowerCase(),
             prize: String(p.prize || "").toUpperCase(),
             orderCode: p.orderCode || "",
@@ -2501,7 +2546,6 @@
       let winHiveDeductions = 0;
       let winHsbiDeductions = 0;
       let winElixirDeductions = 0;
-      let totalPrizesPaidHive = 0;
       const rebuiltPayouts = [];
 
       for (const w of sortedWins) {
@@ -2511,17 +2555,15 @@
           const exactPaid = paidWinIds.has(w.id);
           const countPaid = paidHiveByPlayer.get(w.player) || 0;
           const countUsed = consumedHive.get(w.player) || 0;
-          if (exactPaid) totalPrizesPaidHive += HIVE_REBATE_COST;
           if (!exactPaid && countUsed >= countPaid) rebuiltPayouts.push({ winId: w.id, user: w.player, prize: "HIVE", tsMs: w.tsMs, note: `0.250 HIVE rebate (${formatShortTime(w.tsMs)})` });
-          else if (!exactPaid) { consumedHive.set(w.player, countUsed + 1); totalPrizesPaidHive += HIVE_REBATE_COST; }
+          else if (!exactPaid) consumedHive.set(w.player, countUsed + 1);
         } else if (w.prize === "HSBI") {
           winHsbiDeductions += HSBI_UNIT_COST;
           const exactPaid = paidWinIds.has(w.id);
           const countPaid = paidHsbiByPlayer.get(w.player) || 0;
           const countUsed = consumedHsbi.get(w.player) || 0;
-          if (exactPaid) totalPrizesPaidHive += HSBI_UNIT_COST;
           if (!exactPaid && countUsed >= countPaid) rebuiltPayouts.push({ winId: w.id, user: w.player, prize: "HSBI", tsMs: w.tsMs, note: `1.000 HIVE → @steembasicincome (${formatShortTime(w.tsMs)})` });
-          else if (!exactPaid) { consumedHsbi.set(w.player, countUsed + 1); totalPrizesPaidHive += HSBI_UNIT_COST; }
+          else if (!exactPaid) consumedHsbi.set(w.player, countUsed + 1);
         } else if (w.prize === "ELIXIR") {
           const ask = parseFloat(w.amount) || TRANCHE_UNIT_PRICE;
           winElixirDeductions += ask;
@@ -2530,9 +2572,8 @@
           const exactPaid = paidWinIds.has(w.id);
           const countPaid = paidElixirByPlayer.get(w.player) || 0;
           const countUsed = consumedElixir.get(w.player) || 0;
-          if (exactPaid) totalPrizesPaidHive += ask;
           if (!exactPaid && countUsed >= countPaid) rebuiltPayouts.push({ winId: w.id, user: w.player, prize: "ELIXIR", orderCode: w.orderCode || w.id, tsMs: w.tsMs, note: `1 ELIXIR to @${w.player} (${formatShortTime(w.tsMs)})` });
-          else if (!exactPaid) { consumedElixir.set(w.player, countUsed + 1); totalPrizesPaidHive += ask; }
+          else if (!exactPaid) consumedElixir.set(w.player, countUsed + 1);
         }
       }
 
@@ -2546,20 +2587,14 @@
         chainValidSentToNectar = Number(chainSentToNectarValid.toFixed(6));
         chainExcludedToNectar = Number(chainSentToNectarExcluded.toFixed(6));
 
-        const seedPaid = Number(totalPrizesPaidHive.toFixed(6));
-        const seedRemaining = Math.max(0, Number((INITIAL_SEED_HIVE - seedPaid).toFixed(6)));
-        chainSeedPrizesPaidHive = seedPaid;
-        chainSeedRemainingHive = seedRemaining;
-
         const snap = computeNectarShareSnapshot(chainDepositsBeforeLastPay, chainDepositsSinceLastPay);
         chainNetDepositsAfterBuffer = snap.netSinceLastPay;
         chainNectarShareDue = snap.shareDue;
 
-        const effectiveHiveBase = paidHiveTotal + seedRemaining;
-        hivePool = Math.max(0, effectiveHiveBase * SPLIT.hive - winHiveDeductions);
-        hsbiPool = Math.max(0, effectiveHiveBase * SPLIT.hsbi - winHsbiDeductions);
-        elixirPool = Math.max(0, effectiveHiveBase * SPLIT.elixir - winElixirDeductions);
-        housePool = Number(Math.max(seedRemaining, snap.totalBufferHeld).toFixed(6));
+        hivePool = Math.max(0, paidHiveTotal * SPLIT.hive - winHiveDeductions);
+        hsbiPool = Math.max(0, paidHiveTotal * SPLIT.hsbi - winHsbiDeductions);
+        elixirPool = Math.max(0, paidHiveTotal * SPLIT.elixir - winElixirDeductions);
+        housePool = Number(snap.totalBufferHeld.toFixed(6));
         nectarLedger.earnedHive = Number((chainNectarShareAlreadyPaid + snap.shareDue).toFixed(6));
         nectarLedger.paidHive = Number(chainNectarShareAlreadyPaid.toFixed(6));
         saveNectarEarnedLedger();
@@ -2617,6 +2652,8 @@
       }
 
       lastChainSyncAt = Date.now();
+      lastChainSyncSuccessAt = Date.now();
+      refreshTrayOnceAfterScan(false);
       updateHUD();
       if (isVerifiedAdmin()) {
         const ckpt = lastNectarSharePay ? `last pay <code>${lastNectarSharePay.memo}</code>` : `no prior share pay`;
@@ -3350,10 +3387,9 @@
     resHsbi.textContent = hsbiPool.toFixed(3);
     resElixir.textContent = elixirPool.toFixed(3);
     resBuffer.textContent = housePool.toFixed(3);
-    if (chainSeedRemainingHive > 0) { reserveHealth.textContent = `Seed ${chainSeedRemainingHive.toFixed(2)}/${INITIAL_SEED_HIVE.toFixed(0)} HIVE ✓`; reserveHealth.style.color = "var(--green)"; }
-    else if (paidHiveTotal <= 0) { reserveHealth.textContent = "Seed Used • Awaiting HIVE"; reserveHealth.style.color = "var(--gold)"; }
-    else if (housePool >= BUFFER_FLOOR_HIVE) { reserveHealth.textContent = `Buffer ${BUFFER_FLOOR_HIVE.toFixed(0)} HIVE ✓`; reserveHealth.style.color = "var(--green)"; }
-    else { reserveHealth.textContent = `Building (${housePool.toFixed(2)}/${BUFFER_FLOOR_HIVE.toFixed(0)})`; reserveHealth.style.color = "var(--gold)"; }
+    if (paidHiveTotal <= 0) { reserveHealth.textContent = "Awaiting HIVE"; reserveHealth.style.color = "var(--muted)"; }
+    else if (housePool >= BUFFER_FLOOR_HIVE) { reserveHealth.textContent = `Buffer ${BUFFER_FLOOR_HIVE.toFixed(0)} HIVE (Seed ${INITIAL_SEED_HIVE.toFixed(0)}) ✓`; reserveHealth.style.color = "var(--green)"; }
+    else { reserveHealth.textContent = `Seed ${INITIAL_SEED_HIVE.toFixed(0)} + ${paidHiveTotal.toFixed(2)} HIVE`; reserveHealth.style.color = "var(--gold)"; }
   }
 
   function renderUnpaidSummary() {
@@ -3468,7 +3504,7 @@
     voucherBadge.textContent = voteVouchers.length > 0 ? `${voteVouchers.length} avail • exp in ${nextExp}` : "0 available";
     if (voteWarningBanner) {
       voteWarningBanner.innerHTML = voteVouchers.length > 0
-        ? `⚠️ <strong>Vote coins CANNOT be saved</strong> (exp in ${nextExp} • Rows 2–4 only). Post Wave/Snap proof or convert to <strong>+2 bonus plays</strong>.`
+        ? `⚠️ <strong>Vote coins CANNOT be saved</strong> (exp in ${nextExp}). Post Wave/Snap proof or convert to <strong>+2 bonus plays</strong>.`
         : `⚠️ <strong>Vote coins CANNOT be saved</strong> (Max 5/24h: 2× 100%, 3× 50%). Post Wave/Snap proof or convert to <strong>+2 bonus plays</strong>.`;
     }
     redeemVoteBtn.disabled = voteVouchers.length === 0 || sandboxActive || isFree;
@@ -3517,10 +3553,7 @@
         sendNectarHiveBtn.textContent = "Send 0.000 HIVE to @nectarbytes";
       } else {
         const previewMemo = makeUniqueNectarShareMemo();
-        const seedStatus = chainSeedRemainingHive > 0
-        ? `Seed funded: ${chainSeedRemainingHive.toFixed(2)} HIVE left (${chainSeedPrizesPaidHive.toFixed(2)}/${INITIAL_SEED_HIVE.toFixed(0)} paid)`
-        : `Seed exhausted (${INITIAL_SEED_HIVE.toFixed(0)} HIVE paid out)`;
-      nectarDueMeta.textContent = `${seedStatus} • ${lastPayLabel} • New: ${snap.since.toFixed(3)} − ${snap.bufferApplied.toFixed(3)} buffer = ${snap.netSinceLastPay.toFixed(3)} net${exclNote}.`;
+        nectarDueMeta.textContent = `${lastPayLabel} • New: ${snap.since.toFixed(3)} − ${snap.bufferApplied.toFixed(3)} buffer = ${snap.netSinceLastPay.toFixed(3)} net${exclNote}.`;
         nectarMemoCode.textContent = previewMemo;
         sendNectarHiveBtn.disabled = false;
         sendNectarHiveBtn.textContent = `Send ${snap.shareDue.toFixed(3)} HIVE (10%) to @${ELIXIR_SELLER_ACCOUNT}`;
@@ -4260,7 +4293,11 @@
     const isProVip = stakedElixir >= 50, packPlays = isProVip ? VIP_PLAYS_PER_HIVE : BASE_PLAYS_PER_HIVE;
     const memo = pendingMemoId || `nectardrop:${isProVip ? "pack5" : "pack4"}:id:ND-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
     const finishBuy = () => {
-      verifiedMemoIds.add(memo); creditPaidPack(PACK_PRICE_HIVE, packPlays);
+      verifiedMemoIds.add(memo);
+      activeDepositTrxId = memo;
+      trayRefreshedOnce = false;
+      saveLockedTray("paid", tray, false, currentUser);
+      creditPaidPack(PACK_PRICE_HIVE, packPlays);
       const ms = document.getElementById("memoStatus"); ms.textContent = "VERIFIED ✓"; ms.className = "memo-status verified";
       if (activeRefCode && activeRefCode !== myReferralCode && !creditedReferrees.has(currentUser)) {
         const referrer = refCodeMap[activeRefCode] || ESCROW_ACCOUNT;
@@ -4355,10 +4392,13 @@
   });
 
   // === OPERATOR PAYOUTS ===
-  sendPayoutsBtn.addEventListener("click", () => {
-    if (!isVerifiedAdmin() || currentUser !== ESCROW_ACCOUNT || sandboxActive) return;
+  sendPayoutsBtn.addEventListener("click", async () => {
+    if (!isVerifiedAdmin() || currentUser !== ESCROW_ACCOUNT || sandboxActive || payoutLockInFlight) return;
+    payoutLockInFlight = true;
+    sendPayoutsBtn.disabled = true;
+    try { await syncChainLedger(true); } catch {}
     const chainOps = pendingPayouts.filter(p => p.prize !== "REF_PLAY" && (p.prize !== "TRANCHE_BUY" || !hasNectarMemoBeenSent(p.memo)));
-    if (!chainOps.length) return;
+    if (!chainOps.length) { payoutLockInFlight = false; updateHUD(); return; }
     const first = chainOps[0];
     const removeFirstMatching = () => {
       const idx = pendingPayouts.indexOf(first);
@@ -4368,20 +4408,20 @@
       const memo = first.memo || `ELIXIR:BUY:1.000000@${first.amount}:${first.orderCode}`;
       if (hasNectarMemoBeenSent(memo)) { removeFirstMatching(); updateHUD(); return; }
       const onSent = () => { recordSentNectarMemo(memo, first.amount, 1); removeFirstMatching(); log(`🍾 Sent ${first.amount} HIVE → @${ELIXIR_SELLER_ACCOUNT} (<code>${memo}</code>).`); updateHUD(); };
-      if (window.hive_keychain) window.hive_keychain.requestTransfer(ESCROW_ACCOUNT, ELIXIR_SELLER_ACCOUNT, first.amount, memo, "HIVE", r => { if (r?.success) onSent(); });
+      if (window.hive_keychain) window.hive_keychain.requestTransfer(ESCROW_ACCOUNT, ELIXIR_SELLER_ACCOUNT, first.amount, memo, "HIVE", r => { payoutLockInFlight = false; if (r?.success) onSent(); else updateHUD(); });
       else onSent();
     } else if (first.prize === "HIVE") {
       const onSent = () => { removeFirstMatching(); log(`💸 Sent 0.250 HIVE → @${first.user}.`); updateHUD(); };
-      if (window.hive_keychain) window.hive_keychain.requestTransfer(ESCROW_ACCOUNT, first.user, "0.250", `Nectar Drop HIVE prize ${first.winId || ""}`.trim(), "HIVE", r => { if (r?.success) onSent(); });
+      if (window.hive_keychain) window.hive_keychain.requestTransfer(ESCROW_ACCOUNT, first.user, "0.250", `Nectar Drop HIVE prize ${first.winId || ""}`.trim(), "HIVE", r => { payoutLockInFlight = false; if (r?.success) onSent(); else updateHUD(); });
       else onSent();
     } else if (first.prize === "HSBI") {
       const onSent = () => { removeFirstMatching(); log(`📚 Sent 1.000 HIVE → @steembasicincome for @${first.user}.`); updateHUD(); };
-      if (window.hive_keychain) window.hive_keychain.requestTransfer(ESCROW_ACCOUNT, "steembasicincome", "1.000", `${first.user} ${first.winId || ""}`.trim(), "HIVE", r => { if (r?.success) onSent(); });
+      if (window.hive_keychain) window.hive_keychain.requestTransfer(ESCROW_ACCOUNT, "steembasicincome", "1.000", `${first.user} ${first.winId || ""}`.trim(), "HIVE", r => { payoutLockInFlight = false; if (r?.success) onSent(); else updateHUD(); });
       else onSent();
     } else if (first.prize === "ELIXIR") {
       const jsonPayload = JSON.stringify({ contractName: "tokens", contractAction: "transfer", contractPayload: { symbol: "ELIXIR", to: first.user, quantity: "1", memo: `Nectar Drop ELIXIR prize ${first.winId || ""}`.trim() } });
       const onSent = () => { removeFirstMatching(); log(`✦ Sent 1 ELIXIR → @${first.user}.`); updateHUD(); };
-      if (window.hive_keychain) window.hive_keychain.requestCustomJson(ESCROW_ACCOUNT, "ssc-mainnet-hive", "Active", jsonPayload, `Send 1 ELIXIR to @${first.user}`, r => { if (r?.success) onSent(); });
+      if (window.hive_keychain) window.hive_keychain.requestCustomJson(ESCROW_ACCOUNT, "ssc-mainnet-hive", "Active", jsonPayload, `Send 1 ELIXIR to @${first.user}`, r => { payoutLockInFlight = false; if (r?.success) onSent(); else updateHUD(); });
       else onSent();
     }
   });
@@ -4445,6 +4485,7 @@
   applyDeviceProfile();
   updateHUD();
   syncTranchePrice();
+  syncChainLedger(true);
   installAutoplayUnlock();
 })();
 </script>
