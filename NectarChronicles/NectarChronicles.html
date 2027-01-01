@@ -607,11 +607,6 @@
           </div>
         </div>
 
-        <div class="field-group">
-          <label class="field-label" for="tagFilterInput">Optional Tag Filter</label>
-          <input type="text" id="tagFilterInput" placeholder="" autocapitalize="none" autocorrect="off" oninput="if (state.allPosts.length) recomputeAndRender();" />
-        </div>
-
         <div class="toggle-row field-group">
           <label class="toggle-label">
             <input type="checkbox" id="excludeReblogsToggle" checked onchange="recomputeAndRender()" />
@@ -1087,14 +1082,43 @@
       return false;
     }
 
+    var MEMO_TTL_MS = 60 * 60 * 1000;
+
     function ensureMemoForCurrentScan() {
       var scanned = stripAt(document.getElementById('usernameInput').value || state.username || 'user');
-      var key = getReceiptKey(getConnectedUser() || scanned, scanned, state.timeframe);
+      var payer = getConnectedUser() || scanned;
+      var key = getReceiptKey(payer, scanned, state.timeframe);
+      var now = Date.now();
       var existing = state.receipts[key];
-      if (existing && existing.memo) {
-        state.activeMemo = existing.memo;
-        return existing.memo;
+
+      // Also check any existing receipt for the same scanned user + timeframe (e.g. before login or across payer keys)
+      if (!existing || !existing.memo) {
+        var rKeys = Object.keys(state.receipts || {});
+        for (var i = 0; i < rKeys.length; i++) {
+          var cand = state.receipts[rKeys[i]];
+          if (!cand || !cand.memo) continue;
+          var parsed = parseNcMemo(cand.memo);
+          if (parsed && parsed.scannedUser === scanned && parsed.tier === state.timeframe) {
+            if (cand.confirmed || (cand.createdAt && (now - cand.createdAt) < MEMO_TTL_MS)) {
+              existing = cand;
+              break;
+            }
+          }
+        }
       }
+
+      if (existing && existing.memo) {
+        var isWithinHour = existing.confirmed || (existing.createdAt && (now - existing.createdAt) < MEMO_TTL_MS);
+        if (isWithinHour) {
+          state.activeMemo = existing.memo;
+          if (!state.receipts[key]) {
+            state.receipts[key] = Object.assign({}, existing, { payer: payer });
+            saveReceipts();
+          }
+          return existing.memo;
+        }
+      }
+
       var nonce = Math.random().toString(36).slice(2, 8);
       var memo = 'nc:' + scanned + ':' + state.timeframe + ':' + nonce;
       state.activeMemo = memo;
@@ -1103,8 +1127,8 @@
         to: TREASURY_ACCOUNT,
         tier: state.timeframe,
         scannedUser: scanned,
-        payer: getConnectedUser() || '',
-        createdAt: Date.now(),
+        payer: payer,
+        createdAt: now,
         confirmed: false
       };
       saveReceipts();
@@ -1850,7 +1874,6 @@
 
     function recomputeAndRender() {
       var targetUser = stripAt(document.getElementById('usernameInput').value || state.username || '');
-      var tagFilter = String(document.getElementById('tagFilterInput').value || '').trim().toLowerCase().replace(/^#/, '');
       var excludeReblogs = document.getElementById('excludeReblogsToggle').checked;
       var includeReblogsInExport = !!(document.getElementById('includeReblogsInExportToggle') && document.getElementById('includeReblogsInExportToggle').checked);
 
@@ -1861,13 +1884,6 @@
         if (excludeReblogs && (!matchesTargetAuthor || p.isReblog)) return false;
         var ts = p.tsMs || parseHiveTimestampMs(p.created);
         if (!isWithinTimeframe(ts, state.timeframe)) return false;
-        if (tagFilter) {
-          var tags = Array.isArray(p.tags) ? p.tags : extractPostTags(p);
-          var tagMatch = tags.some(function (t) { return t.indexOf(tagFilter) !== -1; });
-          var catMatch = String(p.category || '').toLowerCase().indexOf(tagFilter) !== -1;
-          var bodyMatch = String(p.body || '').toLowerCase().indexOf(tagFilter) !== -1;
-          if (!tagMatch && !catMatch && !bodyMatch) return false;
-        }
         if (matchesTargetAuthor && !p.isReblog) {
           if (seenOrigKeys[p.key]) return false;
           seenOrigKeys[p.key] = true;
