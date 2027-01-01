@@ -810,7 +810,7 @@
       isScanning: false,
       lastScanMeta: null,
       blogFeedStats: null,
-      repeatingBoilerplate: {}
+      repeatingBoilerplate: { lines: {}, shingles: [] }
     };
 
     var idbPromise = null;
@@ -1279,15 +1279,27 @@
       return { min: 4, target: 8, max: 10 };
     }
 
-    function normalizeBoilerplateKey(line) {
-      return String(line || '')
+    function normalizePhraseKey(text) {
+      return String(text || '')
         .toLowerCase()
-        .replace(/https?:\/\/\S+/g, 'URL')
-        .replace(/[@#][a-z0-9._-]+/g, 'HANDLE')
-        .replace(/\b\d+(?:[.,]\d+)?\b/g, 'NUM')
+        .replace(/https?:\/\/\S+/g, ' ')
+        .replace(/[@#][a-z0-9._-]+/g, ' ')
+        .replace(/\b\d+(?:[.,]\d+)?\b/g, ' ')
         .replace(/[^a-z0-9\s]/g, ' ')
         .replace(/\s+/g, ' ')
         .trim();
+    }
+
+    function extractShingles(normText, minN, maxN) {
+      var words = String(normText || '').split(' ').filter(function (w) { return w.length >= 2; });
+      var out = {};
+      if (words.length < minN) return out;
+      for (var n = minN; n <= maxN; n++) {
+        for (var i = 0; i <= words.length - n; i++) {
+          out[words.slice(i, i + n).join(' ')] = true;
+        }
+      }
+      return out;
     }
 
     function splitBodyIntoLines(body) {
@@ -1311,46 +1323,89 @@
     }
 
     function buildRepeatingBoilerplateSet(posts) {
-      var counts = {};
+      var lineCounts = {};
+      var shingleCounts = {};
       var totalPosts = Array.isArray(posts) ? posts.length : 0;
-      if (totalPosts < 2) return {};
+      if (totalPosts < 2) return { lines: {}, shingles: [] };
 
       for (var i = 0; i < posts.length; i++) {
         var lines = splitBodyIntoLines(posts[i] && posts[i].body ? posts[i].body : '');
-        var seenInPost = {};
-        var headTail = [];
-        for (var h = 0; h < Math.min(4, lines.length); h++) headTail.push(lines[h]);
-        for (var t = Math.max(0, lines.length - 6); t < lines.length; t++) headTail.push(lines[t]);
+        if (!lines.length) continue;
 
-        for (var k = 0; k < headTail.length; k++) {
-          var key = normalizeBoilerplateKey(headTail[k]);
-          if (key.length < 12) continue;
-          if (!seenInPost[key]) {
-            seenInPost[key] = true;
-            counts[key] = (counts[key] || 0) + 1;
+        var headCount = Math.min(8, lines.length);
+        var tailStart = Math.max(0, lines.length - Math.max(18, Math.ceil(lines.length * 0.35)));
+
+        var seenLines = {};
+        var tailTextParts = [];
+
+        for (var h = 0; h < headCount; h++) {
+          var hk = normalizePhraseKey(lines[h]);
+          if (hk.length >= 10 && !seenLines[hk]) {
+            seenLines[hk] = true;
+            lineCounts[hk] = (lineCounts[hk] || 0) + 1;
           }
         }
+
+        for (var t = tailStart; t < lines.length; t++) {
+          var tk = normalizePhraseKey(lines[t]);
+          if (tk.length >= 10 && !seenLines[tk]) {
+            seenLines[tk] = true;
+            lineCounts[tk] = (lineCounts[tk] || 0) + 1;
+          }
+          if (tk.length >= 8) tailTextParts.push(tk);
+        }
+
+        var shingles = extractShingles(tailTextParts.join(' '), 5, 8);
+        Object.keys(shingles).forEach(function (sh) {
+          shingleCounts[sh] = (shingleCounts[sh] || 0) + 1;
+        });
       }
 
-      var threshold = Math.max(2, Math.ceil(totalPosts * 0.35));
-      var repeated = {};
-      Object.keys(counts).forEach(function (key) {
-        if (counts[key] >= threshold) repeated[key] = true;
+      var threshold = totalPosts < 4 ? 2 : Math.max(2, Math.ceil(totalPosts * 0.25));
+      var repeatedLines = {};
+      Object.keys(lineCounts).forEach(function (k) {
+        if (lineCounts[k] >= threshold) repeatedLines[k] = true;
       });
-      return repeated;
+
+      var repeatedShingles = Object.keys(shingleCounts).filter(function (sh) {
+        return shingleCounts[sh] >= threshold;
+      });
+
+      return { lines: repeatedLines, shingles: repeatedShingles };
     }
 
-    function stripRepeatingLines(body, boilerplateSet) {
+    function containsRepeatingShingle(text, shingles) {
+      if (!shingles || !shingles.length) return false;
+      var norm = normalizePhraseKey(text);
+      if (!norm) return false;
+      for (var i = 0; i < shingles.length; i++) {
+        if (norm.indexOf(shingles[i]) !== -1) return true;
+      }
+      return false;
+    }
+
+    function stripRepeatingLines(body, boilerplate) {
       var lines = splitBodyIntoLines(body);
-      if (!boilerplateSet || Object.keys(boilerplateSet).length === 0) return lines;
+      var bp = boilerplate || { lines: {}, shingles: [] };
+      var lineMap = bp.lines || {};
+      var shingles = bp.shingles || [];
+
       return lines.filter(function (line) {
-        var key = normalizeBoilerplateKey(line);
-        if (boilerplateSet[key]) return false;
-        // Also strip trailing tag-only or link-only clusters that match repeated patterns
-        var words = key.split(' ').filter(Boolean);
-        if (words.length > 0 && words.every(function (w) { return w === 'url' || w === 'handle' || w === 'num'; })) {
-          return false;
+        var key = normalizePhraseKey(line);
+        if (lineMap[key]) return false;
+
+        if (containsRepeatingShingle(line, shingles)) {
+          var words = key.split(' ').filter(Boolean);
+          if (words.length <= 16) return false;
         }
+
+        var strippedNoise = String(line || '')
+          .replace(/https?:\/\/\S+/g, '')
+          .replace(/[@#][a-z0-9._-]+/g, '')
+          .replace(/[^a-zA-Z]+/g, '')
+          .trim();
+        if (strippedNoise.length < 4) return false;
+
         return true;
       });
     }
@@ -1399,8 +1454,11 @@
 
     function extractBulletsForPost(post, tier) {
       var range = getBulletRangeForTier(tier);
-      var cleanLines = stripRepeatingLines(post.body || '', state.repeatingBoilerplate);
-      var units = splitIntoDetailedUnits(cleanLines);
+      var bp = state.repeatingBoilerplate || { lines: {}, shingles: [] };
+      var cleanLines = stripRepeatingLines(post.body || '', bp);
+      var units = splitIntoDetailedUnits(cleanLines).filter(function (u) {
+        return !containsRepeatingShingle(u, bp.shingles);
+      });
 
       if (units.length === 0) {
         units = [post.title || '(No text summary)'];
@@ -1408,13 +1466,15 @@
 
       var wordCount = cleanLines.join(' ').trim().split(/\s+/).filter(Boolean).length;
       var desired = Math.min(range.max, Math.max(range.min, Math.ceil(wordCount / 75)));
-      if (tier === '1-5') desired = Math.min(5, Math.max(1, Math.min(range.target, Math.max(range.min, Math.ceil(wordCount / 110)))));
-      if (tier === '6-10') desired = Math.min(10, Math.max(Math.min(range.min, units.length), Math.min(range.target, Math.ceil(wordCount / 65))));
+      if (tier === '1-5')   desired = Math.min(5,  Math.max(1, Math.min(range.target, Math.max(range.min, Math.ceil(wordCount / 110)))));
+      if (tier === '6-10')  desired = Math.min(10, Math.max(Math.min(range.min, units.length), Math.min(range.target, Math.ceil(wordCount / 65))));
       if (tier === '11-20') desired = Math.min(20, Math.max(Math.min(range.min, units.length), Math.min(range.target, Math.ceil(wordCount / 55))));
       if (tier === '21-50') desired = Math.min(50, Math.max(Math.min(range.min, units.length), Math.min(range.target, Math.ceil(wordCount / 45))));
 
       if (units.length < desired) {
-        units = splitClausesForExpansion(units, desired);
+        units = splitClausesForExpansion(units, desired).filter(function (u) {
+          return !containsRepeatingShingle(u, bp.shingles);
+        });
       }
 
       var maxLen = tier === '21-50' ? 320 : (tier === '11-20' ? 360 : 440);
