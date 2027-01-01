@@ -682,7 +682,7 @@
       <div class="panel admin-panel" id="adminSplitPanel" style="display:none;">
         <div class="panel-title">4. @nectarbytes Admin · @jza 10% Split</div>
         <p style="margin:0 0 8px 0; font-size:12px; color:var(--text-muted);">
-          Scans <code>@nectarbytes</code> history for <code>nc:</code> payments, finds the last <code>HIVE</code> transfer sent to <code>@jza</code> (via sequence/timestamp cursor), calculates 10% on newer confirmed payments, and sends via Keychain.
+          Scans <code>@nectarbytes</code> history for <code>nc:</code> payments, finds the last <code>HIVE</code> transfer sent to <code>@jza</code> (via timestamp/block cursor), calculates 10% on newer confirmed payments, and sends via Keychain.
         </p>
         <div style="display:flex; gap:8px; flex-wrap:wrap;">
           <button type="button" class="kc-btn" id="adminScanBtn" onclick="runAdminSplitScan()">Scan &amp; Calculate</button>
@@ -724,8 +724,12 @@
           <button type="button" class="kc-btn" id="downloadTxtBtn" onclick="downloadTxtParts()">Download .txt</button>
           <button type="button" class="kc-btn" id="downloadCsvBtn" onclick="downloadCsvLedger()">Download .csv</button>
           <button type="button" class="kc-btn" id="printPdfBtn" onclick="window.print()">Save as PDF</button>
+          <button type="button" class="kc-btn" id="handoffBtn" onclick="copyBrowserHandoffLink()">Copy Browser Handoff Link</button>
         </div>
         <span class="fit-badge" id="sizeFitBadge">Size: 0 chars · Fits 1 chat</span>
+        <div id="mobileHandoffNotice" style="display:none; width:100%; font-size:12px; color:var(--accent-warn); background:rgba(251,191,36,0.12); border:1px solid rgba(251,191,36,0.35); border-radius:8px; padding:8px 10px; margin-top:6px;">
+          Keychain mobile browser detected: file downloads may be blocked. After paying, use <strong>Copy Browser Handoff Link</strong> and open it in Safari/Chrome to re-verify the memo and download.
+        </div>
       </div>
 
       <div id="yearsContainer"></div>
@@ -760,14 +764,17 @@
     ];
 
     var TREASURY_ACCOUNT = 'nectarbytes';
+    var TEST_FREE_ACCOUNT = 'bulliontools';
     var PARTNER_ACCOUNT = 'jza';
     var PARTNER_SPLIT_RATE = 0.10;
     var ELIXIR_STAKE_THRESHOLD = 50;
     var CHUNK_CHAR_LIMIT = 26000;
+    var HANDOFF_TTL_MS = 60 * 60 * 1000;
 
     var STORAGE_KEYS = {
       kcUser: 'nectarchronicles_kc_user',
       receipts: 'nectarchronicles_receipts_v1',
+      consumedTx: 'nectarchronicles_consumed_tx_v1',
       theme: 'nectarchronicles_theme',
       adminCursor: 'nectarchronicles_jza_payout_cursor_v1'
     };
@@ -793,16 +800,6 @@
       receipts: loadReceipts(),
       activeMemo: '',
       isScanning: false
-    };
-
-    var adminState = {
-      lastPayoutTimestamp: 0,
-      lastPayoutTrxId: '',
-      lastPayoutAmount: 0,
-      newPayments: [],
-      newGrossHive: 0,
-      dueSplitHive: 0,
-      lastMemoBatch: ''
     };
 
     var idbPromise = null;
@@ -978,6 +975,8 @@
         state.kcUser = user;
         try { localStorage.setItem(STORAGE_KEYS.kcUser, user); } catch (e) {}
         refreshPerkAndPricing();
+      detectMobileKeychainWebView();
+      verifyHandoffFromHash();
         setStatus('Saved @' + user + ' (Keychain extension not detected for signing).', false);
         return;
       }
@@ -1002,11 +1001,16 @@
       setStatus('Disconnected Hive Keychain.', false);
     }
 
+    function isBulliontoolsTestActive() {
+      return getConnectedUser() === TEST_FREE_ACCOUNT;
+    }
+
     function hasStakerPerk() {
-      return (state.stakedElixir || 0) >= ELIXIR_STAKE_THRESHOLD;
+      return isBulliontoolsTestActive() || (state.stakedElixir || 0) >= ELIXIR_STAKE_THRESHOLD;
     }
 
     function computeRequiredHive(tfKey) {
+      if (isBulliontoolsTestActive()) return 0;
       var cfg = TIER_CONFIG[tfKey] || TIER_CONFIG['6m'];
       var raw = hasStakerPerk() ? cfg.stakerHive : cfg.standardHive;
       return Math.min(5, Math.max(0, Number(raw.toFixed(3))));
@@ -1064,12 +1068,17 @@
       var updatePerkUi = function () {
         var active = hasStakerPerk();
         if (perkBadge) {
-          perkBadge.textContent = user
-            ? (active
-                ? ('ELIXIR Perk Active (' + state.stakedElixir.toFixed(1) + ' staked)')
-                : ('ELIXIR Stake: ' + state.stakedElixir.toFixed(1) + '/50'))
-            : 'ELIXIR Perk: Connect Keychain';
-          perkBadge.className = 'perk-pill' + (active ? ' active' : '');
+          if (isBulliontoolsTestActive()) {
+            perkBadge.textContent = 'Test Mode: Unlimited Free (@bulliontools)';
+            perkBadge.className = 'perk-pill active';
+          } else {
+            perkBadge.textContent = user
+              ? (active
+                  ? ('ELIXIR Perk Active (' + state.stakedElixir.toFixed(1) + ' staked)')
+                  : ('ELIXIR Stake: ' + state.stakedElixir.toFixed(1) + '/50'))
+              : 'ELIXIR Perk: Connect Keychain';
+            perkBadge.className = 'perk-pill' + (active ? ' active' : '');
+          }
         }
 
         var scanned = stripAt(document.getElementById('usernameInput').value || state.username || 'user');
@@ -1588,15 +1597,178 @@
       setStatus('Downloaded .csv post ledger.', false);
     }
 
+
+    function loadConsumedTx() {
+      try {
+        var raw = localStorage.getItem(STORAGE_KEYS.consumedTx);
+        var parsed = raw ? JSON.parse(raw) : {};
+        return parsed && typeof parsed === 'object' ? parsed : {};
+      } catch (e) { return {}; }
+    }
+
+    function saveConsumedTx(map) {
+      try { localStorage.setItem(STORAGE_KEYS.consumedTx, JSON.stringify(map || {})); } catch (e) {}
+    }
+
+    function parseNcMemo(memo) {
+      var m = String(memo || '').trim().match(/^nc:([a-z0-9._-]+):(6m|1y|3y|all):([a-z0-9]+)$/i);
+      if (!m) return null;
+      return { scannedUser: m[1].toLowerCase(), tier: m[2].toLowerCase(), nonce: m[3] };
+    }
+
+    function copyBrowserHandoffLink() {
+      var scanned = stripAt(document.getElementById('usernameInput').value || state.username || '');
+      if (!scanned) {
+        setStatus('Enter a Hive username before building a handoff link.', true);
+        return '';
+      }
+      var payer = getConnectedUser() || scanned;
+      var key = getReceiptKey(payer, scanned, state.timeframe);
+      var rec = state.receipts[key] || {};
+      var memo = rec.memo || state.activeMemo || ensureMemoForCurrentScan();
+      var params = new URLSearchParams({
+        u: scanned,
+        tf: state.timeframe,
+        memo: memo,
+        ts: String(Date.now())
+      });
+      var link = window.location.href.split('#')[0] + '#' + params.toString();
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(link).then(function () {
+          setStatus('Copied browser handoff link (60m TTL). Open it in Safari/Chrome to verify memo and download.', false);
+        });
+      } else {
+        setStatus('Handoff link: ' + link, false);
+      }
+      return link;
+    }
+
+    function verifyHandoffFromHash() {
+      var rawHash = String(window.location.hash || '').replace(/^#/, '');
+      if (!rawHash) return;
+      var params = new URLSearchParams(rawHash);
+      var u = stripAt(params.get('u') || '');
+      var tf = String(params.get('tf') || '').toLowerCase();
+      var memo = String(params.get('memo') || '').trim();
+      var ts = Number(params.get('ts') || '0');
+      var parsed = parseNcMemo(memo);
+      if (!u || !TIER_CONFIG[tf] || !parsed || parsed.scannedUser !== u || parsed.tier !== tf) return;
+
+      if (ts > 0 && (Date.now() - ts) > HANDOFF_TTL_MS) {
+        setStatus('Handoff link expired (>60m TTL). Re-verify in-app or pay for a fresh scan.', true);
+        return;
+      }
+
+      state.timeframe = tf;
+      setTimeframe(tf);
+      var uInp = document.getElementById('usernameInput');
+      if (uInp) uInp.value = u;
+      state.username = u;
+      state.activeMemo = memo;
+
+      setStatus('Verifying handoff memo ' + memo + ' on-chain before unlocking...', false);
+      hiveRpc('condenser_api.get_account_history', [TREASURY_ACCOUNT, -1, 500, 4]).then(function (entries) {
+        var found = null;
+        for (var i = (entries || []).length - 1; i >= 0; i--) {
+          var row = entries[i];
+          if (!Array.isArray(row) || row.length < 2) continue;
+          var tx = row[1] || {};
+          var op = tx.op;
+          if (!op) continue;
+          var opType = Array.isArray(op) ? op[0] : op.type;
+          var opData = Array.isArray(op) ? op[1] : op.value;
+          if (opType !== 'transfer' || !opData) continue;
+          if (stripAt(opData.to) !== TREASURY_ACCOUNT) continue;
+          if (String(opData.memo || '').trim() !== memo) continue;
+          var parts = String(opData.amount || '').trim().split(/\s+/);
+          var amt = parseFloat(parts[0] || '0');
+          var cur = String(parts[1] || '').toUpperCase();
+          if (cur === 'HIVE' && isFinite(amt) && amt > 0) {
+            found = { from: stripAt(opData.from), amountHive: amt, trx_id: tx.trx_id || '' };
+            break;
+          }
+        }
+        if (!found) {
+          setStatus('Handoff memo ' + memo + ' not confirmed on-chain yet.', true);
+          return;
+        }
+        var consumed = loadConsumedTx();
+        var scopeKey = u + '|' + tf;
+        var prevScope = consumed[found.trx_id];
+        if (prevScope && prevScope !== scopeKey) {
+          setStatus('Transfer already bound to another user/tier scope.', true);
+          return;
+        }
+        consumed[found.trx_id] = scopeKey;
+        saveConsumedTx(consumed);
+
+        fetchElixirStake(found.from).then(function (staked) {
+          var cfg = TIER_CONFIG[tf] || TIER_CONFIG['6m'];
+          var reqFee = staked >= ELIXIR_STAKE_THRESHOLD ? cfg.stakerHive : cfg.standardHive;
+          if (found.amountHive < reqFee) {
+            setStatus('Transfer amount (' + found.amountHive.toFixed(3) + ' HIVE) is below required ' + reqFee.toFixed(3) + ' HIVE.', true);
+            return;
+          }
+          var recKey = getReceiptKey(found.from, u, tf);
+          state.receipts[recKey] = {
+            memo: memo,
+            confirmed: true,
+            trx_id: found.trx_id,
+            amountHive: found.amountHive,
+            from: found.from,
+            confirmedAt: Date.now()
+          };
+          saveReceipts();
+          refreshPerkAndPricing();
+          setStatus('Handoff verified for @' + u + ' (' + tf + '). You can now scan and download.', false);
+        });
+      });
+    }
+
+    function detectMobileKeychainWebView() {
+      var ua = String(navigator.userAgent || '');
+      var isMobile = /Android|iPhone|iPad|iPod/i.test(ua);
+      var isWebView = /wv|Keychain/i.test(ua) || (isMobile && !window.chrome && !/Safari/i.test(ua));
+      var notice = document.getElementById('mobileHandoffNotice');
+      if (notice && (isWebView || (isMobile && !!window.hive_keychain))) {
+        notice.style.display = 'block';
+      }
+    }
+
+    document.addEventListener('DOMContentLoaded', function () {
+      var savedTheme = document.documentElement.getAttribute('data-theme') || 'dark';
+      updateThemeButton(savedTheme);
+      var savedUser = getConnectedUser();
+      if (savedUser) {
+        var uInp = document.getElementById('usernameInput');
+        if (uInp) uInp.value = savedUser;
+      }
+      refreshPerkAndPricing();
+    });
+
+    var PARTNER_ACCOUNT = 'jza';
+    var PARTNER_SPLIT_RATE = 0.10;
+    var ADMIN_CURSOR_KEY = 'nectarchronicles_jza_payout_cursor_v1';
+
+    var adminState = {
+      lastPayoutTimestamp: 0,
+      lastPayoutTrxId: '',
+      lastPayoutAmount: 0,
+      newPayments: [],
+      newGrossHive: 0,
+      dueSplitHive: 0,
+      lastMemoBatch: ''
+    };
+
     function loadAdminCursor() {
       try {
-        var raw = localStorage.getItem(STORAGE_KEYS.adminCursor);
+        var raw = localStorage.getItem(ADMIN_CURSOR_KEY);
         return raw ? JSON.parse(raw) : null;
       } catch (e) { return null; }
     }
 
     function saveAdminCursor(cursorObj) {
-      try { localStorage.setItem(STORAGE_KEYS.adminCursor, JSON.stringify(cursorObj || {})); } catch (e) {}
+      try { localStorage.setItem(ADMIN_CURSOR_KEY, JSON.stringify(cursorObj || {})); } catch (e) {}
     }
 
     function appendAdminLog(msg) {
@@ -1719,7 +1891,6 @@
           });
         } else if (savedCursor && savedCursor.tsMs) {
           cutoffTs = savedCursor.tsMs;
-          cutoffSeq = Number(savedCursor.seq || -1);
           adminState.lastPayoutTimestamp = savedCursor.tsMs;
           adminState.lastPayoutTrxId = savedCursor.trx_id || '';
           adminState.lastPayoutAmount = Number(savedCursor.amountHive || 0);
@@ -1839,16 +2010,6 @@
       );
     }
 
-    document.addEventListener('DOMContentLoaded', function () {
-      var savedTheme = document.documentElement.getAttribute('data-theme') || 'dark';
-      updateThemeButton(savedTheme);
-      var savedUser = getConnectedUser();
-      if (savedUser) {
-        var uInp = document.getElementById('usernameInput');
-        if (uInp) uInp.value = savedUser;
-      }
-      refreshPerkAndPricing();
-    });
   </script>
 </body>
 </html>
