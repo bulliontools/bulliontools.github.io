@@ -1069,15 +1069,19 @@
       var payer = getConnectedUser() || target;
       if (payer) {
         var rec = state.receipts[getReceiptKey(payer, target, tfKey)];
-        if (rec && rec.confirmed && Number(rec.amountHive || 0) >= fee) return true;
+        if (rec && rec.confirmed) {
+          var req = typeof rec.requiredHive === 'number' ? Math.min(fee, rec.requiredHive) : fee;
+          if (Number(rec.amountHive || 0) >= req) return true;
+        }
       }
       var keys = Object.keys(state.receipts || {});
       for (var i = 0; i < keys.length; i++) {
         var r = state.receipts[keys[i]];
         if (!r || !r.confirmed) continue;
         var parsed = parseNcMemo(r.memo || '');
-        if (parsed && parsed.scannedUser === target && parsed.tier === tfKey && Number(r.amountHive || 0) >= fee) {
-          return true;
+        if (parsed && parsed.scannedUser === target && parsed.tier === tfKey) {
+          var req2 = typeof r.requiredHive === 'number' ? Math.min(fee, r.requiredHive) : fee;
+          if (Number(r.amountHive || 0) >= req2) return true;
         }
       }
       return false;
@@ -1235,6 +1239,7 @@
 
       hiveRpc('condenser_api.get_account_history', [TREASURY_ACCOUNT, -1, 200, 4]).then(function (entries) {
         var found = null;
+        var matchedTransfers = [];
         for (var i = (entries || []).length - 1; i >= 0; i--) {
           var row = entries[i];
           if (!Array.isArray(row) || row.length < 2) continue;
@@ -1250,32 +1255,75 @@
           var parts = String(opData.amount || '').trim().split(/\s+/);
           var amt = parseFloat(parts[0] || '0');
           var cur = String(parts[1] || '').toUpperCase();
-          if (cur === 'HIVE' && isFinite(amt) && amt >= fee) {
-            found = { trx_id: tx.trx_id || '', amountHive: amt, from: stripAt(opData.from) };
-            break;
+          if (cur === 'HIVE' && isFinite(amt) && amt > 0) {
+            matchedTransfers.push({ trx_id: tx.trx_id || '', amountHive: amt, from: stripAt(opData.from) });
           }
         }
 
-        if (found) {
-          var receiptPayload = Object.assign({}, rec || {}, {
-            memo: expectedMemo,
-            confirmed: true,
-            trx_id: found.trx_id,
-            amountHive: found.amountHive,
-            from: found.from,
-            confirmedAt: Date.now()
-          });
-          state.receipts[key] = receiptPayload;
-          if (found.from) {
-            state.receipts[getReceiptKey(found.from, scanned, state.timeframe)] = receiptPayload;
+        var checkMatches = function () {
+          if (matchedTransfers.length === 0) {
+            if (manualClick) {
+              setStatus('No HIVE transfer found yet for memo ' + expectedMemo + '. Wait a few seconds and click Verify Transfer again.', true);
+            }
+            return;
           }
-          saveReceipts();
-          refreshPerkAndPricing();
-          setStatus('Confirmed on-chain (' + found.amountHive.toFixed(3) + ' HIVE) from @' + found.from + '! Paid scan unlocked.', false);
-          if (state.allPosts.length > 0) recomputeAndRender();
-        } else if (manualClick) {
-          setStatus('No matching HIVE transfer found yet for memo ' + expectedMemo + '. Wait a few seconds and click Verify Transfer again.', true);
-        }
+
+          var best = matchedTransfers[0];
+          var parsedMemo = parseNcMemo(expectedMemo);
+          var tfKey = (parsedMemo && parsedMemo.tier) || state.timeframe;
+          var cfg = TIER_CONFIG[tfKey] || TIER_CONFIG['3m'];
+
+          var evaluateCandidate = function (idx) {
+            if (idx >= matchedTransfers.length) {
+              if (manualClick) {
+                setStatus(
+                  'Found transfer for memo ' + expectedMemo + ' (' + best.amountHive.toFixed(3) + ' HIVE from @' + best.from +
+                  '), but it is below the required ' + fee.toFixed(3) + ' HIVE.',
+                  true
+                );
+              }
+              return;
+            }
+            var cand = matchedTransfers[idx];
+            fetchElixirStake(cand.from).then(function (staked) {
+              var reqForSender = staked >= ELIXIR_STAKE_THRESHOLD ? cfg.stakerHive : cfg.standardHive;
+              var effectiveReq = Math.min(fee, reqForSender);
+              if (cand.amountHive >= effectiveReq) {
+                found = cand;
+                if (cand.from === getConnectedUser()) {
+                  state.stakedElixir = staked;
+                }
+                var receiptPayload = Object.assign({}, rec || {}, {
+                  memo: expectedMemo,
+                  confirmed: true,
+                  trx_id: found.trx_id,
+                  amountHive: found.amountHive,
+                  from: found.from,
+                  requiredHive: effectiveReq,
+                  confirmedAt: Date.now()
+                });
+                state.receipts[key] = receiptPayload;
+                if (found.from) {
+                  state.receipts[getReceiptKey(found.from, scanned, tfKey)] = receiptPayload;
+                }
+                saveReceipts();
+                refreshPerkAndPricing();
+                setStatus(
+                  'Confirmed on-chain (' + found.amountHive.toFixed(3) + ' HIVE from @' + found.from +
+                  (staked >= ELIXIR_STAKE_THRESHOLD ? ' · 50+ ELIXIR perk' : '') +
+                  ')! Paid scan unlocked.',
+                  false
+                );
+                if (state.allPosts.length > 0) recomputeAndRender();
+              } else {
+                evaluateCandidate(idx + 1);
+              }
+            });
+          };
+
+          evaluateCandidate(0);
+        };
+        checkMatches();
       }).catch(function () {
         if (manualClick) setStatus('Could not verify transfer right now; try another RPC check shortly.', true);
       });
@@ -1850,7 +1898,7 @@
           '<div class="year-header">' +
             '<div class="year-header-left">' +
               '<span class="year-title">' + escapeHtml(grp.year) + '</span>' +
-              '<span class="fit-badge">' + grp.posts.length + ' posts · ' + (chunks.length > 1 ? (chunks.length + ' chat parts') : 'Fits 1 chat') + '</span>' +
+              '<span class="fit-badge">' + grp.posts.length + ' ' + (grp.posts.length === 1 ? 'post' : 'posts') + ' · ' + (chunks.length > 1 ? (chunks.length + ' chat parts') : 'Fits 1 chat') + '</span>' +
             '</div>' +
           '<div class="year-controls">Summary View</div>' +
           '</div>' +
@@ -2015,7 +2063,6 @@
           '</p>' +
           '<div class="memo-box" style="user-select:all;">' + escapeHtml(link) + '</div>' +
           '<div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:12px;">' +
-            '<button type="button" class="primary-btn" style="width:auto;" id="modalShareHandoffBtn">Share / OS Picker</button>' +
             '<button type="button" class="kc-btn" id="modalCopyHandoffBtn">Copy Link</button>' +
             '<button type="button" class="kc-btn" id="modalCloseHandoffBtn">Close</button>' +
           '</div>' +
@@ -2023,20 +2070,6 @@
 
       document.body.appendChild(backdrop);
 
-      document.getElementById('modalShareHandoffBtn').onclick = function () {
-        copyTextNow(link);
-        if (navigator.share) {
-          navigator.share({
-            title: 'Nectar Chronicles Download',
-            text: 'Open this link in Chrome or Safari to verify and download your archive:',
-            url: link
-          }).catch(function () {
-            setStatus('OS share sheet unavailable here; link is copied to clipboard.', false);
-          });
-        } else {
-          setStatus('Share API unavailable in this WebView; link is copied to clipboard.', false);
-        }
-      };
       document.getElementById('modalCopyHandoffBtn').onclick = function () {
         copyTextNow(link);
         setStatus('Copied Mobile Browser Download link to clipboard.', false);
