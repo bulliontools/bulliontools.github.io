@@ -1,3 +1,4 @@
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -814,7 +815,7 @@
       if (idbPromise) return idbPromise;
       idbPromise = new Promise(function (resolve) {
         try {
-          var req = indexedDB.open('NectarChroniclesCache', 2);
+          var req = indexedDB.open('NectarChroniclesCache', 3);
           req.onupgradeneeded = function () {
             var db = req.result;
             if (!db.objectStoreNames.contains('archives')) {
@@ -920,23 +921,31 @@
       return cutoff.getTime();
     }
 
-    function hiveRpc(method, params) {
+    function hiveRpcOnNode(url, method, params) {
       var payload = JSON.stringify({ jsonrpc: '2.0', method: method, params: params, id: 1 });
+      return fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload
+      })
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          if (!d || d.error) throw new Error((d && d.error && d.error.message) || 'RPC error');
+          return d.result;
+        });
+    }
+
+    function hiveRpc(method, params, startIdx) {
+      var offset = typeof startIdx === 'number' ? startIdx : 0;
+      var order = [];
+      for (var i = 0; i < HIVE_NODES.length; i++) {
+        order.push(HIVE_NODES[(offset + i) % HIVE_NODES.length]);
+      }
       var idx = 0;
       function next() {
-        if (idx >= HIVE_NODES.length) return Promise.reject(new Error('All Hive RPC nodes failed'));
-        var url = HIVE_NODES[idx++];
-        return fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: payload
-        })
-          .then(function (r) { return r.json(); })
-          .then(function (d) {
-            if (!d || d.error) throw new Error((d && d.error && d.error.message) || 'RPC error');
-            return d.result;
-          })
-          .catch(next);
+        if (idx >= order.length) return Promise.reject(new Error('All Hive RPC nodes failed'));
+        var url = order[idx++];
+        return hiveRpcOnNode(url, method, params).catch(next);
       }
       return next();
     }
@@ -1314,23 +1323,136 @@
       return tags;
     }
 
-    function fetchUserBlogArchive(username, months, onProgress) {
-      var u = stripAt(username);
-      var cutoff = getCutoffMsForMonths(months);
+    function normalizeBlogEntry(u, raw, sourceName) {
+      if (!raw) return null;
+      var comment = raw.comment ? raw.comment : raw;
+      var author = comment.author || raw.author || '';
+      var permlink = comment.permlink || raw.permlink || '';
+      if (!author || !permlink) return null;
+
+      var created = comment.created || raw.created || '';
+      var ts = parseHiveTimestampMs(created);
+      var reblogOn = raw.reblog_on || comment.reblog_on || '';
+      var isReblog = Boolean(reblogOn) || (stripAt(author) !== u);
+      var entryId = typeof raw.entry_id === 'number' ? raw.entry_id : (typeof raw.blog_id === 'number' ? raw.blog_id : null);
+      var tags = extractPostTags(comment);
+
+      return {
+        key: stripAt(author) + '/' + String(permlink),
+        author: author,
+        permlink: permlink,
+        title: comment.title || raw.title || '(Untitled)',
+        body: comment.body || raw.body || '',
+        created: created,
+        tsMs: ts,
+        year: ts ? new Date(ts).getUTCFullYear() : new Date().getUTCFullYear(),
+        category: comment.category || raw.category || 'hive',
+        tags: tags,
+        isReblog: isReblog,
+        entryId: entryId,
+        source: sourceName || 'rpc',
+        url: 'https://peakd.com/@' + encodeURIComponent(author) + '/' + encodeURIComponent(permlink)
+      };
+    }
+
+    function fetchBlogViaCondenser(u, cutoff, onProgress) {
+      var posts = [];
+      var seenEntryIds = {};
+      var seenKeys = {};
+      var startEntryId = 0; // 0 = latest entries on condenser_api.get_blog
+      var pages = 0;
+      var maxPages = 250;
+      var limit = 100;
+      var stoppedReason = 'completed';
+      var nodeIdx = Math.floor(Math.random() * HIVE_NODES.length);
+
+      function nextPage() {
+        if (pages >= maxPages) {
+          stoppedReason = 'max_pages_reached';
+          return Promise.resolve({ posts: posts, pages: pages, stoppedReason: stoppedReason, source: 'condenser_api.get_blog' });
+        }
+        pages++;
+        return hiveRpc('condenser_api.get_blog', [u, startEntryId, limit], nodeIdx).then(function (list) {
+          if (!Array.isArray(list) || list.length === 0) {
+            stoppedReason = pages === 1 ? 'empty_response' : 'empty_page';
+            return { posts: posts, pages: pages, stoppedReason: stoppedReason, source: 'condenser_api.get_blog' };
+          }
+
+          var hitCutoff = false;
+          var minEntryId = Infinity;
+          var oldestDate = '';
+          var addedThisPage = 0;
+
+          for (var i = 0; i < list.length; i++) {
+            var item = list[i];
+            if (!item) continue;
+            var eid = typeof item.entry_id === 'number' ? item.entry_id : null;
+            if (eid !== null && eid < minEntryId) minEntryId = eid;
+            if (eid !== null && seenEntryIds[eid]) continue;
+            if (eid !== null) seenEntryIds[eid] = true;
+
+            var norm = normalizeBlogEntry(u, item, 'condenser_api.get_blog');
+            if (!norm) continue;
+
+            if (norm.tsMs > 0) {
+              var dStr = String(norm.created || '').slice(0, 10);
+              if (!oldestDate || dStr < oldestDate) oldestDate = dStr;
+              if (norm.tsMs < cutoff) {
+                hitCutoff = true;
+                continue;
+              }
+            }
+
+            if (!seenKeys[norm.key + '|' + (eid !== null ? eid : i)]) {
+              seenKeys[norm.key + '|' + (eid !== null ? eid : i)] = true;
+              posts.push(norm);
+              addedThisPage++;
+            }
+          }
+
+          if (typeof onProgress === 'function') {
+            onProgress({
+              source: 'condenser_api.get_blog',
+              pages: pages,
+              fetchedCount: posts.length,
+              oldestDate: oldestDate
+            });
+          }
+
+          if (hitCutoff) {
+            stoppedReason = 'cutoff_reached';
+            return { posts: posts, pages: pages, stoppedReason: stoppedReason, source: 'condenser_api.get_blog' };
+          }
+
+          if (minEntryId === Infinity || minEntryId <= 0 || addedThisPage === 0) {
+            stoppedReason = 'end_of_blog';
+            return { posts: posts, pages: pages, stoppedReason: stoppedReason, source: 'condenser_api.get_blog' };
+          }
+
+          startEntryId = minEntryId - 1;
+          return nextPage();
+        });
+      }
+
+      return nextPage();
+    }
+
+    function fetchBlogViaBridge(u, cutoff, onProgress) {
       var posts = [];
       var seen = {};
       var startAuthor = '';
       var startPermlink = '';
       var pages = 0;
-      var maxPages = 250; // Safety cap (~5,000 blog feed entries)
+      var maxPages = 250;
       var limit = 20;
       var cursorLoops = 0;
       var stoppedReason = 'completed';
+      var nodeIdx = Math.floor(Math.random() * HIVE_NODES.length);
 
       function nextPage() {
         if (pages >= maxPages) {
           stoppedReason = 'max_pages_reached';
-          return Promise.resolve({ posts: posts, pages: pages, stoppedReason: stoppedReason });
+          return Promise.resolve({ posts: posts, pages: pages, stoppedReason: stoppedReason, source: 'bridge.get_account_posts' });
         }
         pages++;
         var params = { sort: 'blog', account: u, limit: limit };
@@ -1339,63 +1461,45 @@
           params.start_permlink = startPermlink;
         }
 
-        return hiveRpc('bridge.get_account_posts', params).then(function (list) {
+        return hiveRpc('bridge.get_account_posts', params, nodeIdx).then(function (list) {
           if (!Array.isArray(list) || list.length === 0) {
             stoppedReason = 'empty_page';
-            return { posts: posts, pages: pages, stoppedReason: stoppedReason };
+            return { posts: posts, pages: pages, stoppedReason: stoppedReason, source: 'bridge.get_account_posts' };
           }
 
           var addedInPage = 0;
           var hitCutoff = false;
-          var oldestTsInPage = Infinity;
           var oldestDateStr = '';
 
           for (var i = 0; i < list.length; i++) {
-            var p = list[i];
-            if (!p || !p.author || !p.permlink) continue;
-            var key = stripAt(p.author) + '/' + String(p.permlink);
-            var ts = parseHiveTimestampMs(p.created);
-            if (ts > 0 && ts < oldestTsInPage) {
-              oldestTsInPage = ts;
-              oldestDateStr = String(p.created || '').slice(0, 10);
+            var norm = normalizeBlogEntry(u, list[i], 'bridge.get_account_posts');
+            if (!norm) continue;
+            if (norm.tsMs > 0) {
+              var dStr = String(norm.created || '').slice(0, 10);
+              if (!oldestDateStr || dStr < oldestDateStr) oldestDateStr = dStr;
+              if (norm.tsMs < cutoff) {
+                hitCutoff = true;
+                continue;
+              }
             }
-            if (ts > 0 && ts < cutoff) {
-              hitCutoff = true;
-              continue;
-            }
-            if (seen[key]) continue;
-            seen[key] = true;
+            if (seen[norm.key]) continue;
+            seen[norm.key] = true;
             addedInPage++;
-
-            var isReblog = stripAt(p.author) !== u;
-            var tags = extractPostTags(p);
-            posts.push({
-              key: key,
-              author: p.author,
-              permlink: p.permlink,
-              title: p.title || '(Untitled)',
-              body: p.body || '',
-              created: p.created || '',
-              tsMs: ts,
-              year: ts ? new Date(ts).getUTCFullYear() : new Date().getUTCFullYear(),
-              category: p.category || 'hive',
-              tags: tags,
-              isReblog: isReblog,
-              url: 'https://peakd.com/@' + encodeURIComponent(p.author) + '/' + encodeURIComponent(p.permlink)
-            });
+            posts.push(norm);
           }
 
           if (typeof onProgress === 'function') {
             onProgress({
+              source: 'bridge.get_account_posts',
               pages: pages,
               fetchedCount: posts.length,
-              oldestDate: oldestDateStr || (posts.length ? String(posts[posts.length - 1].created || '').slice(0, 10) : '')
+              oldestDate: oldestDateStr
             });
           }
 
           if (hitCutoff) {
             stoppedReason = 'cutoff_reached';
-            return { posts: posts, pages: pages, stoppedReason: stoppedReason };
+            return { posts: posts, pages: pages, stoppedReason: stoppedReason, source: 'bridge.get_account_posts' };
           }
 
           var last = list[list.length - 1];
@@ -1406,16 +1510,15 @@
             cursorLoops++;
             if (cursorLoops >= 2) {
               stoppedReason = 'cursor_stalled';
-              return { posts: posts, pages: pages, stoppedReason: stoppedReason };
+              return { posts: posts, pages: pages, stoppedReason: stoppedReason, source: 'bridge.get_account_posts' };
             }
           } else {
             cursorLoops = 0;
           }
 
-          // Only stop on short page if we added 0 new items (some nodes return fewer than limit)
           if (list.length < limit && addedInPage === 0) {
             stoppedReason = 'short_empty_page';
-            return { posts: posts, pages: pages, stoppedReason: stoppedReason };
+            return { posts: posts, pages: pages, stoppedReason: stoppedReason, source: 'bridge.get_account_posts' };
           }
 
           startAuthor = nextAuthor;
@@ -1425,6 +1528,20 @@
       }
 
       return nextPage();
+    }
+
+    function fetchUserBlogArchive(username, months, onProgress) {
+      var u = stripAt(username);
+      var cutoff = getCutoffMsForMonths(months);
+
+      return fetchBlogViaCondenser(u, cutoff, onProgress).then(function (res) {
+        if (res && Array.isArray(res.posts) && res.posts.length > 0 && res.stoppedReason !== 'empty_response') {
+          return res;
+        }
+        return fetchBlogViaBridge(u, cutoff, onProgress);
+      }).catch(function () {
+        return fetchBlogViaBridge(u, cutoff, onProgress);
+      });
     }
 
     function startScan() {
@@ -1452,15 +1569,17 @@
 
       fetchUserBlogArchive(user, tfCfg.months, function (prog) {
         setStatus(
-          'Scanning @' + user + ' (' + tfCfg.label + ') · Page ' + prog.pages +
-          ' · ' + prog.fetchedCount + ' entries' +
+          'Scanning @' + user + ' (' + tfCfg.label + ') via ' + prog.source +
+          ' · Page ' + prog.pages + ' · ' + prog.fetchedCount + ' entries' +
           (prog.oldestDate ? (' · oldest: ' + prog.oldestDate) : '') + '...',
           false
         );
       }).then(function (result) {
         var posts = Array.isArray(result) ? result : (result.posts || []);
+        posts.sort(function (a, b) { return (b.tsMs || 0) - (a.tsMs || 0); });
         var meta = {
           pages: result.pages || 0,
+          source: result.source || 'rpc',
           stoppedReason: result.stoppedReason || 'completed',
           months: tfCfg.months,
           scannedAt: Date.now()
@@ -1477,7 +1596,7 @@
           : '';
         setStatus(
           'Loaded ' + posts.length + ' feed entries (' + origCount + ' original, ' + reblogCount + ' reblogs) for @' +
-          user + ' across ' + meta.pages + ' pages · Showing ' + state.filteredPosts.length + ' matching your filters.' + capNote,
+          user + ' via ' + meta.source + ' across ' + meta.pages + ' pages · Showing ' + state.filteredPosts.length + ' matching your filters.' + capNote,
           meta.stoppedReason === 'max_pages_reached'
         );
       }).catch(function (err) {
