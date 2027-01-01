@@ -477,6 +477,64 @@
       box-shadow: 0 18px 45px rgba(0, 0, 0, 0.35);
     }
 
+    .admin-panel {
+      border-top: 3px solid var(--accent-cyan);
+    }
+    .admin-summary-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+      margin: 10px 0;
+    }
+    .admin-stat {
+      background: var(--bg-dark);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 12px;
+    }
+    .admin-stat span {
+      display: block;
+      color: var(--text-muted);
+      font-size: 11px;
+    }
+    .admin-stat strong {
+      font-size: 14px;
+      color: var(--text-main);
+    }
+    .admin-log {
+      max-height: 220px;
+      overflow-y: auto;
+      background: var(--bg-dark);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      line-height: 1.45;
+      margin-top: 10px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .admin-table-wrap {
+      overflow-x: auto;
+      margin-top: 10px;
+    }
+    .admin-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 11px;
+    }
+    .admin-table th, .admin-table td {
+      border: 1px solid var(--border);
+      padding: 5px 6px;
+      text-align: left;
+      white-space: nowrap;
+    }
+    .admin-table th {
+      background: var(--surface-2);
+    }
+
     @media print {
       header, .sidebar-column, #status, .warning-banner, .export-bar, .no-print {
         display: none !important;
@@ -620,6 +678,40 @@
           </tbody>
         </table>
       </div>
+
+      <div class="panel admin-panel" id="adminSplitPanel" style="display:none;">
+        <div class="panel-title">4. @nectarbytes Admin · @jza 10% Split</div>
+        <p style="margin:0 0 8px 0; font-size:12px; color:var(--text-muted);">
+          Scans <code>@nectarbytes</code> history for <code>nc:</code> payments, finds the last <code>HIVE</code> transfer sent to <code>@jza</code> (via sequence/timestamp cursor), calculates 10% on newer confirmed payments, and sends via Keychain.
+        </p>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button type="button" class="kc-btn" id="adminScanBtn" onclick="runAdminSplitScan()">Scan &amp; Calculate</button>
+          <button type="button" class="primary-btn" style="width:auto;" id="adminSendBtn" onclick="sendAdminPartnerPayout()" disabled>Send 10% to @jza</button>
+        </div>
+        <div class="admin-summary-grid">
+          <div class="admin-stat"><span>Last @jza Payout</span><strong id="adminLastPayoutLabel">—</strong></div>
+          <div class="admin-stat"><span>New Gross Scanned</span><strong id="adminNewGrossLabel">0.000 HIVE</strong></div>
+          <div class="admin-stat"><span>Calculated 10% Due</span><strong id="adminDueSplitLabel" style="color:var(--accent-green);">0.000 HIVE</strong></div>
+          <div class="admin-stat"><span>Matched nc: Payments</span><strong id="adminMatchedCountLabel">0</strong></div>
+        </div>
+        <div class="admin-table-wrap">
+          <table class="admin-table">
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Memo</th>
+                <th>Gross</th>
+                <th>10%</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="adminPaymentsTbody">
+              <tr><td colspan="5" style="color:var(--text-muted);">Run Scan &amp; Calculate to inspect payments.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="admin-log" id="adminSplitLog">Admin ready (visible for @nectarbytes).</div>
+      </div>
     </aside>
 
     <main class="results-column">
@@ -655,7 +747,1108 @@
   </div>
 
   <script>
-    // Full JS implementation included in the downloaded NectarChronicles.html file above.
+    var HIVE_NODES = [
+      'https://api.hive.blog',
+      'https://api.deathwing.me',
+      'https://api.openhive.network',
+      'https://techcoderx.com'
+    ];
+    var HIVE_ENGINE_NODES = [
+      'https://api.hive-engine.com/rpc/contracts',
+      'https://enginerpc.com/contracts',
+      'https://herpc.dtools.dev/contracts'
+    ];
+
+    var TREASURY_ACCOUNT = 'nectarbytes';
+    var PARTNER_ACCOUNT = 'jza';
+    var PARTNER_SPLIT_RATE = 0.10;
+    var ELIXIR_STAKE_THRESHOLD = 50;
+    var CHUNK_CHAR_LIMIT = 26000;
+
+    var STORAGE_KEYS = {
+      kcUser: 'nectarchronicles_kc_user',
+      receipts: 'nectarchronicles_receipts_v1',
+      theme: 'nectarchronicles_theme',
+      adminCursor: 'nectarchronicles_jza_payout_cursor_v1'
+    };
+
+    var TIER_CONFIG = {
+      '6m':  { label: 'Last 6 Months', months: 6,  standardHive: 0, stakerHive: 0 },
+      '1y':  { label: 'Up to 1 Year',  months: 12, standardHive: 1, stakerHive: 0 },
+      '3y':  { label: 'Up to 3 Years', months: 36, standardHive: 3, stakerHive: 0.75 },
+      'all': { label: 'All Time',      months: 240, standardHive: 5, stakerHive: 1.25 }
+    };
+
+    var state = {
+      username: '',
+      timeframe: '6m',
+      depth: 'bullets',
+      bulletTier: '6-10',
+      kcUser: '',
+      stakedElixir: 0,
+      allPosts: [],
+      filteredPosts: [],
+      excludedKeys: {},
+      yearDepthOverrides: {},
+      receipts: loadReceipts(),
+      activeMemo: '',
+      isScanning: false
+    };
+
+    var adminState = {
+      lastPayoutTimestamp: 0,
+      lastPayoutTrxId: '',
+      lastPayoutAmount: 0,
+      newPayments: [],
+      newGrossHive: 0,
+      dueSplitHive: 0,
+      lastMemoBatch: ''
+    };
+
+    var idbPromise = null;
+
+    function openIdb() {
+      if (!window.indexedDB) return Promise.resolve(null);
+      if (idbPromise) return idbPromise;
+      idbPromise = new Promise(function (resolve) {
+        try {
+          var req = indexedDB.open('NectarChroniclesCache', 1);
+          req.onupgradeneeded = function () {
+            var db = req.result;
+            if (!db.objectStoreNames.contains('archives')) {
+              db.createObjectStore('archives', { keyPath: 'username' });
+            }
+          };
+          req.onsuccess = function () { resolve(req.result); };
+          req.onerror = function () { resolve(null); };
+        } catch (e) { resolve(null); }
+      });
+      return idbPromise;
+    }
+
+    function readArchiveCache(username) {
+      return openIdb().then(function (db) {
+        if (!db) return null;
+        return new Promise(function (resolve) {
+          try {
+            var tx = db.transaction('archives', 'readonly');
+            var req = tx.objectStore('archives').get(username);
+            req.onsuccess = function () { resolve(req.result || null); };
+            req.onerror = function () { resolve(null); };
+          } catch (e) { resolve(null); }
+        });
+      });
+    }
+
+    function writeArchiveCache(username, posts) {
+      return openIdb().then(function (db) {
+        if (!db) return;
+        return new Promise(function (resolve) {
+          try {
+            var tx = db.transaction('archives', 'readwrite');
+            tx.objectStore('archives').put({ username: username, posts: posts, savedAt: Date.now() });
+            tx.oncomplete = function () { resolve(); };
+            tx.onerror = function () { resolve(); };
+          } catch (e) { resolve(); }
+        });
+      });
+    }
+
+    function loadReceipts() {
+      try {
+        var raw = localStorage.getItem(STORAGE_KEYS.receipts);
+        var parsed = raw ? JSON.parse(raw) : {};
+        return parsed && typeof parsed === 'object' ? parsed : {};
+      } catch (e) { return {}; }
+    }
+
+    function saveReceipts() {
+      try { localStorage.setItem(STORAGE_KEYS.receipts, JSON.stringify(state.receipts || {})); } catch (e) {}
+    }
+
+    function toggleTheme() {
+      var cur = document.documentElement.getAttribute('data-theme') || 'dark';
+      var next = cur === 'dark' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', next);
+      try { localStorage.setItem(STORAGE_KEYS.theme, next); } catch (e) {}
+      updateThemeButton(next);
+    }
+
+    function updateThemeButton(theme) {
+      var btn = document.getElementById('themeBtn');
+      if (btn) btn.textContent = theme === 'dark' ? '☀️ Light Theme' : '🌙 Dark Theme';
+    }
+
+    function stripAt(u) {
+      return String(u || '').trim().toLowerCase().replace(/^@+/, '');
+    }
+
+    function escapeHtml(s) {
+      return String(s || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function setStatus(msg, isError) {
+      var el = document.getElementById('status');
+      if (!el) return;
+      el.textContent = msg;
+      el.className = isError ? 'error' : '';
+    }
+
+    function hiveRpc(method, params) {
+      var payload = JSON.stringify({ jsonrpc: '2.0', method: method, params: params, id: 1 });
+      var idx = 0;
+      function next() {
+        if (idx >= HIVE_NODES.length) return Promise.reject(new Error('All Hive RPC nodes failed'));
+        var url = HIVE_NODES[idx++];
+        return fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload
+        })
+          .then(function (r) { return r.json(); })
+          .then(function (d) {
+            if (!d || d.error) throw new Error((d && d.error && d.error.message) || 'RPC error');
+            return d.result;
+          })
+          .catch(next);
+      }
+      return next();
+    }
+
+    function fetchElixirStake(username) {
+      var u = stripAt(username);
+      if (!u) return Promise.resolve(0);
+      var payload = JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'find',
+        params: { contract: 'tokens', table: 'balances', query: { account: u, symbol: 'ELIXIR' } },
+        id: 1
+      });
+      var idx = 0;
+      function next() {
+        if (idx >= HIVE_ENGINE_NODES.length) return Promise.resolve(0);
+        return fetch(HIVE_ENGINE_NODES[idx++], {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload
+        })
+          .then(function (r) { return r.json(); })
+          .then(function (d) {
+            var row = d && Array.isArray(d.result) && d.result[0] ? d.result[0] : null;
+            var staked = row ? parseFloat(row.stake) : 0;
+            return isFinite(staked) ? staked : 0;
+          })
+          .catch(next);
+      }
+      return next();
+    }
+
+    function getConnectedUser() {
+      if (state.kcUser) return state.kcUser;
+      try {
+        var saved = stripAt(localStorage.getItem(STORAGE_KEYS.kcUser) || '');
+        if (saved) state.kcUser = saved;
+      } catch (e) {}
+      return state.kcUser;
+    }
+
+    function openKeychainLoginModal() {
+      var modal = document.getElementById('kcLoginModal');
+      var inp = document.getElementById('kcLoginInput');
+      if (inp) inp.value = getConnectedUser() || stripAt(document.getElementById('usernameInput').value);
+      if (modal) modal.style.display = 'flex';
+    }
+
+    function closeKeychainLoginModal() {
+      var modal = document.getElementById('kcLoginModal');
+      if (modal) modal.style.display = 'none';
+    }
+
+    function confirmKeychainLogin() {
+      var inp = document.getElementById('kcLoginInput');
+      var user = stripAt(inp ? inp.value : '');
+      if (!user) return;
+      closeKeychainLoginModal();
+
+      if (!window.hive_keychain) {
+        state.kcUser = user;
+        try { localStorage.setItem(STORAGE_KEYS.kcUser, user); } catch (e) {}
+        refreshPerkAndPricing();
+        setStatus('Saved @' + user + ' (Keychain extension not detected for signing).', false);
+        return;
+      }
+
+      window.hive_keychain.requestSignBuffer(user, 'Nectar Chronicles login ' + Date.now(), 'Posting', function (res) {
+        if (res && res.success) {
+          state.kcUser = user;
+          try { localStorage.setItem(STORAGE_KEYS.kcUser, user); } catch (e) {}
+          refreshPerkAndPricing();
+          setStatus('Connected Hive Keychain as @' + user + '.', false);
+        } else {
+          setStatus('Keychain login cancelled or failed.', true);
+        }
+      });
+    }
+
+    function disconnectKeychain() {
+      state.kcUser = '';
+      state.stakedElixir = 0;
+      try { localStorage.removeItem(STORAGE_KEYS.kcUser); } catch (e) {}
+      refreshPerkAndPricing();
+      setStatus('Disconnected Hive Keychain.', false);
+    }
+
+    function hasStakerPerk() {
+      return (state.stakedElixir || 0) >= ELIXIR_STAKE_THRESHOLD;
+    }
+
+    function computeRequiredHive(tfKey) {
+      var cfg = TIER_CONFIG[tfKey] || TIER_CONFIG['6m'];
+      var raw = hasStakerPerk() ? cfg.stakerHive : cfg.standardHive;
+      return Math.min(5, Math.max(0, Number(raw.toFixed(3))));
+    }
+
+    function getReceiptKey(payer, scannedUser, tfKey) {
+      return [stripAt(payer || 'anon'), stripAt(scannedUser || ''), tfKey].join('|');
+    }
+
+    function isTierUnlocked(scannedUser, tfKey) {
+      var fee = computeRequiredHive(tfKey);
+      if (fee <= 0) return true;
+      var payer = getConnectedUser() || stripAt(scannedUser);
+      if (!payer) return false;
+      var rec = state.receipts[getReceiptKey(payer, scannedUser, tfKey)];
+      return !!(rec && rec.confirmed && Number(rec.amountHive || 0) >= fee);
+    }
+
+    function ensureMemoForCurrentScan() {
+      var scanned = stripAt(document.getElementById('usernameInput').value || state.username || 'user');
+      var key = getReceiptKey(getConnectedUser() || scanned, scanned, state.timeframe);
+      var existing = state.receipts[key];
+      if (existing && existing.memo) {
+        state.activeMemo = existing.memo;
+        return existing.memo;
+      }
+      var nonce = Math.random().toString(36).slice(2, 8);
+      var memo = 'nc:' + scanned + ':' + state.timeframe + ':' + nonce;
+      state.activeMemo = memo;
+      state.receipts[key] = {
+        memo: memo,
+        to: TREASURY_ACCOUNT,
+        tier: state.timeframe,
+        scannedUser: scanned,
+        payer: getConnectedUser() || '',
+        createdAt: Date.now(),
+        confirmed: false
+      };
+      saveReceipts();
+      return memo;
+    }
+
+    function refreshPerkAndPricing() {
+      var user = getConnectedUser();
+      var kcBtn = document.getElementById('kcBtn');
+      var kcDisc = document.getElementById('kcDisconnectBtn');
+      var badge = document.getElementById('kcStatusBadge');
+      var perkBadge = document.getElementById('elixirPerkBadge');
+
+      if (kcBtn) kcBtn.textContent = user ? ('Switch Account (@' + user + ')') : 'Connect Hive Keychain';
+      updateAdminPanelVisibility();
+      if (kcDisc) kcDisc.style.display = user ? 'inline-flex' : 'none';
+      if (badge) badge.innerHTML = user ? ('<span class="kc-badge">@' + escapeHtml(user) + '</span>') : '';
+
+      var updatePerkUi = function () {
+        var active = hasStakerPerk();
+        if (perkBadge) {
+          perkBadge.textContent = user
+            ? (active
+                ? ('ELIXIR Perk Active (' + state.stakedElixir.toFixed(1) + ' staked)')
+                : ('ELIXIR Stake: ' + state.stakedElixir.toFixed(1) + '/50'))
+            : 'ELIXIR Perk: Connect Keychain';
+          perkBadge.className = 'perk-pill' + (active ? ' active' : '');
+        }
+
+        var scanned = stripAt(document.getElementById('usernameInput').value || state.username || 'user');
+        var fee = computeRequiredHive(state.timeframe);
+        var unlocked = isTierUnlocked(scanned, state.timeframe);
+
+        var feeEl = document.getElementById('requiredFeeLabel');
+        var unlockEl = document.getElementById('unlockStatusLabel');
+        var payWrap = document.getElementById('paymentActionWrap');
+        var memoBox = document.getElementById('memoCodeBox');
+
+        if (feeEl) feeEl.textContent = fee.toFixed(3) + ' HIVE';
+        if (unlockEl) {
+          unlockEl.textContent = unlocked ? 'Unlocked' : 'Payment Required';
+          unlockEl.style.color = unlocked ? 'var(--accent-green)' : 'var(--accent-warn)';
+        }
+        if (payWrap) {
+          if (fee > 0 && !unlocked) {
+            payWrap.style.display = 'block';
+            if (memoBox) memoBox.textContent = ensureMemoForCurrentScan();
+          } else {
+            payWrap.style.display = 'none';
+          }
+        }
+        updateExportButtonsState();
+      };
+
+      if (user) {
+        fetchElixirStake(user).then(function (staked) {
+          state.stakedElixir = staked;
+          updatePerkUi();
+        });
+      } else {
+        updatePerkUi();
+      }
+    }
+
+    function payWithKeychain() {
+      var payer = getConnectedUser();
+      if (!payer) {
+        setStatus('Connect Hive Keychain first so we can verify your transfer.', true);
+        openKeychainLoginModal();
+        return;
+      }
+      if (!window.hive_keychain) {
+        setStatus('Hive Keychain extension or app browser not detected.', true);
+        return;
+      }
+      var scanned = stripAt(document.getElementById('usernameInput').value || state.username || 'user');
+      var fee = computeRequiredHive(state.timeframe);
+      var memo = ensureMemoForCurrentScan();
+
+      window.hive_keychain.requestTransfer(
+        payer,
+        TREASURY_ACCOUNT,
+        fee.toFixed(3),
+        memo,
+        'HIVE',
+        function (res) {
+          if (res && res.success) {
+            setStatus('Transfer broadcast! Confirming memo ' + memo + ' on-chain...', false);
+            setTimeout(function () { verifyPendingPayment(false); }, 3500);
+          } else {
+            setStatus('Transfer cancelled or failed.', true);
+          }
+        }
+      );
+    }
+
+    function verifyPendingPayment(manualClick) {
+      var scanned = stripAt(document.getElementById('usernameInput').value || state.username || 'user');
+      var payer = getConnectedUser() || scanned;
+      var fee = computeRequiredHive(state.timeframe);
+      var key = getReceiptKey(payer, scanned, state.timeframe);
+      var rec = state.receipts[key];
+      var expectedMemo = rec && rec.memo ? rec.memo : ensureMemoForCurrentScan();
+
+      if (manualClick) setStatus('Checking @' + TREASURY_ACCOUNT + ' account history for memo ' + expectedMemo + '...', false);
+
+      hiveRpc('condenser_api.get_account_history', [TREASURY_ACCOUNT, -1, 200, 4]).then(function (entries) {
+        var found = null;
+        for (var i = (entries || []).length - 1; i >= 0; i--) {
+          var row = entries[i];
+          if (!Array.isArray(row) || row.length < 2) continue;
+          var tx = row[1] || {};
+          var op = tx.op;
+          if (!op) continue;
+          var opType = Array.isArray(op) ? op[0] : op.type;
+          var opData = Array.isArray(op) ? op[1] : op.value;
+          if (opType !== 'transfer' || !opData) continue;
+          if (stripAt(opData.to) !== TREASURY_ACCOUNT) continue;
+          if (String(opData.memo || '').trim() !== expectedMemo) continue;
+
+          var parts = String(opData.amount || '').trim().split(/\s+/);
+          var amt = parseFloat(parts[0] || '0');
+          var cur = String(parts[1] || '').toUpperCase();
+          if (cur === 'HIVE' && isFinite(amt) && amt >= fee) {
+            found = { trx_id: tx.trx_id || '', amountHive: amt, from: stripAt(opData.from) };
+            break;
+          }
+        }
+
+        if (found) {
+          state.receipts[key] = Object.assign({}, rec || {}, {
+            memo: expectedMemo,
+            confirmed: true,
+            trx_id: found.trx_id,
+            amountHive: found.amountHive,
+            from: found.from,
+            confirmedAt: Date.now()
+          });
+          saveReceipts();
+          refreshPerkAndPricing();
+          setStatus('Confirmed on-chain (' + found.amountHive.toFixed(3) + ' HIVE)! Paid scan unlocked.', false);
+          if (state.allPosts.length > 0) recomputeAndRender();
+        } else if (manualClick) {
+          setStatus('No matching HIVE transfer found yet for memo ' + expectedMemo + '. Wait a few seconds and click Verify Transfer again.', true);
+        }
+      }).catch(function () {
+        if (manualClick) setStatus('Could not verify transfer right now; try another RPC check shortly.', true);
+      });
+    }
+
+    function setTimeframe(tf) {
+      state.timeframe = tf;
+      var btns = document.querySelectorAll('#timeframeGroup .seg-btn');
+      for (var i = 0; i < btns.length; i++) {
+        btns[i].classList.toggle('active', btns[i].getAttribute('data-tf') === tf);
+      }
+      refreshPerkAndPricing();
+      if (state.allPosts.length > 0) recomputeAndRender();
+    }
+
+    function setDepthMode(depth) {
+      state.depth = depth;
+      var btns = document.querySelectorAll('#depthGroup .seg-btn');
+      for (var i = 0; i < btns.length; i++) {
+        btns[i].classList.toggle('active', btns[i].getAttribute('data-depth') === depth);
+      }
+      var wrap = document.getElementById('bulletTierGroupWrap');
+      if (wrap) wrap.style.display = depth === 'bullets' ? 'block' : 'none';
+      if (state.allPosts.length > 0) recomputeAndRender();
+    }
+
+    function setBulletTier(tier) {
+      state.bulletTier = tier;
+      var btns = document.querySelectorAll('#bulletTierGroup .seg-btn');
+      for (var i = 0; i < btns.length; i++) {
+        btns[i].classList.toggle('active', btns[i].getAttribute('data-tier') === tier);
+      }
+      if (state.allPosts.length > 0) recomputeAndRender();
+    }
+
+    function getBulletMaxForTier(tier) {
+      if (tier === '1-5') return 5;
+      if (tier === '6-10') return 10;
+      if (tier === '11-20') return 20;
+      if (tier === '21-50') return 50;
+      return 10;
+    }
+
+    function cleanMarkdownToSentences(body) {
+      var text = String(body || '')
+        .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+        .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/https?:\/\/\S+/g, ' ')
+        .replace(/```[\s\S]*?```/g, ' ')
+        .replace(/`([^`]*)`/g, '$1')
+        .replace(/^#{1,6}\s*/gm, '')
+        .replace(/[*_~>#-]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      var parts = text.split(/(?<=[.!?])\s+/).map(function (s) { return s.trim(); }).filter(function (s) { return s.length > 20; });
+      return parts;
+    }
+
+    function extractBulletsForPost(post, tier) {
+      var maxBullets = getBulletMaxForTier(tier);
+      var sentences = cleanMarkdownToSentences(post.body || '');
+      var wordCount = String(post.body || '').trim().split(/\s+/).filter(Boolean).length;
+      var dynamicCap = Math.min(maxBullets, Math.max(1, Math.ceil(wordCount / 140)));
+      if (tier === '21-50' && wordCount > 600) dynamicCap = Math.min(50, Math.max(12, Math.ceil(wordCount / 85)));
+      var out = [];
+      for (var i = 0; i < sentences.length && out.length < dynamicCap; i++) {
+        var s = sentences[i];
+        if (s.length > 260) s = s.slice(0, 257).trim() + '...';
+        out.push(s);
+      }
+      if (out.length === 0) out.push(post.title || '(No text summary)');
+      return out;
+    }
+
+    function fetchUserBlogArchive(username, months) {
+      var cutoff = Date.now() - (months * 30.5 * 24 * 60 * 60 * 1000);
+      var posts = [];
+      var seen = {};
+      var startAuthor = '';
+      var startPermlink = '';
+      var pages = 0;
+
+      function nextPage() {
+        if (pages >= 20) return Promise.resolve(posts);
+        pages++;
+        var params = { sort: 'blog', account: username, limit: 20 };
+        if (startAuthor && startPermlink) {
+          params.start_author = startAuthor;
+          params.start_permlink = startPermlink;
+        }
+        return hiveRpc('bridge.get_account_posts', params).then(function (list) {
+          if (!Array.isArray(list) || list.length === 0) return posts;
+          var hitCutoff = false;
+          for (var i = 0; i < list.length; i++) {
+            var p = list[i];
+            if (!p || !p.author || !p.permlink) continue;
+            var key = p.author + '/' + p.permlink;
+            if (seen[key]) continue;
+            seen[key] = true;
+            var ts = Date.parse(String(p.created || '') + 'Z') || 0;
+            if (ts > 0 && ts < cutoff) {
+              hitCutoff = true;
+              break;
+            }
+            var isReblog = stripAt(p.author) !== username;
+            posts.push({
+              key: key,
+              author: p.author,
+              permlink: p.permlink,
+              title: p.title || '(Untitled)',
+              body: p.body || '',
+              created: p.created || '',
+              year: ts ? new Date(ts).getUTCFullYear() : new Date().getUTCFullYear(),
+              category: p.category || 'hive',
+              isReblog: isReblog,
+              url: 'https://peakd.com/@' + encodeURIComponent(p.author) + '/' + encodeURIComponent(p.permlink)
+            });
+          }
+          if (hitCutoff || list.length < 20) return posts;
+          var last = list[list.length - 1];
+          startAuthor = last.author;
+          startPermlink = last.permlink;
+          return nextPage();
+        });
+      }
+
+      return nextPage();
+    }
+
+    function startScan() {
+      if (state.isScanning) return;
+      var user = stripAt(document.getElementById('usernameInput').value);
+      if (!user) {
+        setStatus('Please enter a Hive username.', true);
+        return;
+      }
+      state.username = user;
+      var tfCfg = TIER_CONFIG[state.timeframe] || TIER_CONFIG['6m'];
+      var fee = computeRequiredHive(state.timeframe);
+
+      if (fee > 0 && !isTierUnlocked(user, state.timeframe)) {
+        refreshPerkAndPricing();
+        setStatus('This timeframe requires ' + fee.toFixed(3) + ' HIVE to @' + TREASURY_ACCOUNT + ' with memo ' + ensureMemoForCurrentScan() + '.', true);
+        return;
+      }
+
+      state.isScanning = true;
+      var btn = document.getElementById('scanBtn');
+      if (btn) btn.disabled = true;
+      setStatus('Scanning @' + user + ' blog posts (' + tfCfg.label + ')...', false);
+
+      fetchUserBlogArchive(user, tfCfg.months).then(function (posts) {
+        state.allPosts = posts;
+        writeArchiveCache(user, posts);
+        recomputeAndRender();
+        setStatus('Loaded ' + posts.length + ' posts for @' + user + ' (' + tfCfg.label + ').', false);
+      }).catch(function (err) {
+        readArchiveCache(user).then(function (cached) {
+          if (cached && Array.isArray(cached.posts)) {
+            state.allPosts = cached.posts;
+            recomputeAndRender();
+            setStatus('RPC error; showing locally cached archive for @' + user + '.', false);
+          } else {
+            setStatus('Scan failed: ' + (err && err.message ? err.message : 'Unknown error'), true);
+          }
+        });
+      }).finally(function () {
+        state.isScanning = false;
+        if (btn) btn.disabled = false;
+      });
+    }
+
+    function groupByYear(posts) {
+      var map = {};
+      for (var i = 0; i < posts.length; i++) {
+        var p = posts[i];
+        var y = String(p.year || 'Unknown');
+        if (!map[y]) map[y] = [];
+        map[y].push(p);
+      }
+      return Object.keys(map).sort(function (a, b) { return Number(b) - Number(a); }).map(function (y) {
+        return { year: y, posts: map[y] };
+      });
+    }
+
+    function buildExportTextForYear(group) {
+      var overrideDepth = state.yearDepthOverrides[group.year] || state.depth;
+      var lines = [
+        'NECTAR CHRONICLES EXPORT | Author: @' + state.username + ' | Year: ' + group.year + ' | Mode: ' + overrideDepth,
+        'Prompt: Extract Accomplishments, Lessons Learned, and Project Ideas with exact dates and links as receipts.',
+        '------------------------------------------------------------'
+      ];
+      for (var i = 0; i < group.posts.length; i++) {
+        var p = group.posts[i];
+        lines.push('[' + (p.created || '').slice(0, 10) + '] ' + p.title + ' (' + p.url + ')');
+        if (overrideDepth === 'full') {
+          lines.push(p.body || '');
+        } else {
+          var bullets = extractBulletsForPost(p, state.bulletTier);
+          for (var b = 0; b < bullets.length; b++) lines.push('  * ' + bullets[b]);
+        }
+        lines.push('');
+      }
+      return lines.join('\n');
+    }
+
+    function splitIntoTxtChunks(fullText) {
+      if (fullText.length <= CHUNK_CHAR_LIMIT) return [fullText];
+      var chunks = [];
+      var blocks = fullText.split(/\n(?=\[\d{4}-\d{2}-\d{2}\])/);
+      var current = '';
+      for (var i = 0; i < blocks.length; i++) {
+        var blk = blocks[i];
+        if ((current + '\n' + blk).length > CHUNK_CHAR_LIMIT && current) {
+          chunks.push(current);
+          current = blk;
+        } else {
+          current = current ? (current + '\n' + blk) : blk;
+        }
+      }
+      if (current) chunks.push(current);
+      return chunks.map(function (c, idx) {
+        return '[Part ' + (idx + 1) + ' of ' + chunks.length + ']\n' + c;
+      });
+    }
+
+    function runPrivacyGuard(text) {
+      var warnEl = document.getElementById('privacyWarningBanner');
+      var enabled = document.getElementById('privacyGuardToggle').checked;
+      if (!enabled || !warnEl) {
+        if (warnEl) warnEl.style.display = 'none';
+        return;
+      }
+      var hits = [];
+      if (/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i.test(text)) hits.push('email address');
+      if (/5[HJK][1-9A-HJ-NP-Za-km-z]{48,50}/.test(text)) hits.push('possible WIF/private key');
+      if (hits.length > 0) {
+        warnEl.style.display = 'block';
+        warnEl.textContent = 'Privacy Check: Detected ' + hits.join(' and ') + ' in export text. Review before sharing.';
+      } else {
+        warnEl.style.display = 'none';
+      }
+    }
+
+    function updateExportButtonsState() {
+      var scanned = stripAt(document.getElementById('usernameInput').value || state.username || 'user');
+      var unlocked = isTierUnlocked(scanned, state.timeframe) && state.filteredPosts.length > 0;
+      ['copyAiBtn', 'downloadTxtBtn', 'downloadCsvBtn', 'printPdfBtn'].forEach(function (id) {
+        var el = document.getElementById(id);
+        if (el) el.disabled = !unlocked;
+      });
+    }
+
+    function recomputeAndRender() {
+      var tagFilter = String(document.getElementById('tagFilterInput').value || '').trim().toLowerCase().replace(/^#/, '');
+      var excludeReblogs = document.getElementById('excludeReblogsToggle').checked;
+      var tfCfg = TIER_CONFIG[state.timeframe] || TIER_CONFIG['6m'];
+      var cutoff = Date.now() - (tfCfg.months * 30.5 * 24 * 60 * 60 * 1000);
+
+      state.filteredPosts = state.allPosts.filter(function (p) {
+        if (state.excludedKeys[p.key]) return false;
+        if (excludeReblogs && p.isReblog) return false;
+        var ts = Date.parse(String(p.created || '') + 'Z') || 0;
+        if (ts > 0 && ts < cutoff) return false;
+        if (tagFilter && String(p.category || '').toLowerCase().indexOf(tagFilter) === -1 && String(p.body || '').toLowerCase().indexOf(tagFilter) === -1) {
+          return false;
+        }
+        return true;
+      });
+
+      var groups = groupByYear(state.filteredPosts);
+      var container = document.getElementById('yearsContainer');
+      var totalChars = 0;
+
+      var html = '';
+      for (var g = 0; g < groups.length; g++) {
+        var grp = groups[g];
+        var txt = buildExportTextForYear(grp);
+        var chunks = splitIntoTxtChunks(txt);
+        totalChars += txt.length;
+        var overrideDepth = state.yearDepthOverrides[grp.year] || state.depth;
+
+        html += '<div class="year-card">' +
+          '<div class="year-header">' +
+            '<div class="year-header-left">' +
+              '<span class="year-title">' + escapeHtml(grp.year) + '</span>' +
+              '<span class="fit-badge">' + grp.posts.length + ' posts · ' + (chunks.length > 1 ? (chunks.length + ' .txt parts') : 'Fits 1 chat') + '</span>' +
+            '</div>' +
+            '<div class="year-controls">' +
+              '<button type="button" class="kc-btn" style="padding:4px 9px;" onclick="toggleYearDepth(\'' + escapeHtml(grp.year) + '\')">' +
+                (overrideDepth === 'full' ? 'Switch Year to Bullets' : 'Switch Year to Full Post') +
+              '</button>' +
+            '</div>' +
+          '</div>' +
+          '<div class="post-list">';
+
+        for (var i = 0; i < grp.posts.length; i++) {
+          var p = grp.posts[i];
+          var bulletsHtml = '';
+          if (overrideDepth === 'bullets') {
+            var bl = extractBulletsForPost(p, state.bulletTier);
+            bulletsHtml = '<ul class="post-bullets">' + bl.map(function (b) { return '<li>' + escapeHtml(b) + '</li>'; }).join('') + '</ul>';
+          }
+          html += '<div class="post-row">' +
+            '<div class="post-row-main">' +
+              '<input type="checkbox" checked onchange="togglePostExcluded(\'' + escapeHtml(p.key) + '\', !this.checked)" />' +
+              '<div>' +
+                '<div class="post-title">' + escapeHtml(p.title) + '</div>' +
+                '<div class="post-meta">@' + escapeHtml(p.author) + ' · ' + escapeHtml((p.created || '').slice(0, 10)) + (p.isReblog ? ' · Reblog' : '') + '</div>' +
+                bulletsHtml +
+              '</div>' +
+            '</div>' +
+            '<a class="post-link" href="' + escapeHtml(p.url) + '" target="_blank" rel="noopener noreferrer">Receipt ↗</a>' +
+          '</div>';
+        }
+        html += '</div></div>';
+      }
+
+      if (container) container.innerHTML = html;
+
+      var badge = document.getElementById('sizeFitBadge');
+      var partsEstimate = Math.max(1, Math.ceil(totalChars / CHUNK_CHAR_LIMIT));
+      if (badge) {
+        badge.textContent = totalChars.toLocaleString() + ' chars · ' + (partsEstimate === 1 ? 'Fits 1 chat' : ('Split into ' + partsEstimate + ' .txt parts'));
+      }
+      runPrivacyGuard(groups.map(buildExportTextForYear).join('\n\n'));
+      refreshPerkAndPricing();
+    }
+
+    function toggleYearDepth(year) {
+      var cur = state.yearDepthOverrides[year] || state.depth;
+      state.yearDepthOverrides[year] = cur === 'bullets' ? 'full' : 'bullets';
+      recomputeAndRender();
+    }
+
+    function togglePostExcluded(key, excluded) {
+      if (excluded) state.excludedKeys[key] = true;
+      else delete state.excludedKeys[key];
+      recomputeAndRender();
+    }
+
+    function copyForAI() {
+      var groups = groupByYear(state.filteredPosts);
+      var fullText = groups.map(buildExportTextForYear).join('\n\n');
+      runPrivacyGuard(fullText);
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(fullText).then(function () {
+          setStatus('Copied digest + prompt to clipboard.', false);
+        });
+      }
+    }
+
+    function downloadBlob(filename, content, mime) {
+      var blob = new Blob([content], { type: mime });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    }
+
+    function downloadTxtParts() {
+      var groups = groupByYear(state.filteredPosts);
+      for (var g = 0; g < groups.length; g++) {
+        var grp = groups[g];
+        var chunks = splitIntoTxtChunks(buildExportTextForYear(grp));
+        for (var c = 0; c < chunks.length; c++) {
+          var suffix = chunks.length > 1 ? ('-part' + (c + 1)) : '';
+          downloadBlob(state.username + '-' + grp.year + suffix + '.txt', chunks[c], 'text/plain;charset=utf-8');
+        }
+      }
+      setStatus('Downloaded .txt archive part(s).', false);
+    }
+
+    function csvEscape(v) {
+      return '"' + String(v || '').replace(/"/g, '""').replace(/[\r\n]+/g, ' ') + '"';
+    }
+
+    function downloadCsvLedger() {
+      var rows = ['date,year,author,title,category,is_reblog,url'];
+      for (var i = 0; i < state.filteredPosts.length; i++) {
+        var p = state.filteredPosts[i];
+        rows.push([
+          csvEscape((p.created || '').slice(0, 10)),
+          csvEscape(p.year),
+          csvEscape(p.author),
+          csvEscape(p.title),
+          csvEscape(p.category),
+          csvEscape(p.isReblog ? 'yes' : 'no'),
+          csvEscape(p.url)
+        ].join(','));
+      }
+      downloadBlob((state.username || 'hive') + '-chronicles-ledger.csv', rows.join('\n'), 'text/csv;charset=utf-8');
+      setStatus('Downloaded .csv post ledger.', false);
+    }
+
+    function loadAdminCursor() {
+      try {
+        var raw = localStorage.getItem(STORAGE_KEYS.adminCursor);
+        return raw ? JSON.parse(raw) : null;
+      } catch (e) { return null; }
+    }
+
+    function saveAdminCursor(cursorObj) {
+      try { localStorage.setItem(STORAGE_KEYS.adminCursor, JSON.stringify(cursorObj || {})); } catch (e) {}
+    }
+
+    function appendAdminLog(msg) {
+      var logEl = document.getElementById('adminSplitLog');
+      if (!logEl) return;
+      var stamp = new Date().toISOString().slice(11, 19);
+      logEl.textContent = '[' + stamp + '] ' + msg + '\n' + logEl.textContent;
+    }
+
+    function isAdminAccountConnected() {
+      return getConnectedUser() === TREASURY_ACCOUNT;
+    }
+
+    function updateAdminPanelVisibility() {
+      var panel = document.getElementById('adminSplitPanel');
+      if (!panel) return;
+      panel.style.display = isAdminAccountConnected() ? 'block' : 'none';
+    }
+
+    function parseHiveTimestampMs(tsStr) {
+      if (!tsStr) return 0;
+      var normalized = String(tsStr).trim();
+      if (!/Z$/i.test(normalized)) normalized += 'Z';
+      var ms = Date.parse(normalized);
+      return isFinite(ms) ? ms : 0;
+    }
+
+    function fetchTreasuryHistory(limit) {
+      var lim = limit || 500;
+      return hiveRpc('condenser_api.get_account_history', [TREASURY_ACCOUNT, -1, lim, 4]);
+    }
+
+    function runAdminSplitScan() {
+      if (!isAdminAccountConnected()) {
+        setStatus('Connect Hive Keychain as @' + TREASURY_ACCOUNT + ' to use the admin split tool.', true);
+        return;
+      }
+      var scanBtn = document.getElementById('adminScanBtn');
+      if (scanBtn) scanBtn.disabled = true;
+      appendAdminLog('Scanning @' + TREASURY_ACCOUNT + ' history for nc: payments and last @' + PARTNER_ACCOUNT + ' payout...');
+
+      fetchTreasuryHistory(500).then(function (entries) {
+        var list = Array.isArray(entries) ? entries : [];
+        var incomingNc = [];
+        var outgoingToPartner = [];
+        var seenTx = {};
+
+        for (var i = 0; i < list.length; i++) {
+          var row = list[i];
+          if (!Array.isArray(row) || row.length < 2) continue;
+          var seq = row[0];
+          var tx = row[1] || {};
+          var op = tx.op;
+          if (!op) continue;
+          var opType = Array.isArray(op) ? op[0] : op.type;
+          var opData = Array.isArray(op) ? op[1] : op.value;
+          if (opType !== 'transfer' || !opData) continue;
+
+          var parts = String(opData.amount || '').trim().split(/\s+/);
+          var amt = parseFloat(parts[0] || '0');
+          var cur = String(parts[1] || '').toUpperCase();
+          if (cur !== 'HIVE' || !isFinite(amt) || amt <= 0) continue;
+
+          var tsMs = parseHiveTimestampMs(tx.timestamp);
+          var trxId = tx.trx_id || ('seq:' + seq);
+          var fromAcct = stripAt(opData.from);
+          var toAcct = stripAt(opData.to);
+          var memo = String(opData.memo || '').trim();
+
+          if (toAcct === TREASURY_ACCOUNT && /^nc:[a-z0-9._-]+:(1y|3y|all):[a-z0-9]+$/i.test(memo)) {
+            if (!seenTx['in:' + trxId]) {
+              seenTx['in:' + trxId] = true;
+              incomingNc.push({
+                seq: seq,
+                trx_id: trxId,
+                from: fromAcct,
+                memo: memo,
+                amountHive: amt,
+                timestamp: tx.timestamp || '',
+                tsMs: tsMs
+              });
+            }
+          }
+
+          if (fromAcct === TREASURY_ACCOUNT && toAcct === PARTNER_ACCOUNT) {
+            if (!seenTx['out:' + trxId]) {
+              seenTx['out:' + trxId] = true;
+              outgoingToPartner.push({
+                seq: seq,
+                trx_id: trxId,
+                memo: memo,
+                amountHive: amt,
+                timestamp: tx.timestamp || '',
+                tsMs: tsMs
+              });
+            }
+          }
+        }
+
+        outgoingToPartner.sort(function (a, b) { return (a.tsMs - b.tsMs) || (a.seq - b.seq); });
+        var chainLastPayout = outgoingToPartner.length > 0 ? outgoingToPartner[outgoingToPartner.length - 1] : null;
+        var savedCursor = loadAdminCursor();
+
+        var cutoffTs = 0;
+        var cutoffSeq = -1;
+        var lastLabel = 'None yet';
+        if (chainLastPayout) {
+          cutoffTs = chainLastPayout.tsMs;
+          cutoffSeq = Number(chainLastPayout.seq || -1);
+          adminState.lastPayoutTimestamp = chainLastPayout.tsMs;
+          adminState.lastPayoutTrxId = chainLastPayout.trx_id;
+          adminState.lastPayoutAmount = chainLastPayout.amountHive;
+          lastLabel = chainLastPayout.amountHive.toFixed(3) + ' HIVE (' + (chainLastPayout.timestamp || '').slice(0, 10) + ')';
+          saveAdminCursor({
+            trx_id: chainLastPayout.trx_id,
+            seq: chainLastPayout.seq,
+            tsMs: chainLastPayout.tsMs,
+            amountHive: chainLastPayout.amountHive,
+            updatedAt: Date.now()
+          });
+        } else if (savedCursor && savedCursor.tsMs) {
+          cutoffTs = savedCursor.tsMs;
+          cutoffSeq = Number(savedCursor.seq || -1);
+          adminState.lastPayoutTimestamp = savedCursor.tsMs;
+          adminState.lastPayoutTrxId = savedCursor.trx_id || '';
+          adminState.lastPayoutAmount = Number(savedCursor.amountHive || 0);
+          lastLabel = Number(savedCursor.amountHive || 0).toFixed(3) + ' HIVE (cached)';
+        }
+
+        var settledTrxSet = {};
+        for (var o = 0; o < outgoingToPartner.length; o++) {
+          var m = String(outgoingToPartner[o].memo || '');
+          var match = m.match(/nc-split-10pct:([a-f0-9,]+)/i);
+          if (match && match[1]) {
+            match[1].split(',').forEach(function (id) {
+              if (id) settledTrxSet[id.trim()] = true;
+            });
+          }
+        }
+
+        incomingNc.sort(function (a, b) { return (a.tsMs - b.tsMs) || (a.seq - b.seq); });
+        var newPayments = [];
+        var grossSum = 0;
+        for (var k = 0; k < incomingNc.length; k++) {
+          var p = incomingNc[k];
+          var isAfterLastPayout = (p.tsMs > cutoffTs) || (cutoffSeq >= 0 && Number(p.seq || -1) > cutoffSeq);
+          var alreadySettledByMemo = !!settledTrxSet[p.trx_id.slice(0, 10)];
+          if (isAfterLastPayout && !alreadySettledByMemo) {
+            newPayments.push(p);
+            grossSum += p.amountHive;
+          }
+        }
+
+        grossSum = Number(grossSum.toFixed(3));
+        var dueSplit = Number((grossSum * PARTNER_SPLIT_RATE).toFixed(3));
+        if (dueSplit < 0.001) dueSplit = 0;
+
+        adminState.newPayments = newPayments;
+        adminState.newGrossHive = grossSum;
+        adminState.dueSplitHive = dueSplit;
+        adminState.lastMemoBatch = newPayments.slice(0, 5).map(function (x) { return x.trx_id.slice(0, 10); }).join(',');
+
+        document.getElementById('adminLastPayoutLabel').textContent = lastLabel;
+        document.getElementById('adminNewGrossLabel').textContent = grossSum.toFixed(3) + ' HIVE';
+        document.getElementById('adminDueSplitLabel').textContent = dueSplit.toFixed(3) + ' HIVE';
+        document.getElementById('adminMatchedCountLabel').textContent = String(newPayments.length);
+
+        var tbody = document.getElementById('adminPaymentsTbody');
+        if (tbody) {
+          if (newPayments.length === 0) {
+            tbody.innerHTML = '<tr><td colspan="5" style="color:var(--text-muted);">No new nc: payments after last @jza payout.</td></tr>';
+          } else {
+            tbody.innerHTML = newPayments.map(function (item) {
+              var share = (item.amountHive * PARTNER_SPLIT_RATE).toFixed(3);
+              return '<tr>' +
+                '<td>' + escapeHtml((item.timestamp || '').slice(0, 10)) + '</td>' +
+                '<td>' + escapeHtml(item.memo) + '</td>' +
+                '<td>' + item.amountHive.toFixed(3) + '</td>' +
+                '<td>' + share + '</td>' +
+                '<td>Due</td>' +
+              '</tr>';
+            }).join('');
+          }
+        }
+
+        var sendBtn = document.getElementById('adminSendBtn');
+        if (sendBtn) sendBtn.disabled = !(dueSplit >= 0.001);
+
+        appendAdminLog('Found ' + incomingNc.length + ' total nc: payments; ' + newPayments.length + ' new since last @jza payout. Due: ' + dueSplit.toFixed(3) + ' HIVE.');
+      }).catch(function (err) {
+        appendAdminLog('Scan error: ' + (err && err.message ? err.message : 'RPC failed'));
+      }).finally(function () {
+        if (scanBtn) scanBtn.disabled = false;
+      });
+    }
+
+    function sendAdminPartnerPayout() {
+      if (!isAdminAccountConnected()) {
+        setStatus('Connect Hive Keychain as @' + TREASURY_ACCOUNT + ' first.', true);
+        return;
+      }
+      var due = Number(adminState.dueSplitHive || 0);
+      if (!isFinite(due) || due < 0.001) {
+        setStatus('No 10% payout due (>= 0.001 HIVE) for @' + PARTNER_ACCOUNT + '.', true);
+        return;
+      }
+      if (!window.hive_keychain) {
+        setStatus('Hive Keychain extension not detected.', true);
+        return;
+      }
+
+      var memo = 'nc-split-10pct:' + (adminState.lastMemoBatch || ('batch-' + Date.now()));
+      var sendBtn = document.getElementById('adminSendBtn');
+      if (sendBtn) sendBtn.disabled = true;
+      appendAdminLog('Requesting Keychain transfer of ' + due.toFixed(3) + ' HIVE from @' + TREASURY_ACCOUNT + ' to @' + PARTNER_ACCOUNT + '...');
+
+      window.hive_keychain.requestTransfer(
+        TREASURY_ACCOUNT,
+        PARTNER_ACCOUNT,
+        due.toFixed(3),
+        memo,
+        'HIVE',
+        function (res) {
+          if (res && res.success) {
+            var trxId = (res.result && res.result.id) || '';
+            saveAdminCursor({
+              trx_id: trxId,
+              tsMs: Date.now(),
+              amountHive: due,
+              updatedAt: Date.now()
+            });
+            appendAdminLog('Sent ' + due.toFixed(3) + ' HIVE to @' + PARTNER_ACCOUNT + ' (memo: ' + memo + '). Cursor updated; next scan will start after this payout.');
+            setStatus('Sent ' + due.toFixed(3) + ' HIVE (10% split) to @' + PARTNER_ACCOUNT + '.', false);
+            setTimeout(runAdminSplitScan, 4000);
+          } else {
+            appendAdminLog('Keychain payout cancelled or failed.');
+            if (sendBtn) sendBtn.disabled = false;
+          }
+        }
+      );
+    }
+
+    document.addEventListener('DOMContentLoaded', function () {
+      var savedTheme = document.documentElement.getAttribute('data-theme') || 'dark';
+      updateThemeButton(savedTheme);
+      var savedUser = getConnectedUser();
+      if (savedUser) {
+        var uInp = document.getElementById('usernameInput');
+        if (uInp) uInp.value = savedUser;
+      }
+      refreshPerkAndPricing();
+    });
   </script>
 </body>
 </html>
