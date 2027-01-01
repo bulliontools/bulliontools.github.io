@@ -432,7 +432,7 @@
       font-size: 13px;
       color: var(--text-muted);
     }
-    .post-bullets li { margin-bottom: 3px; }
+    .post-bullets li { margin-bottom: 4px; }
     .post-link {
       font-size: 12px;
       color: var(--accent-cyan);
@@ -809,7 +809,8 @@
       activeMemo: '',
       isScanning: false,
       lastScanMeta: null,
-      blogFeedStats: null
+      blogFeedStats: null,
+      repeatingBoilerplate: {}
     };
 
     var idbPromise = null;
@@ -1270,44 +1271,160 @@
       if (state.allPosts.length > 0) recomputeAndRender();
     }
 
-    function getBulletMaxForTier(tier) {
-      if (tier === '1-5') return 5;
-      if (tier === '6-10') return 10;
-      if (tier === '11-20') return 20;
-      if (tier === '21-50') return 50;
-      return 10;
+    function getBulletRangeForTier(tier) {
+      if (tier === '1-5')   return { min: 1,  target: 3,  max: 5 };
+      if (tier === '6-10')  return { min: 4,  target: 8,  max: 10 };
+      if (tier === '11-20') return { min: 8,  target: 15, max: 20 };
+      if (tier === '21-50') return { min: 15, target: 30, max: 50 };
+      return { min: 4, target: 8, max: 10 };
     }
 
-    function cleanMarkdownToSentences(body) {
-      var text = String(body || '')
-        .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
-        .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-        .replace(/<[^>]+>/g, ' ')
-        .replace(/https?:\/\/\S+/g, ' ')
-        .replace(/```[\s\S]*?```/g, ' ')
-        .replace(/`([^`]*)`/g, '$1')
-        .replace(/^#{1,6}\s*/gm, '')
-        .replace(/[*_~>#-]+/g, ' ')
+    function normalizeBoilerplateKey(line) {
+      return String(line || '')
+        .toLowerCase()
+        .replace(/https?:\/\/\S+/g, 'URL')
+        .replace(/[@#][a-z0-9._-]+/g, 'HANDLE')
+        .replace(/\b\d+(?:[.,]\d+)?\b/g, 'NUM')
+        .replace(/[^a-z0-9\s]/g, ' ')
         .replace(/\s+/g, ' ')
         .trim();
-      var parts = text.split(/(?<=[.!?])\s+/).map(function (s) { return s.trim(); }).filter(function (s) { return s.length > 20; });
-      return parts;
+    }
+
+    function splitBodyIntoLines(body) {
+      return String(body || '')
+        .replace(/\r\n/g, '\n')
+        .split(/\n+/)
+        .map(function (l) {
+          return l
+            .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+            .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+            .replace(/<[^>]+>/g, ' ')
+            .replace(/```[\s\S]*?```/g, ' ')
+            .replace(/`([^`]*)`/g, '$1')
+            .replace(/^#{1,6}\s*/, '')
+            .replace(/^\s*[-*+•>]\s*/, '')
+            .replace(/[*_~]+/g, '')
+            .replace(/\s+/g, ' ')
+            .trim();
+        })
+        .filter(function (l) { return l.length > 0; });
+    }
+
+    function buildRepeatingBoilerplateSet(posts) {
+      var counts = {};
+      var totalPosts = Array.isArray(posts) ? posts.length : 0;
+      if (totalPosts < 2) return {};
+
+      for (var i = 0; i < posts.length; i++) {
+        var lines = splitBodyIntoLines(posts[i] && posts[i].body ? posts[i].body : '');
+        var seenInPost = {};
+        var headTail = [];
+        for (var h = 0; h < Math.min(4, lines.length); h++) headTail.push(lines[h]);
+        for (var t = Math.max(0, lines.length - 6); t < lines.length; t++) headTail.push(lines[t]);
+
+        for (var k = 0; k < headTail.length; k++) {
+          var key = normalizeBoilerplateKey(headTail[k]);
+          if (key.length < 12) continue;
+          if (!seenInPost[key]) {
+            seenInPost[key] = true;
+            counts[key] = (counts[key] || 0) + 1;
+          }
+        }
+      }
+
+      var threshold = Math.max(2, Math.ceil(totalPosts * 0.35));
+      var repeated = {};
+      Object.keys(counts).forEach(function (key) {
+        if (counts[key] >= threshold) repeated[key] = true;
+      });
+      return repeated;
+    }
+
+    function stripRepeatingLines(body, boilerplateSet) {
+      var lines = splitBodyIntoLines(body);
+      if (!boilerplateSet || Object.keys(boilerplateSet).length === 0) return lines;
+      return lines.filter(function (line) {
+        var key = normalizeBoilerplateKey(line);
+        if (boilerplateSet[key]) return false;
+        // Also strip trailing tag-only or link-only clusters that match repeated patterns
+        var words = key.split(' ').filter(Boolean);
+        if (words.length > 0 && words.every(function (w) { return w === 'url' || w === 'handle' || w === 'num'; })) {
+          return false;
+        }
+        return true;
+      });
+    }
+
+    function splitIntoDetailedUnits(lines) {
+      var units = [];
+      for (var i = 0; i < lines.length; i++) {
+        var line = lines[i].replace(/https?:\/\/\S+/g, '').replace(/\s+/g, ' ').trim();
+        if (line.length < 18) continue;
+        var sentences = line.split(/(?<=[.!?])\s+/).map(function (s) { return s.trim(); }).filter(function (s) { return s.length >= 18; });
+        if (sentences.length > 0) {
+          for (var s = 0; s < sentences.length; s++) units.push(sentences[s]);
+        } else {
+          units.push(line);
+        }
+      }
+      return units;
+    }
+
+    function splitClausesForExpansion(units, desiredCount) {
+      var pool = units.slice();
+      var guard = 0;
+      while (pool.length < desiredCount && guard < 200) {
+        guard++;
+        var longestIdx = -1;
+        var longestLen = 0;
+        for (var i = 0; i < pool.length; i++) {
+          if (pool[i].length > longestLen && /[;,—–:]|\b(?:and|but|while|because|so that|including)\b/i.test(pool[i])) {
+            longestLen = pool[i].length;
+            longestIdx = i;
+          }
+        }
+        if (longestIdx === -1) break;
+        var target = pool[longestIdx];
+        var parts = target.split(/\s*(?:;|—|–|:|\b(?:and|but|while|because)\b)\s*/i)
+          .map(function (p) { return p.trim(); })
+          .filter(function (p) { return p.length >= 24; });
+        if (parts.length < 2) break;
+        var replacement = parts.map(function (p, idx) {
+          return idx === 0 ? p : ('Detail: ' + p.charAt(0).toUpperCase() + p.slice(1));
+        });
+        pool.splice.apply(pool, [longestIdx, 1].concat(replacement));
+      }
+      return pool;
     }
 
     function extractBulletsForPost(post, tier) {
-      var maxBullets = getBulletMaxForTier(tier);
-      var sentences = cleanMarkdownToSentences(post.body || '');
-      var wordCount = String(post.body || '').trim().split(/\s+/).filter(Boolean).length;
-      var dynamicCap = Math.min(maxBullets, Math.max(1, Math.ceil(wordCount / 140)));
-      if (tier === '21-50' && wordCount > 600) dynamicCap = Math.min(50, Math.max(12, Math.ceil(wordCount / 85)));
-      var out = [];
-      for (var i = 0; i < sentences.length && out.length < dynamicCap; i++) {
-        var s = sentences[i];
-        if (s.length > 260) s = s.slice(0, 257).trim() + '...';
-        out.push(s);
+      var range = getBulletRangeForTier(tier);
+      var cleanLines = stripRepeatingLines(post.body || '', state.repeatingBoilerplate);
+      var units = splitIntoDetailedUnits(cleanLines);
+
+      if (units.length === 0) {
+        units = [post.title || '(No text summary)'];
       }
-      if (out.length === 0) out.push(post.title || '(No text summary)');
-      return out;
+
+      var wordCount = cleanLines.join(' ').trim().split(/\s+/).filter(Boolean).length;
+      var desired = Math.min(range.max, Math.max(range.min, Math.ceil(wordCount / 75)));
+      if (tier === '1-5') desired = Math.min(5, Math.max(1, Math.min(range.target, Math.max(range.min, Math.ceil(wordCount / 110)))));
+      if (tier === '6-10') desired = Math.min(10, Math.max(Math.min(range.min, units.length), Math.min(range.target, Math.ceil(wordCount / 65))));
+      if (tier === '11-20') desired = Math.min(20, Math.max(Math.min(range.min, units.length), Math.min(range.target, Math.ceil(wordCount / 55))));
+      if (tier === '21-50') desired = Math.min(50, Math.max(Math.min(range.min, units.length), Math.min(range.target, Math.ceil(wordCount / 45))));
+
+      if (units.length < desired) {
+        units = splitClausesForExpansion(units, desired);
+      }
+
+      var maxLen = tier === '21-50' ? 320 : (tier === '11-20' ? 360 : 440);
+      var out = [];
+      for (var i = 0; i < units.length && out.length < Math.min(range.max, desired); i++) {
+        var b = units[i];
+        if (b.length > maxLen) b = b.slice(0, maxLen - 3).trim() + '...';
+        out.push(b);
+      }
+      return out.length ? out : [post.title || '(No text summary)'];
     }
 
     function extractPostTags(post) {
@@ -1522,6 +1639,7 @@
           state.allPosts = posts;
           state.lastScanMeta = meta;
           state.blogFeedStats = diag;
+          state.repeatingBoilerplate = buildRepeatingBoilerplateSet(posts);
           writeArchiveCache(user, posts, meta);
           recomputeAndRender();
 
@@ -1548,6 +1666,7 @@
           if (cached && Array.isArray(cached.posts) && cached.posts.length > 0) {
             state.allPosts = cached.posts;
             state.lastScanMeta = cached.meta || null;
+            state.repeatingBoilerplate = buildRepeatingBoilerplateSet(cached.posts);
             recomputeAndRender();
             setStatus('RPC error; showing locally cached archive (' + cached.posts.length + ' original posts) for @' + user + '.', false);
           } else {
@@ -1682,6 +1801,8 @@
         }
         return true;
       });
+
+      state.repeatingBoilerplate = buildRepeatingBoilerplateSet(state.filteredPosts);
 
       var exportPosts = includeReblogsInExport
         ? state.filteredPosts
