@@ -1056,22 +1056,42 @@
       return [stripAt(payer || 'anon'), stripAt(scannedUser || ''), tfKey].join('|');
     }
 
+    function isReceiptValid(rec) {
+      if (!rec || !rec.confirmed) return false;
+      var stamp = Number(rec.confirmedAt || rec.createdAt || 0);
+      if (!stamp) return false;
+      return (Date.now() - stamp) < MEMO_TTL_MS;
+    }
+
     function isTierUnlocked(scannedUser, tfKey) {
       var fee = computeRequiredHive(tfKey);
       if (fee <= 0) return true;
       var target = stripAt(scannedUser);
       var payer = getConnectedUser() || target;
+      var changed = false;
       if (payer) {
-        var rec = state.receipts[getReceiptKey(payer, target, tfKey)];
+        var pKey = getReceiptKey(payer, target, tfKey);
+        var rec = state.receipts[pKey];
         if (rec && rec.confirmed) {
-          var req = typeof rec.requiredHive === 'number' ? Math.min(fee, rec.requiredHive) : fee;
-          if (Number(rec.amountHive || 0) >= req) return true;
+          if (!isReceiptValid(rec)) {
+            delete state.receipts[pKey];
+            changed = true;
+          } else {
+            var req = typeof rec.requiredHive === 'number' ? Math.min(fee, rec.requiredHive) : fee;
+            if (Number(rec.amountHive || 0) >= req) return true;
+          }
         }
       }
       var keys = Object.keys(state.receipts || {});
       for (var i = 0; i < keys.length; i++) {
-        var r = state.receipts[keys[i]];
+        var k = keys[i];
+        var r = state.receipts[k];
         if (!r || !r.confirmed) continue;
+        if (!isReceiptValid(r)) {
+          delete state.receipts[k];
+          changed = true;
+          continue;
+        }
         var parsed = parseNcMemo(r.memo || '');
         if (parsed && parsed.scannedUser === target && parsed.tier === tfKey) {
           var cfg2 = TIER_CONFIG[tfKey] || TIER_CONFIG['3m'];
@@ -1080,6 +1100,7 @@
           if (Number(r.amountHive || 0) >= Math.min(req2, memoReq)) return true;
         }
       }
+      if (changed) saveReceipts();
       return false;
     }
 
@@ -1108,8 +1129,8 @@
         }
       }
 
-      if (existing && existing.memo) {
-        var isWithinHour = existing.confirmed || (existing.createdAt && (now - existing.createdAt) < MEMO_TTL_MS);
+      if (existing && existing.memo && !existing.confirmed) {
+        var isWithinHour = existing.createdAt && (now - existing.createdAt) < MEMO_TTL_MS;
         if (isWithinHour) {
           state.activeMemo = existing.memo;
           if (!state.receipts[key]) {
@@ -1278,11 +1299,13 @@
           if (stripAt(opData.to) !== TREASURY_ACCOUNT) continue;
           if (String(opData.memo || '').trim() !== expectedMemo) continue;
 
+          var txTsMs = parseHiveTimestampMs(tx.timestamp);
+          if (txTsMs && (Date.now() - txTsMs) >= MEMO_TTL_MS) continue;
           var parts = String(opData.amount || '').trim().split(/\s+/);
           var amt = parseFloat(parts[0] || '0');
           var cur = String(parts[1] || '').toUpperCase();
           if (cur === 'HIVE' && isFinite(amt) && amt > 0) {
-            matchedTransfers.push({ trx_id: tx.trx_id || '', amountHive: amt, from: stripAt(opData.from) });
+            matchedTransfers.push({ trx_id: tx.trx_id || '', amountHive: amt, from: stripAt(opData.from), tsMs: txTsMs || Date.now() });
           }
         }
 
@@ -1327,7 +1350,7 @@
                   amountHive: found.amountHive,
                   from: found.from,
                   requiredHive: effectiveReq,
-                  confirmedAt: Date.now()
+                  confirmedAt: found.tsMs || Date.now()
                 });
                 state.receipts[key] = receiptPayload;
                 if (found.from) {
@@ -2160,9 +2183,10 @@
       var parsed = parseNcMemo(memo);
       if (!u || !TIER_CONFIG[tf] || !parsed || parsed.scannedUser !== u || parsed.tier !== tf) return;
 
-      var expiredLink = (ts > 0 && (Date.now() - ts) > HANDOFF_TTL_MS);
+      var expiredLink = (ts > 0 && (Date.now() - ts) >= HANDOFF_TTL_MS);
       if (expiredLink) {
-        setStatus('Warning: handoff link is older than 60 minutes; still checking memo ' + memo + ' on-chain...', false);
+        setStatus('Handoff link expired (older than 60 minutes). Please pay again for a fresh scan.', true);
+        return;
       }
 
       state.timeframe = tf;
@@ -2186,11 +2210,13 @@
           if (opType !== 'transfer' || !opData) continue;
           if (stripAt(opData.to) !== TREASURY_ACCOUNT) continue;
           if (String(opData.memo || '').trim() !== memo) continue;
+          var txTsMs = parseHiveTimestampMs(tx.timestamp);
+          if (txTsMs && (Date.now() - txTsMs) >= MEMO_TTL_MS) continue;
           var parts = String(opData.amount || '').trim().split(/\s+/);
           var amt = parseFloat(parts[0] || '0');
           var cur = String(parts[1] || '').toUpperCase();
           if (cur === 'HIVE' && isFinite(amt) && amt > 0) {
-            found = { from: stripAt(opData.from), amountHive: amt, trx_id: tx.trx_id || '' };
+            found = { from: stripAt(opData.from), amountHive: amt, trx_id: tx.trx_id || '', tsMs: txTsMs || Date.now() };
             break;
           }
         }
@@ -2225,7 +2251,7 @@
             requiredHive: reqFee,
             elixirDiscount: isDiscounted,
             from: found.from,
-            confirmedAt: Date.now()
+            confirmedAt: found.tsMs || Date.now()
           };
           state.receipts[getReceiptKey(found.from, u, tf)] = recPayload;
           state.receipts[getReceiptKey(u, u, tf)] = recPayload;
