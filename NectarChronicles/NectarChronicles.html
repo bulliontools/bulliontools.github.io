@@ -606,7 +606,7 @@
         <div class="toggle-row field-group">
           <label class="toggle-label">
             <input type="checkbox" id="excludeReblogsToggle" checked onchange="recomputeAndRender()" />
-            <span>Exclude reblogs / cross-posts</span>
+            <span>Exclude reblogs / cross-posts (non-original authors)</span>
           </label>
           <label class="toggle-label">
             <input type="checkbox" id="includeReblogsInExportToggle" onchange="recomputeAndRender()" />
@@ -818,7 +818,7 @@
       if (idbPromise) return idbPromise;
       idbPromise = new Promise(function (resolve) {
         try {
-          var req = indexedDB.open('NectarChroniclesCache', 4);
+          var req = indexedDB.open('NectarChroniclesCache', 5);
           req.onupgradeneeded = function () {
             var db = req.result;
             if (!db.objectStoreNames.contains('archives')) {
@@ -1326,24 +1326,29 @@
       return tags;
     }
 
-    function normalizeBlogEntry(u, raw, sourceName) {
+    function normalizeBlogEntry(targetUser, raw, sourceName) {
+      var u = stripAt(targetUser);
       if (!raw) return null;
       var comment = raw.comment ? raw.comment : raw;
-      var author = comment.author || raw.author || '';
-      var permlink = comment.permlink || raw.permlink || '';
+      var author = String(comment.author || raw.author || '').trim();
+      var permlink = String(comment.permlink || raw.permlink || '').trim();
       if (!author || !permlink) return null;
 
+      var normAuthor = stripAt(author);
       var created = comment.created || raw.created || '';
       var ts = parseHiveTimestampMs(created);
       var reblogOnRaw = raw.reblog_on || comment.reblog_on || '';
       var reblogOn = typeof reblogOnRaw === 'string' ? reblogOnRaw.trim() : '';
-      var isReblog = Boolean(reblogOn) || (stripAt(author) !== u);
+      var isOriginalAuthor = normAuthor === u;
+      var isReblog = !isOriginalAuthor || (Boolean(reblogOn) && reblogOn !== '1970-01-01T00:00:00');
       var entryId = typeof raw.entry_id === 'number' ? raw.entry_id : (typeof raw.blog_id === 'number' ? raw.blog_id : null);
       var tags = extractPostTags(comment);
 
       return {
-        key: stripAt(author) + '/' + String(permlink),
+        key: normAuthor + '/' + permlink,
         author: author,
+        originalAuthor: normAuthor,
+        isOriginalAuthor: isOriginalAuthor,
         permlink: permlink,
         title: comment.title || raw.title || '(Untitled)',
         body: comment.body || raw.body || '',
@@ -1356,14 +1361,14 @@
         reblogOn: reblogOn,
         entryId: entryId,
         source: sourceName || 'rpc',
-        url: 'https://peakd.com/@' + encodeURIComponent(author) + '/' + encodeURIComponent(permlink)
+        url: 'https://peakd.com/@' + encodeURIComponent(normAuthor) + '/' + encodeURIComponent(permlink)
       };
     }
 
     function fetchBlogViaCondenser(u, cutoff, onProgress) {
       var posts = [];
       var seenEntryIds = {};
-      var seenKeys = {};
+      var seenOriginalKeys = {};
       var startEntryId = 0;
       var pages = 0;
       var maxPages = 250;
@@ -1408,12 +1413,12 @@
               }
             }
 
-            var dedupKey = norm.key + (norm.isReblog ? ('|reblog:' + (eid !== null ? eid : i)) : '');
-            if (!seenKeys[dedupKey]) {
-              seenKeys[dedupKey] = true;
-              posts.push(norm);
-              addedThisPage++;
+            if (norm.isOriginalAuthor) {
+              if (seenOriginalKeys[norm.key]) continue;
+              seenOriginalKeys[norm.key] = true;
             }
+            posts.push(norm);
+            addedThisPage++;
           }
 
           if (typeof onProgress === 'function') {
@@ -1595,15 +1600,15 @@
         writeArchiveCache(user, posts, meta);
         recomputeAndRender();
 
-        var origCount = posts.filter(function (p) { return !p.isReblog; }).length;
+        var origCount = posts.filter(function (p) { return p.isOriginalAuthor && !p.isReblog; }).length;
         var reblogCount = posts.length - origCount;
         var oldest = posts.length ? String(posts[posts.length - 1].created || '').slice(0, 10) : 'none';
         var capNote = meta.stoppedReason === 'max_pages_reached'
           ? ' (WARNING: hit 250-page scan cap; older posts may be missing)'
           : '';
         setStatus(
-          'Loaded ' + posts.length + ' feed entries (' + origCount + ' original, ' + reblogCount + ' reblogs, oldest ' + oldest + ') for @' +
-          user + ' via ' + meta.source + ' across ' + meta.pages + ' pages · Showing ' + state.filteredPosts.length + ' matching your filters.' + capNote,
+          'Loaded ' + posts.length + ' feed entries (' + origCount + ' original by @' + user + ', ' + reblogCount + ' reblogs/other, oldest ' + oldest + ') via ' +
+          meta.source + ' across ' + meta.pages + ' pages · Showing ' + state.filteredPosts.length + ' matching your filters.' + capNote,
           meta.stoppedReason === 'max_pages_reached'
         );
       }).catch(function (err) {
@@ -1649,7 +1654,7 @@
       ];
       for (var i = 0; i < group.posts.length; i++) {
         var p = group.posts[i];
-        lines.push('[' + (p.created || '').slice(0, 10) + '] ' + p.title + (p.isReblog ? ' [Reblog]' : '') + ' (' + p.url + ')');
+        lines.push('[' + (p.created || '').slice(0, 10) + '] ' + p.title + ' | Author: @' + (p.originalAuthor || stripAt(p.author)) + (p.isReblog ? ' [Reblog]' : '') + ' (' + p.url + ')');
         if (overrideDepth === 'full') {
           lines.push(p.body || '');
         } else {
@@ -1709,6 +1714,7 @@
     }
 
     function recomputeAndRender() {
+      var targetUser = stripAt(document.getElementById('usernameInput').value || state.username || '');
       var tagFilter = String(document.getElementById('tagFilterInput').value || '').trim().toLowerCase().replace(/^#/, '');
       var excludeReblogs = document.getElementById('excludeReblogsToggle').checked;
       var includeReblogsInExport = !!(document.getElementById('includeReblogsInExportToggle') && document.getElementById('includeReblogsInExportToggle').checked);
@@ -1718,7 +1724,8 @@
       var seenOrigKeys = {};
       state.filteredPosts = state.allPosts.filter(function (p) {
         if (state.excludedKeys[p.key]) return false;
-        if (excludeReblogs && p.isReblog) return false;
+        var matchesTargetAuthor = targetUser ? (stripAt(p.author) === targetUser) : p.isOriginalAuthor;
+        if (excludeReblogs && (!matchesTargetAuthor || p.isReblog)) return false;
         var ts = p.tsMs || parseHiveTimestampMs(p.created);
         if (ts > 0 && ts < cutoff) return false;
         if (tagFilter) {
@@ -1728,7 +1735,7 @@
           var bodyMatch = String(p.body || '').toLowerCase().indexOf(tagFilter) !== -1;
           if (!tagMatch && !catMatch && !bodyMatch) return false;
         }
-        if (!p.isReblog) {
+        if (matchesTargetAuthor && !p.isReblog) {
           if (seenOrigKeys[p.key]) return false;
           seenOrigKeys[p.key] = true;
         }
@@ -1737,7 +1744,7 @@
 
       var exportPosts = includeReblogsInExport
         ? state.filteredPosts
-        : state.filteredPosts.filter(function (p) { return !p.isReblog; });
+        : state.filteredPosts.filter(function (p) { return !p.isReblog && (targetUser ? stripAt(p.author) === targetUser : true); });
 
       var groups = groupByYear(state.filteredPosts);
       var exportGroups = groupByYear(exportPosts);
@@ -1779,7 +1786,7 @@
               '<input type="checkbox" checked onchange="togglePostExcluded(\'' + escapeHtml(p.key) + '\', !this.checked)" />' +
               '<div>' +
                 '<div class="post-title">' + escapeHtml(p.title) + '</div>' +
-                '<div class="post-meta">@' + escapeHtml(p.author) + ' · ' + escapeHtml((p.created || '').slice(0, 10)) + (p.isReblog ? (' · Reblog' + (p.reblogOn ? (' (' + escapeHtml(p.reblogOn.slice(0, 10)) + ')') : '')) : '') + '</div>' +
+                '<div class="post-meta">Original Author: @' + escapeHtml(p.originalAuthor || stripAt(p.author)) + ' · ' + escapeHtml((p.created || '').slice(0, 10)) + (p.isReblog ? (' · Reblog' + (p.reblogOn ? (' (' + escapeHtml(p.reblogOn.slice(0, 10)) + ')') : '')) : '') + '</div>' +
                 bulletsHtml +
               '</div>' +
             '</div>' +
@@ -1813,10 +1820,11 @@
     }
 
     function getExportGroups() {
+      var targetUser = stripAt(document.getElementById('usernameInput').value || state.username || '');
       var includeReblogsInExport = !!(document.getElementById('includeReblogsInExportToggle') && document.getElementById('includeReblogsInExportToggle').checked);
       var posts = includeReblogsInExport
         ? state.filteredPosts
-        : state.filteredPosts.filter(function (p) { return !p.isReblog; });
+        : state.filteredPosts.filter(function (p) { return !p.isReblog && (targetUser ? stripAt(p.author) === targetUser : true); });
       return groupByYear(posts);
     }
 
@@ -1861,17 +1869,18 @@
     }
 
     function downloadCsvLedger() {
+      var targetUser = stripAt(document.getElementById('usernameInput').value || state.username || '');
       var includeReblogsInExport = !!(document.getElementById('includeReblogsInExportToggle') && document.getElementById('includeReblogsInExportToggle').checked);
       var posts = includeReblogsInExport
         ? state.filteredPosts
-        : state.filteredPosts.filter(function (p) { return !p.isReblog; });
-      var rows = ['date,year,author,title,category,is_reblog,url'];
+        : state.filteredPosts.filter(function (p) { return !p.isReblog && (targetUser ? stripAt(p.author) === targetUser : true); });
+      var rows = ['date,year,original_author,title,category,is_reblog,url'];
       for (var i = 0; i < posts.length; i++) {
         var p = posts[i];
         rows.push([
           csvEscape((p.created || '').slice(0, 10)),
           csvEscape(p.year),
-          csvEscape(p.author),
+          csvEscape(p.originalAuthor || stripAt(p.author)),
           csvEscape(p.title),
           csvEscape(p.category),
           csvEscape(p.isReblog ? 'yes' : 'no'),
