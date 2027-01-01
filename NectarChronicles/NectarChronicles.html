@@ -1075,8 +1075,10 @@
         if (!r || !r.confirmed) continue;
         var parsed = parseNcMemo(r.memo || '');
         if (parsed && parsed.scannedUser === target && parsed.tier === tfKey) {
-          var req2 = typeof r.requiredHive === 'number' ? Math.min(fee, r.requiredHive) : fee;
-          if (Number(r.amountHive || 0) >= req2) return true;
+          var cfg2 = TIER_CONFIG[tfKey] || TIER_CONFIG['3m'];
+          var memoReq = parsed.elixirDiscount ? cfg2.stakerHive : cfg2.standardHive;
+          var req2 = typeof r.requiredHive === 'number' ? r.requiredHive : memoReq;
+          if (Number(r.amountHive || 0) >= Math.min(req2, memoReq)) return true;
         }
       }
       return false;
@@ -1091,7 +1093,6 @@
       var now = Date.now();
       var existing = state.receipts[key];
 
-      // Also check any existing receipt for the same scanned user + timeframe (e.g. before login or across payer keys)
       if (!existing || !existing.memo) {
         var rKeys = Object.keys(state.receipts || {});
         for (var i = 0; i < rKeys.length; i++) {
@@ -1120,7 +1121,8 @@
       }
 
       var nonce = Math.random().toString(36).slice(2, 8);
-      var memo = 'nc:' + scanned + ':' + state.timeframe + ':' + nonce;
+      var discountSuffix = hasStakerPerk() ? ':e' : '';
+      var memo = 'nc:' + scanned + ':' + state.timeframe + ':' + nonce + discountSuffix;
       state.activeMemo = memo;
       state.receipts[key] = {
         memo: memo,
@@ -1310,8 +1312,9 @@
             }
             var cand = matchedTransfers[idx];
             fetchElixirStake(cand.from).then(function (staked) {
-              var reqForSender = staked >= ELIXIR_STAKE_THRESHOLD ? cfg.stakerHive : cfg.standardHive;
-              var effectiveReq = Math.min(fee, reqForSender);
+              var memoDiscount = !!(parsedMemo && parsedMemo.elixirDiscount);
+              var reqForSender = (memoDiscount || staked >= ELIXIR_STAKE_THRESHOLD) ? cfg.stakerHive : cfg.standardHive;
+              var effectiveReq = memoDiscount ? reqForSender : Math.min(fee, reqForSender);
               if (cand.amountHive >= effectiveReq) {
                 found = cand;
                 if (cand.from === getConnectedUser()) {
@@ -1634,7 +1637,7 @@
               if (!oldestDate || dStr < oldestDate) oldestDate = dStr;
               if (norm.tsMs < cutoffMs) {
                 hitCutoff = true;
-                continue;
+                break;
               }
             }
             if (!seen[norm.key]) {
@@ -1658,7 +1661,7 @@
             return { posts: posts, pages: pages, stoppedReason: stoppedReason, source: 'bridge.get_account_posts(posts)' };
           }
 
-          if (list.length < limit || added === 0) {
+          if (list.length < limit) {
             stoppedReason = 'end_of_posts';
             return { posts: posts, pages: pages, stoppedReason: stoppedReason, source: 'bridge.get_account_posts(posts)' };
           }
@@ -1715,7 +1718,8 @@
       }
 
       var bypassCache = !!(document.getElementById('bypassCacheToggle') && document.getElementById('bypassCacheToggle').checked);
-      var cutoffMs = getCutoffMsForMonths(tfCfg.months);
+      var fetchMonths = (state.timeframe === '1y') ? 12 : (state.timeframe === '3y') ? 36 : tfCfg.months;
+      var cutoffMs = getCutoffMsForMonths(fetchMonths);
       state.isScanning = true;
       var btn = document.getElementById('scanBtn');
       if (btn) btn.disabled = true;
@@ -2037,9 +2041,15 @@
     }
 
     function parseNcMemo(memo) {
-      var m = String(memo || '').trim().match(/^nc:([a-z0-9._-]+):(3m|1y|3y|all):([a-z0-9]+)$/i);
+      var m = String(memo || '').trim().match(/^nc:([a-z0-9._-]+):(3m|1y|3y|all):([a-z0-9]+)(?::(e|s))?$/i);
       if (!m) return null;
-      return { scannedUser: m[1].toLowerCase(), tier: m[2].toLowerCase(), nonce: m[3] };
+      var flag = (m[4] || '').toLowerCase();
+      return {
+        scannedUser: m[1].toLowerCase(),
+        tier: m[2].toLowerCase(),
+        nonce: m[3],
+        elixirDiscount: (flag === 'e' || flag === 's')
+      };
     }
 
     function copyTextNow(text) {
@@ -2196,23 +2206,31 @@
 
         fetchElixirStake(found.from).then(function (staked) {
           var cfg = TIER_CONFIG[tf] || TIER_CONFIG['3m'];
-          var reqFee = staked >= ELIXIR_STAKE_THRESHOLD ? cfg.stakerHive : cfg.standardHive;
+          var memoDiscount = !!(parsed && parsed.elixirDiscount);
+          var isDiscounted = memoDiscount || (staked >= ELIXIR_STAKE_THRESHOLD);
+          var reqFee = isDiscounted ? cfg.stakerHive : cfg.standardHive;
           if (found.amountHive < reqFee) {
             setStatus('Transfer amount (' + found.amountHive.toFixed(3) + ' HIVE) is below required ' + reqFee.toFixed(3) + ' HIVE.', true);
             return;
           }
-          var recKey = getReceiptKey(found.from, u, tf);
-          state.receipts[recKey] = {
+          var recPayload = {
             memo: memo,
             confirmed: true,
             trx_id: found.trx_id,
             amountHive: found.amountHive,
+            requiredHive: reqFee,
+            elixirDiscount: isDiscounted,
             from: found.from,
             confirmedAt: Date.now()
           };
+          state.receipts[getReceiptKey(found.from, u, tf)] = recPayload;
+          state.receipts[getReceiptKey(u, u, tf)] = recPayload;
           saveReceipts();
           refreshPerkAndPricing();
-          setStatus('Handoff verified for @' + u + ' (' + tf + '). You can now scan and download.', false);
+          setStatus('Handoff verified for @' + u + ' (' + tf + (isDiscounted ? ' · ELIXIR rate' : '') + '). Scanning archive...', false);
+          if (!state.isScanning) {
+            startScan();
+          }
         });
       });
     }
@@ -2321,7 +2339,7 @@
           var toAcct = stripAt(opData.to);
           var memo = String(opData.memo || '').trim();
 
-          if (toAcct === TREASURY_ACCOUNT && /^nc:[a-z0-9._-]+:(3m|1y|3y|all):[a-z0-9]+$/i.test(memo)) {
+          if (toAcct === TREASURY_ACCOUNT && /^nc:[a-z0-9._-]+:(3m|1y|3y|all):[a-z0-9]+(?::(e|s))?$/i.test(memo)) {
             if (!seenTx['in:' + trxId]) {
               seenTx['in:' + trxId] = true;
               incomingNc.push({
