@@ -600,13 +600,17 @@
 
         <div class="field-group">
           <label class="field-label" for="tagFilterInput">Optional Tag Filter</label>
-          <input type="text" id="tagFilterInput" placeholder="" autocapitalize="none" autocorrect="off" />
+          <input type="text" id="tagFilterInput" placeholder="" autocapitalize="none" autocorrect="off" oninput="if (state.allPosts.length) recomputeAndRender();" />
         </div>
 
         <div class="toggle-row field-group">
           <label class="toggle-label">
             <input type="checkbox" id="excludeReblogsToggle" checked onchange="recomputeAndRender()" />
             <span>Exclude reblogs / cross-posts</span>
+          </label>
+          <label class="toggle-label">
+            <input type="checkbox" id="bypassCacheToggle" />
+            <span>Force fresh RPC scan (bypass cache)</span>
           </label>
           <label class="toggle-label">
             <input type="checkbox" id="privacyGuardToggle" checked />
@@ -780,9 +784,9 @@
     };
 
     var TIER_CONFIG = {
-      '6m':  { label: 'Last 6 Months', months: 6,  standardHive: 0, stakerHive: 0 },
-      '1y':  { label: 'Up to 1 Year',  months: 12, standardHive: 1, stakerHive: 0 },
-      '3y':  { label: 'Up to 3 Years', months: 36, standardHive: 3, stakerHive: 0.75 },
+      '6m':  { label: 'Last 6 Months', months: 6,   standardHive: 0, stakerHive: 0 },
+      '1y':  { label: 'Up to 1 Year',  months: 12,  standardHive: 1, stakerHive: 0 },
+      '3y':  { label: 'Up to 3 Years', months: 36,  standardHive: 3, stakerHive: 0.75 },
       'all': { label: 'All Time',      months: 240, standardHive: 5, stakerHive: 1.25 }
     };
 
@@ -799,7 +803,8 @@
       yearDepthOverrides: {},
       receipts: loadReceipts(),
       activeMemo: '',
-      isScanning: false
+      isScanning: false,
+      lastScanMeta: null
     };
 
     var idbPromise = null;
@@ -809,7 +814,7 @@
       if (idbPromise) return idbPromise;
       idbPromise = new Promise(function (resolve) {
         try {
-          var req = indexedDB.open('NectarChroniclesCache', 1);
+          var req = indexedDB.open('NectarChroniclesCache', 2);
           req.onupgradeneeded = function () {
             var db = req.result;
             if (!db.objectStoreNames.contains('archives')) {
@@ -837,13 +842,18 @@
       });
     }
 
-    function writeArchiveCache(username, posts) {
+    function writeArchiveCache(username, posts, meta) {
       return openIdb().then(function (db) {
         if (!db) return;
         return new Promise(function (resolve) {
           try {
             var tx = db.transaction('archives', 'readwrite');
-            tx.objectStore('archives').put({ username: username, posts: posts, savedAt: Date.now() });
+            tx.objectStore('archives').put({
+              username: username,
+              posts: posts,
+              meta: meta || null,
+              savedAt: Date.now()
+            });
             tx.oncomplete = function () { resolve(); };
             tx.onerror = function () { resolve(); };
           } catch (e) { resolve(); }
@@ -893,6 +903,21 @@
       if (!el) return;
       el.textContent = msg;
       el.className = isError ? 'error' : '';
+    }
+
+    function parseHiveTimestampMs(tsStr) {
+      if (!tsStr) return 0;
+      var s = String(tsStr).trim();
+      if (!/(Z|[+-]\d{2}:?\d{2})$/i.test(s)) s += 'Z';
+      var ms = Date.parse(s);
+      return isFinite(ms) ? ms : 0;
+    }
+
+    function getCutoffMsForMonths(months) {
+      var now = new Date();
+      var cutoff = new Date(now.getTime());
+      cutoff.setUTCMonth(cutoff.getUTCMonth() - Number(months || 6));
+      return cutoff.getTime();
     }
 
     function hiveRpc(method, params) {
@@ -975,8 +1000,8 @@
         state.kcUser = user;
         try { localStorage.setItem(STORAGE_KEYS.kcUser, user); } catch (e) {}
         refreshPerkAndPricing();
-      detectMobileKeychainWebView();
-      verifyHandoffFromHash();
+        detectMobileKeychainWebView();
+        verifyHandoffFromHash();
         setStatus('Saved @' + user + ' (Keychain extension not detected for signing).', false);
         return;
       }
@@ -1272,37 +1297,78 @@
       return out;
     }
 
-    function fetchUserBlogArchive(username, months) {
-      var cutoff = Date.now() - (months * 30.5 * 24 * 60 * 60 * 1000);
+    function extractPostTags(post) {
+      var tags = [];
+      if (post && post.category) tags.push(String(post.category).toLowerCase());
+      var meta = post && post.json_metadata;
+      if (meta) {
+        if (typeof meta === 'string') {
+          try { meta = JSON.parse(meta); } catch (e) { meta = null; }
+        }
+        if (meta && Array.isArray(meta.tags)) {
+          for (var i = 0; i < meta.tags.length; i++) {
+            tags.push(String(meta.tags[i] || '').toLowerCase());
+          }
+        }
+      }
+      return tags;
+    }
+
+    function fetchUserBlogArchive(username, months, onProgress) {
+      var u = stripAt(username);
+      var cutoff = getCutoffMsForMonths(months);
       var posts = [];
       var seen = {};
       var startAuthor = '';
       var startPermlink = '';
       var pages = 0;
+      var maxPages = 250; // Safety cap (~5,000 blog feed entries)
+      var limit = 20;
+      var cursorLoops = 0;
+      var stoppedReason = 'completed';
 
       function nextPage() {
-        if (pages >= 20) return Promise.resolve(posts);
+        if (pages >= maxPages) {
+          stoppedReason = 'max_pages_reached';
+          return Promise.resolve({ posts: posts, pages: pages, stoppedReason: stoppedReason });
+        }
         pages++;
-        var params = { sort: 'blog', account: username, limit: 20 };
+        var params = { sort: 'blog', account: u, limit: limit };
         if (startAuthor && startPermlink) {
           params.start_author = startAuthor;
           params.start_permlink = startPermlink;
         }
+
         return hiveRpc('bridge.get_account_posts', params).then(function (list) {
-          if (!Array.isArray(list) || list.length === 0) return posts;
+          if (!Array.isArray(list) || list.length === 0) {
+            stoppedReason = 'empty_page';
+            return { posts: posts, pages: pages, stoppedReason: stoppedReason };
+          }
+
+          var addedInPage = 0;
           var hitCutoff = false;
+          var oldestTsInPage = Infinity;
+          var oldestDateStr = '';
+
           for (var i = 0; i < list.length; i++) {
             var p = list[i];
             if (!p || !p.author || !p.permlink) continue;
-            var key = p.author + '/' + p.permlink;
-            if (seen[key]) continue;
-            seen[key] = true;
-            var ts = Date.parse(String(p.created || '') + 'Z') || 0;
+            var key = stripAt(p.author) + '/' + String(p.permlink);
+            var ts = parseHiveTimestampMs(p.created);
+            if (ts > 0 && ts < oldestTsInPage) {
+              oldestTsInPage = ts;
+              oldestDateStr = String(p.created || '').slice(0, 10);
+            }
             if (ts > 0 && ts < cutoff) {
               hitCutoff = true;
-              break;
+              continue;
             }
-            var isReblog = stripAt(p.author) !== username;
+            if (seen[key]) continue;
+            seen[key] = true;
+            addedInPage++;
+
+            var isReblog = stripAt(p.author) !== u;
+            var tags = extractPostTags(p);
             posts.push({
               key: key,
               author: p.author,
@@ -1310,16 +1376,50 @@
               title: p.title || '(Untitled)',
               body: p.body || '',
               created: p.created || '',
+              tsMs: ts,
               year: ts ? new Date(ts).getUTCFullYear() : new Date().getUTCFullYear(),
               category: p.category || 'hive',
+              tags: tags,
               isReblog: isReblog,
               url: 'https://peakd.com/@' + encodeURIComponent(p.author) + '/' + encodeURIComponent(p.permlink)
             });
           }
-          if (hitCutoff || list.length < 20) return posts;
+
+          if (typeof onProgress === 'function') {
+            onProgress({
+              pages: pages,
+              fetchedCount: posts.length,
+              oldestDate: oldestDateStr || (posts.length ? String(posts[posts.length - 1].created || '').slice(0, 10) : '')
+            });
+          }
+
+          if (hitCutoff) {
+            stoppedReason = 'cutoff_reached';
+            return { posts: posts, pages: pages, stoppedReason: stoppedReason };
+          }
+
           var last = list[list.length - 1];
-          startAuthor = last.author;
-          startPermlink = last.permlink;
+          var nextAuthor = last && last.author ? String(last.author) : '';
+          var nextPermlink = last && last.permlink ? String(last.permlink) : '';
+
+          if (!nextAuthor || !nextPermlink || (nextAuthor === startAuthor && nextPermlink === startPermlink)) {
+            cursorLoops++;
+            if (cursorLoops >= 2) {
+              stoppedReason = 'cursor_stalled';
+              return { posts: posts, pages: pages, stoppedReason: stoppedReason };
+            }
+          } else {
+            cursorLoops = 0;
+          }
+
+          // Only stop on short page if we added 0 new items (some nodes return fewer than limit)
+          if (list.length < limit && addedInPage === 0) {
+            stoppedReason = 'short_empty_page';
+            return { posts: posts, pages: pages, stoppedReason: stoppedReason };
+          }
+
+          startAuthor = nextAuthor;
+          startPermlink = nextPermlink;
           return nextPage();
         });
       }
@@ -1344,22 +1444,53 @@
         return;
       }
 
+      var bypassCache = !!(document.getElementById('bypassCacheToggle') && document.getElementById('bypassCacheToggle').checked);
       state.isScanning = true;
       var btn = document.getElementById('scanBtn');
       if (btn) btn.disabled = true;
       setStatus('Scanning @' + user + ' blog posts (' + tfCfg.label + ')...', false);
 
-      fetchUserBlogArchive(user, tfCfg.months).then(function (posts) {
+      fetchUserBlogArchive(user, tfCfg.months, function (prog) {
+        setStatus(
+          'Scanning @' + user + ' (' + tfCfg.label + ') · Page ' + prog.pages +
+          ' · ' + prog.fetchedCount + ' entries' +
+          (prog.oldestDate ? (' · oldest: ' + prog.oldestDate) : '') + '...',
+          false
+        );
+      }).then(function (result) {
+        var posts = Array.isArray(result) ? result : (result.posts || []);
+        var meta = {
+          pages: result.pages || 0,
+          stoppedReason: result.stoppedReason || 'completed',
+          months: tfCfg.months,
+          scannedAt: Date.now()
+        };
         state.allPosts = posts;
-        writeArchiveCache(user, posts);
+        state.lastScanMeta = meta;
+        writeArchiveCache(user, posts, meta);
         recomputeAndRender();
-        setStatus('Loaded ' + posts.length + ' posts for @' + user + ' (' + tfCfg.label + ').', false);
+
+        var origCount = posts.filter(function (p) { return !p.isReblog; }).length;
+        var reblogCount = posts.length - origCount;
+        var capNote = meta.stoppedReason === 'max_pages_reached'
+          ? ' (WARNING: hit 250-page scan cap; older posts may be missing)'
+          : '';
+        setStatus(
+          'Loaded ' + posts.length + ' feed entries (' + origCount + ' original, ' + reblogCount + ' reblogs) for @' +
+          user + ' across ' + meta.pages + ' pages · Showing ' + state.filteredPosts.length + ' matching your filters.' + capNote,
+          meta.stoppedReason === 'max_pages_reached'
+        );
       }).catch(function (err) {
+        if (bypassCache) {
+          setStatus('Scan failed (cache bypassed): ' + (err && err.message ? err.message : 'Unknown error'), true);
+          return;
+        }
         readArchiveCache(user).then(function (cached) {
-          if (cached && Array.isArray(cached.posts)) {
+          if (cached && Array.isArray(cached.posts) && cached.posts.length > 0) {
             state.allPosts = cached.posts;
+            state.lastScanMeta = cached.meta || null;
             recomputeAndRender();
-            setStatus('RPC error; showing locally cached archive for @' + user + '.', false);
+            setStatus('RPC error; showing locally cached archive (' + cached.posts.length + ' entries) for @' + user + '.', false);
           } else {
             setStatus('Scan failed: ' + (err && err.message ? err.message : 'Unknown error'), true);
           }
@@ -1455,15 +1586,19 @@
       var tagFilter = String(document.getElementById('tagFilterInput').value || '').trim().toLowerCase().replace(/^#/, '');
       var excludeReblogs = document.getElementById('excludeReblogsToggle').checked;
       var tfCfg = TIER_CONFIG[state.timeframe] || TIER_CONFIG['6m'];
-      var cutoff = Date.now() - (tfCfg.months * 30.5 * 24 * 60 * 60 * 1000);
+      var cutoff = getCutoffMsForMonths(tfCfg.months);
 
       state.filteredPosts = state.allPosts.filter(function (p) {
         if (state.excludedKeys[p.key]) return false;
         if (excludeReblogs && p.isReblog) return false;
-        var ts = Date.parse(String(p.created || '') + 'Z') || 0;
+        var ts = p.tsMs || parseHiveTimestampMs(p.created);
         if (ts > 0 && ts < cutoff) return false;
-        if (tagFilter && String(p.category || '').toLowerCase().indexOf(tagFilter) === -1 && String(p.body || '').toLowerCase().indexOf(tagFilter) === -1) {
-          return false;
+        if (tagFilter) {
+          var tags = Array.isArray(p.tags) ? p.tags : extractPostTags(p);
+          var tagMatch = tags.some(function (t) { return t.indexOf(tagFilter) !== -1; });
+          var catMatch = String(p.category || '').toLowerCase().indexOf(tagFilter) !== -1;
+          var bodyMatch = String(p.body || '').toLowerCase().indexOf(tagFilter) !== -1;
+          if (!tagMatch && !catMatch && !bodyMatch) return false;
         }
         return true;
       });
@@ -1521,7 +1656,7 @@
       var badge = document.getElementById('sizeFitBadge');
       var partsEstimate = Math.max(1, Math.ceil(totalChars / CHUNK_CHAR_LIMIT));
       if (badge) {
-        badge.textContent = totalChars.toLocaleString() + ' chars · ' + (partsEstimate === 1 ? 'Fits 1 chat' : ('Split into ' + partsEstimate + ' .txt parts'));
+        badge.textContent = state.filteredPosts.length + ' posts · ' + totalChars.toLocaleString() + ' chars · ' + (partsEstimate === 1 ? 'Fits 1 chat' : ('Split into ' + partsEstimate + ' .txt parts'));
       }
       runPrivacyGuard(groups.map(buildExportTextForYear).join('\n\n'));
       refreshPerkAndPricing();
@@ -1596,7 +1731,6 @@
       downloadBlob((state.username || 'hive') + '-chronicles-ledger.csv', rows.join('\n'), 'text/csv;charset=utf-8');
       setStatus('Downloaded .csv post ledger.', false);
     }
-
 
     function loadConsumedTx() {
       try {
@@ -1743,11 +1877,11 @@
         var uInp = document.getElementById('usernameInput');
         if (uInp) uInp.value = savedUser;
       }
+      detectMobileKeychainWebView();
+      verifyHandoffFromHash();
       refreshPerkAndPricing();
     });
 
-    var PARTNER_ACCOUNT = 'jza';
-    var PARTNER_SPLIT_RATE = 0.10;
     var ADMIN_CURSOR_KEY = 'nectarchronicles_jza_payout_cursor_v1';
 
     var adminState = {
@@ -1786,14 +1920,6 @@
       var panel = document.getElementById('adminSplitPanel');
       if (!panel) return;
       panel.style.display = isAdminAccountConnected() ? 'block' : 'none';
-    }
-
-    function parseHiveTimestampMs(tsStr) {
-      if (!tsStr) return 0;
-      var normalized = String(tsStr).trim();
-      if (!/Z$/i.test(normalized)) normalized += 'Z';
-      var ms = Date.parse(normalized);
-      return isFinite(ms) ? ms : 0;
     }
 
     function fetchTreasuryHistory(limit) {
@@ -2009,7 +2135,6 @@
         }
       );
     }
-
   </script>
 </body>
 </html>
