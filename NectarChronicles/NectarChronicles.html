@@ -808,7 +808,8 @@
       receipts: loadReceipts(),
       activeMemo: '',
       isScanning: false,
-      lastScanMeta: null
+      lastScanMeta: null,
+      blogFeedStats: null
     };
 
     var idbPromise = null;
@@ -818,7 +819,7 @@
       if (idbPromise) return idbPromise;
       idbPromise = new Promise(function (resolve) {
         try {
-          var req = indexedDB.open('NectarChroniclesCache', 5);
+          var req = indexedDB.open('NectarChroniclesCache', 6);
           req.onupgradeneeded = function () {
             var db = req.result;
             if (!db.objectStoreNames.contains('archives')) {
@@ -1326,7 +1327,7 @@
       return tags;
     }
 
-    function normalizeBlogEntry(targetUser, raw, sourceName) {
+    function normalizeBlogEntry(targetUser, raw, sourceName, forceOriginal) {
       var u = stripAt(targetUser);
       if (!raw) return null;
       var comment = raw.comment ? raw.comment : raw;
@@ -1339,8 +1340,8 @@
       var ts = parseHiveTimestampMs(created);
       var reblogOnRaw = raw.reblog_on || comment.reblog_on || '';
       var reblogOn = typeof reblogOnRaw === 'string' ? reblogOnRaw.trim() : '';
-      var isOriginalAuthor = normAuthor === u;
-      var isReblog = !isOriginalAuthor || (Boolean(reblogOn) && reblogOn !== '1970-01-01T00:00:00');
+      var isOriginalAuthor = forceOriginal ? true : (normAuthor === u);
+      var isReblog = forceOriginal ? false : (!isOriginalAuthor || (Boolean(reblogOn) && reblogOn !== '1970-01-01T00:00:00'));
       var entryId = typeof raw.entry_id === 'number' ? raw.entry_id : (typeof raw.blog_id === 'number' ? raw.blog_id : null);
       var tags = extractPostTags(comment);
 
@@ -1365,65 +1366,65 @@
       };
     }
 
-    function fetchBlogViaCondenser(u, cutoff, onProgress) {
+    function fetchOriginalPostsByAuthor(username, cutoffMs, onProgress) {
+      var u = stripAt(username);
       var posts = [];
-      var seenEntryIds = {};
-      var seenOriginalKeys = {};
-      var startEntryId = 0;
+      var seen = {};
+      var startAuthor = '';
+      var startPermlink = '';
       var pages = 0;
       var maxPages = 250;
-      var limit = 100;
+      var limit = 20;
       var stoppedReason = 'completed';
       var nodeIdx = Math.floor(Math.random() * HIVE_NODES.length);
 
       function nextPage() {
         if (pages >= maxPages) {
           stoppedReason = 'max_pages_reached';
-          return Promise.resolve({ posts: posts, pages: pages, stoppedReason: stoppedReason, source: 'condenser_api.get_blog' });
+          return Promise.resolve({ posts: posts, pages: pages, stoppedReason: stoppedReason, source: 'bridge.get_account_posts(posts)' });
         }
         pages++;
-        return hiveRpc('condenser_api.get_blog', [u, startEntryId, limit], nodeIdx).then(function (list) {
+        var params = { sort: 'posts', account: u, limit: limit };
+        if (startAuthor && startPermlink) {
+          params.start_author = startAuthor;
+          params.start_permlink = startPermlink;
+        }
+
+        return hiveRpc('bridge.get_account_posts', params, nodeIdx).then(function (list) {
           if (!Array.isArray(list) || list.length === 0) {
             stoppedReason = pages === 1 ? 'empty_response' : 'empty_page';
-            return { posts: posts, pages: pages, stoppedReason: stoppedReason, source: 'condenser_api.get_blog' };
+            return { posts: posts, pages: pages, stoppedReason: stoppedReason, source: 'bridge.get_account_posts(posts)' };
           }
 
           var hitCutoff = false;
-          var minEntryId = Infinity;
+          var added = 0;
           var oldestDate = '';
-          var addedThisPage = 0;
 
           for (var i = 0; i < list.length; i++) {
-            var item = list[i];
-            if (!item) continue;
-            var eid = typeof item.entry_id === 'number' ? item.entry_id : null;
-            if (eid !== null && eid < minEntryId) minEntryId = eid;
-            if (eid !== null && seenEntryIds[eid]) continue;
-            if (eid !== null) seenEntryIds[eid] = true;
-
-            var norm = normalizeBlogEntry(u, item, 'condenser_api.get_blog');
+            var norm = normalizeBlogEntry(u, list[i], 'bridge.get_account_posts(posts)', false);
             if (!norm) continue;
+            if (stripAt(norm.author) !== u) continue;
+            norm.isReblog = false;
+            norm.isOriginalAuthor = true;
 
             if (norm.tsMs > 0) {
               var dStr = String(norm.created || '').slice(0, 10);
               if (!oldestDate || dStr < oldestDate) oldestDate = dStr;
-              if (norm.tsMs < cutoff) {
+              if (norm.tsMs < cutoffMs) {
                 hitCutoff = true;
                 continue;
               }
             }
-
-            if (norm.isOriginalAuthor) {
-              if (seenOriginalKeys[norm.key]) continue;
-              seenOriginalKeys[norm.key] = true;
+            if (!seen[norm.key]) {
+              seen[norm.key] = true;
+              posts.push(norm);
+              added++;
             }
-            posts.push(norm);
-            addedThisPage++;
           }
 
           if (typeof onProgress === 'function') {
             onProgress({
-              source: 'condenser_api.get_blog',
+              source: 'bridge.get_account_posts(posts)',
               pages: pages,
               fetchedCount: posts.length,
               oldestDate: oldestDate
@@ -1432,108 +1433,21 @@
 
           if (hitCutoff) {
             stoppedReason = 'cutoff_reached';
-            return { posts: posts, pages: pages, stoppedReason: stoppedReason, source: 'condenser_api.get_blog' };
+            return { posts: posts, pages: pages, stoppedReason: stoppedReason, source: 'bridge.get_account_posts(posts)' };
           }
 
-          if (minEntryId === Infinity || minEntryId <= 0 || addedThisPage === 0) {
-            stoppedReason = 'end_of_blog';
-            return { posts: posts, pages: pages, stoppedReason: stoppedReason, source: 'condenser_api.get_blog' };
-          }
-
-          startEntryId = minEntryId - 1;
-          return nextPage();
-        });
-      }
-
-      return nextPage();
-    }
-
-    function fetchBlogViaBridge(u, cutoff, onProgress) {
-      var posts = [];
-      var seen = {};
-      var startAuthor = '';
-      var startPermlink = '';
-      var pages = 0;
-      var maxPages = 250;
-      var limit = 20;
-      var cursorLoops = 0;
-      var stoppedReason = 'completed';
-      var nodeIdx = Math.floor(Math.random() * HIVE_NODES.length);
-
-      function nextPage() {
-        if (pages >= maxPages) {
-          stoppedReason = 'max_pages_reached';
-          return Promise.resolve({ posts: posts, pages: pages, stoppedReason: stoppedReason, source: 'bridge.get_account_posts' });
-        }
-        pages++;
-        var params = { sort: 'blog', account: u, limit: limit };
-        if (startAuthor && startPermlink) {
-          params.start_author = startAuthor;
-          params.start_permlink = startPermlink;
-        }
-
-        return hiveRpc('bridge.get_account_posts', params, nodeIdx).then(function (list) {
-          if (!Array.isArray(list) || list.length === 0) {
-            stoppedReason = 'empty_page';
-            return { posts: posts, pages: pages, stoppedReason: stoppedReason, source: 'bridge.get_account_posts' };
-          }
-
-          var addedInPage = 0;
-          var hitCutoff = false;
-          var oldestDateStr = '';
-
-          for (var i = 0; i < list.length; i++) {
-            var norm = normalizeBlogEntry(u, list[i], 'bridge.get_account_posts');
-            if (!norm) continue;
-            if (norm.tsMs > 0) {
-              var dStr = String(norm.created || '').slice(0, 10);
-              if (!oldestDateStr || dStr < oldestDateStr) oldestDateStr = dStr;
-              if (norm.tsMs < cutoff) {
-                hitCutoff = true;
-                continue;
-              }
-            }
-            if (seen[norm.key]) continue;
-            seen[norm.key] = true;
-            addedInPage++;
-            posts.push(norm);
-          }
-
-          if (typeof onProgress === 'function') {
-            onProgress({
-              source: 'bridge.get_account_posts',
-              pages: pages,
-              fetchedCount: posts.length,
-              oldestDate: oldestDateStr
-            });
-          }
-
-          if (hitCutoff) {
-            stoppedReason = 'cutoff_reached';
-            return { posts: posts, pages: pages, stoppedReason: stoppedReason, source: 'bridge.get_account_posts' };
+          if (list.length < limit || added === 0) {
+            stoppedReason = 'end_of_posts';
+            return { posts: posts, pages: pages, stoppedReason: stoppedReason, source: 'bridge.get_account_posts(posts)' };
           }
 
           var last = list[list.length - 1];
-          var nextAuthor = last && last.author ? String(last.author) : '';
-          var nextPermlink = last && last.permlink ? String(last.permlink) : '';
-
-          if (!nextAuthor || !nextPermlink || (nextAuthor === startAuthor && nextPermlink === startPermlink)) {
-            cursorLoops++;
-            if (cursorLoops >= 2) {
-              stoppedReason = 'cursor_stalled';
-              return { posts: posts, pages: pages, stoppedReason: stoppedReason, source: 'bridge.get_account_posts' };
-            }
-          } else {
-            cursorLoops = 0;
+          if (!last || !last.author || !last.permlink || (last.author === startAuthor && last.permlink === startPermlink)) {
+            stoppedReason = 'cursor_stalled';
+            return { posts: posts, pages: pages, stoppedReason: stoppedReason, source: 'bridge.get_account_posts(posts)' };
           }
-
-          if (list.length < limit && addedInPage === 0) {
-            stoppedReason = 'short_empty_page';
-            return { posts: posts, pages: pages, stoppedReason: stoppedReason, source: 'bridge.get_account_posts' };
-          }
-
-          startAuthor = nextAuthor;
-          startPermlink = nextPermlink;
+          startAuthor = String(last.author);
+          startPermlink = String(last.permlink);
           return nextPage();
         });
       }
@@ -1541,18 +1455,24 @@
       return nextPage();
     }
 
-    function fetchUserBlogArchive(username, months, onProgress) {
+    function fetchBlogFeedDiagnostic(username, cutoffMs) {
       var u = stripAt(username);
-      var cutoff = getCutoffMsForMonths(months);
-
-      return fetchBlogViaCondenser(u, cutoff, onProgress).then(function (res) {
-        if (res && Array.isArray(res.posts) && res.posts.length > 0 && res.stoppedReason !== 'empty_response') {
-          return res;
+      var nodeIdx = Math.floor(Math.random() * HIVE_NODES.length);
+      return hiveRpc('condenser_api.get_blog', [u, 0, 100], nodeIdx).then(function (list) {
+        if (!Array.isArray(list)) return null;
+        var totalInWindow = 0;
+        var origInWindow = 0;
+        var reblogInWindow = 0;
+        for (var i = 0; i < list.length; i++) {
+          var norm = normalizeBlogEntry(u, list[i], 'condenser_api.get_blog', false);
+          if (!norm) continue;
+          if (norm.tsMs > 0 && norm.tsMs < cutoffMs) continue;
+          totalInWindow++;
+          if (norm.isOriginalAuthor && !norm.isReblog) origInWindow++;
+          else reblogInWindow++;
         }
-        return fetchBlogViaBridge(u, cutoff, onProgress);
-      }).catch(function () {
-        return fetchBlogViaBridge(u, cutoff, onProgress);
-      });
+        return { total: totalInWindow, original: origInWindow, reblogs: reblogInWindow };
+      }).catch(function () { return null; });
     }
 
     function startScan() {
@@ -1573,44 +1493,52 @@
       }
 
       var bypassCache = !!(document.getElementById('bypassCacheToggle') && document.getElementById('bypassCacheToggle').checked);
+      var cutoffMs = getCutoffMsForMonths(tfCfg.months);
       state.isScanning = true;
       var btn = document.getElementById('scanBtn');
       if (btn) btn.disabled = true;
-      setStatus('Scanning @' + user + ' blog posts (' + tfCfg.label + ')...', false);
+      setStatus('Scanning original posts authored by @' + user + ' (' + tfCfg.label + ')...', false);
 
-      fetchUserBlogArchive(user, tfCfg.months, function (prog) {
+      var diagPromise = fetchBlogFeedDiagnostic(user, cutoffMs);
+
+      fetchOriginalPostsByAuthor(user, cutoffMs, function (prog) {
         setStatus(
           'Scanning @' + user + ' (' + tfCfg.label + ') via ' + prog.source +
-          ' · Page ' + prog.pages + ' · ' + prog.fetchedCount + ' entries' +
+          ' · Page ' + prog.pages + ' · ' + prog.fetchedCount + ' original posts' +
           (prog.oldestDate ? (' · oldest: ' + prog.oldestDate) : '') + '...',
           false
         );
       }).then(function (result) {
-        var posts = Array.isArray(result) ? result : (result.posts || []);
-        posts.sort(function (a, b) { return (b.tsMs || 0) - (a.tsMs || 0); });
-        var meta = {
-          pages: result.pages || 0,
-          source: result.source || 'rpc',
-          stoppedReason: result.stoppedReason || 'completed',
-          months: tfCfg.months,
-          scannedAt: Date.now()
-        };
-        state.allPosts = posts;
-        state.lastScanMeta = meta;
-        writeArchiveCache(user, posts, meta);
-        recomputeAndRender();
+        return diagPromise.then(function (diag) {
+          var posts = Array.isArray(result) ? result : (result.posts || []);
+          posts.sort(function (a, b) { return (b.tsMs || 0) - (a.tsMs || 0); });
+          var meta = {
+            pages: result.pages || 0,
+            source: result.source || 'bridge.get_account_posts(posts)',
+            stoppedReason: result.stoppedReason || 'completed',
+            months: tfCfg.months,
+            scannedAt: Date.now()
+          };
+          state.allPosts = posts;
+          state.lastScanMeta = meta;
+          state.blogFeedStats = diag;
+          writeArchiveCache(user, posts, meta);
+          recomputeAndRender();
 
-        var origCount = posts.filter(function (p) { return p.isOriginalAuthor && !p.isReblog; }).length;
-        var reblogCount = posts.length - origCount;
-        var oldest = posts.length ? String(posts[posts.length - 1].created || '').slice(0, 10) : 'none';
-        var capNote = meta.stoppedReason === 'max_pages_reached'
-          ? ' (WARNING: hit 250-page scan cap; older posts may be missing)'
-          : '';
-        setStatus(
-          'Loaded ' + posts.length + ' feed entries (' + origCount + ' original by @' + user + ', ' + reblogCount + ' reblogs/other, oldest ' + oldest + ') via ' +
-          meta.source + ' across ' + meta.pages + ' pages · Showing ' + state.filteredPosts.length + ' matching your filters.' + capNote,
-          meta.stoppedReason === 'max_pages_reached'
-        );
+          var oldest = posts.length ? String(posts[posts.length - 1].created || '').slice(0, 10) : 'none';
+          var capNote = meta.stoppedReason === 'max_pages_reached'
+            ? ' (WARNING: hit 250-page scan cap; older posts may be missing)'
+            : '';
+          var diagNote = diag
+            ? (' · Blog feed sample: ' + diag.original + ' orig / ' + diag.reblogs + ' reblogs')
+            : '';
+          setStatus(
+            'Loaded ' + posts.length + ' original posts by @' + user + ' (oldest ' + oldest + ') via ' +
+            meta.source + ' across ' + meta.pages + ' pages · Showing ' + state.filteredPosts.length +
+            ' matching your filters' + diagNote + capNote + '.',
+            meta.stoppedReason === 'max_pages_reached'
+          );
+        });
       }).catch(function (err) {
         if (bypassCache) {
           setStatus('Scan failed (cache bypassed): ' + (err && err.message ? err.message : 'Unknown error'), true);
@@ -1621,7 +1549,7 @@
             state.allPosts = cached.posts;
             state.lastScanMeta = cached.meta || null;
             recomputeAndRender();
-            setStatus('RPC error; showing locally cached archive (' + cached.posts.length + ' entries) for @' + user + '.', false);
+            setStatus('RPC error; showing locally cached archive (' + cached.posts.length + ' original posts) for @' + user + '.', false);
           } else {
             setStatus('Scan failed: ' + (err && err.message ? err.message : 'Unknown error'), true);
           }
